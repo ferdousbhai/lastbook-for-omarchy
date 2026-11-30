@@ -53,9 +53,11 @@ pub struct WebPage {
     filtered: Rc<Cell<bool>>,
     waiting: Rc<RefCell<Option<String>>>,
     find: FindBar,
-    /// Which match WebKit shows (from 0), and the way the last step went: 0 for a new search, which starts at the first.
-    at: Cell<usize>,
-    stepped: Cell<i32>,
+    /// Which match WebKit shows, counted as it is asked and not as it answers: 0 for a new search, which starts at the
+    /// first, and one on or back for each step, around the ends. WebKit answers later and in the order asked, with
+    /// nothing to say which request an answer is to, so Enter pressed before a search was answered must not be counted
+    /// by whichever answer comes first.
+    at: Cell<i64>,
     related: Rc<Related>,
 }
 
@@ -249,7 +251,6 @@ impl WebPage {
             waiting,
             find,
             at: Cell::new(0),
-            stepped: Cell::new(0),
             related,
         });
         on_click(&find_button, &page, |p| {
@@ -263,7 +264,7 @@ impl WebPage {
                 && let Some(fc) = p.view.find_controller()
                 && fc.search_text().is_some()
             {
-                p.stepped.set(way);
+                p.at.set(p.at.get() + i64::from(way));
                 if way < 0 { fc.search_previous() } else { fc.search_next() }
             }
         });
@@ -272,18 +273,12 @@ impl WebPage {
             fc.connect_found_text(move |_, count| {
                 if let Some(p) = p.upgrade() {
                     let n = count.min(MAX_MATCHES) as usize;
-                    let at = match p.stepped.replace(0) {
-                        0 => 0,
-                        way => (p.at.get() as i64 + i64::from(way)).rem_euclid(n.max(1) as i64) as usize,
-                    };
-                    p.at.set(at);
-                    p.find.say(at, n);
+                    p.find.say(p.at.get().rem_euclid(n.max(1) as i64) as usize, n);
                 }
             });
             let p = Rc::downgrade(&page);
             fc.connect_failed_to_find_text(move |_| {
                 if let Some(p) = p.upgrade() {
-                    p.stepped.set(0);
                     p.find.say(0, 0);
                 }
             });
@@ -364,12 +359,14 @@ impl WebPage {
     fn look(&self) {
         let Some(fc) = self.view.find_controller() else { return };
         let q = self.find.entry.text();
-        self.stepped.set(0);
+        self.at.set(0);
         if q.trim().is_empty() {
             fc.search_finish();
             self.find.say(0, 0);
         } else {
             let how = webkit6::FindOptions::CASE_INSENSITIVE | webkit6::FindOptions::WRAP_AROUND;
+            // WebKit looks from what is selected, which is the match it showed last: with nothing selected, from the top.
+            self.view.execute_editing_command("Unselect");
             fc.search(q.trim(), how.bits(), MAX_MATCHES);
         }
     }

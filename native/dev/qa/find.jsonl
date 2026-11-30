@@ -17,7 +17,11 @@
 {"do":"wait","role":"img","name":"Page 1 of 2","focused":true}
 {"do":"click","role":"button","name":"Find in this document (Ctrl+F)"}
 {"do":"wait","role":"search-box","name":"Find in this document","focused":true}
-{"do":"type","text":"water"}
+# Typed one letter past the word and back: "wate" is in the text as often as "water", so a count seen while the word
+# is typed may be that of its first letters, with the search for the whole word still to come and start over.
+{"do":"type","text":"waterx"}
+{"do":"wait","role":"label","name":"No matches","visible":true}
+{"do":"key","keys":"BackSpace"}
 {"do":"wait","role":"label","name":"Match 1 of 3","visible":true}
 {"do":"shot","path":"find-reader.png"}
 {"do":"key","keys":"Return"}
@@ -65,13 +69,37 @@
 {"do":"wait","role":"window","name":"Rope — Lastbook"}
 {"do":"click","role":"button","name":"Find in this page (Ctrl+F)"}
 {"do":"wait","role":"search-box","name":"Find in this page","focused":true}
-{"do":"type","text":"rope"}
+{"do":"type","text":"ropes"}
+{"do":"wait","role":"label","name":"No matches","visible":true}
+{"do":"key","keys":"BackSpace"}
 {"do":"wait","role":"label","name":"Match 1 of 2","visible":true}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"label","name":"Match 2 of 2","visible":true}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"label","name":"Match 1 of 2","visible":true}
 {"do":"shot","path":"find-web.png"}
+# The count is of the match WebKit shows. Other words looked for from the second match start at the first again: the
+# match on show is what the page has selected, and the first "Rop" is the heading's, with its capital.
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Match 2 of 2","visible":true}
+{"do":"key","keys":"BackSpace"}
+{"do":"wait","role":"label","name":"Match 1 of 2","visible":true}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"search-box","name":"Find in this page","visible":false}
+{"do":"key","keys":"<Control>c"}
+{"do":"click","role":"button","name":"Find in this page (Ctrl+F)"}
+{"do":"wait","role":"search-box","name":"Find in this page","focused":true}
+{"do":"key","keys":"<Control>v"}
+{"do":"wait","role":"search-box","name":"Find in this page","text":"Rop"}
+# Enter twice with no wait between: each press is counted, though WebKit has answered neither when the second comes.
+{"do":"key","keys":"BackSpace"}
+{"do":"key","keys":"BackSpace"}
+{"do":"key","keys":"BackSpace"}
+{"do":"type","text":"p"}
+{"do":"wait","role":"label","name":"Match 1 of 3","visible":true}
+{"do":"key","keys":"Return"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Match 3 of 3","visible":true}
 {"do":"key","keys":"Escape"}
 {"do":"wait","role":"search-box","name":"Find in this page","visible":false}
 # WebKit's own keys: Ctrl+A selects the page, Ctrl+C copies it, and the find field takes it with Ctrl+V.
