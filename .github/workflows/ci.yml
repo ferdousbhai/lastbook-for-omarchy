@@ -1,12 +1,21 @@
 name: CI
 # Every push to a branch (not a tag: a release tag's commit was tested when it was pushed), and every pull request
 # (which also covers those from forks).
+#
+# A push to main runs only the groups of tests it can affect, as `bin/check --changed` decides against the commit main
+# was at before it (bin/check-changed.rules); the run's summary names them with those it skipped. Everything runs when
+# that commit is not to be had or its own run did not pass, for a pull request, another branch, a run started by hand,
+# and main every night. bin/release runs all of bin/check itself before it tags.
 on:
   push:
     branches: ['**']
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
 permissions:
   contents: read
+  actions: read # whether the run for the commit before a push passed
 jobs:
   test:
     # Arch itself: the package's Python (3.14, which the pinned wheels are built for), GTK 4 and WebKitGTK 6.
@@ -22,8 +31,55 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed git curl base-devel rust pkgconf gtk4 webkitgtk-6.0 sqlite \
             gstreamer gst-plugins-base python python-numpy lsof
+      # With its history, so that the commit main was at before a push is there to compare with.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          fetch-depth: 0
+      # Only a push to main is tested by what it changed, and only on top of a commit whose own run passed: one that
+      # failed or was cancelled has proven nothing about what it brought, so the next push is tested in full. bin/check
+      # is given the commit and decides, and runs nothing here (--list): it says everything if the commit is not in the
+      # clone or not an ancestor, and anything else than a decision it is known to make is taken for everything too.
+      # A group that was skipped has not passed: the summary says what runs and what does not.
+      - name: What to test
+        id: scope
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The checkout is another user's than the container's root, which git refuses to read without this.
+          git config --global --add safe.directory "$PWD"
+          groups="" everything=true decision="everything: a full run"
+          main=refs/heads/${{ github.event.repository.default_branch }}
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == "$main" ]]; then
+            runs="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs"
+            if [[ $BEFORE =~ ^[0-9a-f]{40}$ && ! $BEFORE =~ ^0+$ ]] \
+              && curl --fail --silent --show-error --location --retry 2 -H "Authorization: Bearer $GH_TOKEN" \
+                -H 'Accept: application/vnd.github+json' "$runs?head_sha=$BEFORE&status=success&per_page=1" \
+                | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["total_count"] > 0 else 1)'; then
+              decision=$(bin/check --changed --list "$BEFORE" 2>&1) \
+                || decision="everything: bin/check --changed --list failed: $decision"
+              selected=$(sed -n 's/^selected: //p' <<< "$decision")
+              case $selected in
+                nothing) groups=none everything=false ;;
+                window | engine) groups=$selected everything=false ;;
+              esac
+            else
+              decision="everything: no run of this workflow passed for ${BEFORE:-the commit before}"
+            fi
+          fi
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          echo "everything=$everything" >> "$GITHUB_OUTPUT"
+          printf '%s\nbin/test %s\n' "$decision" "$groups"
+          {
+            echo "### bin/test ${groups:-(everything)}"
+            echo '```'
+            echo "$decision"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: cache
+        if: steps.scope.outputs.groups == '' || steps.scope.outputs.groups == 'window'
         with:
           path: |
             ~/.cargo/registry/index
@@ -35,12 +91,26 @@ jobs:
       # What the tests need beyond the packages above: libzim and pypdfium2, from the PKGBUILD's pinned wheels. Fetched
       # here, so that a wheel that cannot be had fails this step by name and not a test that then has no libzim.
       - name: Fetch the pinned wheels (libzim, pypdfium2)
+        if: steps.scope.outputs.groups != 'none'
         run: |
           PYTHONPATH=$(bin/test-deps) python3 -c 'import libzim, pypdfium2'
           command -v lsof gtk4-broadwayd
       # One version (VERSION is native/Cargo.toml's), the window's tests (cargo test, then every script in native/dev/qa
       # driven on a broadway display, where any GLib warning or critical fails the run), then the engine's (README, Tests).
-      - run: bin/test
+      # With no group named, all of it; `window` or `engine` alone when the step above found the push can affect no
+      # more.
+      - run: bin/test ${{ steps.scope.outputs.groups }}
+        if: steps.scope.outputs.groups != 'none'
+      # Saved by a run that tested everything alone: Cargo.lock, which names the cache, changes only in a push that is
+      # tested in full.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.cache.outputs.cache-hit != 'true' && steps.scope.outputs.everything == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
   installer:
     runs-on: ubuntu-24.04
     steps:
@@ -49,5 +119,7 @@ jobs:
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo touch /etc/pacman.conf && sudo mkdir -p /etc/pacman.d   # what the scenarios mount their scratch copies over
-      # `bash -n` on every script, then the installer (tests/install_test.sh).
+      # `bash -n` on every script, then the installer (tests/install_test.sh). Every run, whatever changed.
       - run: tests/install_test.sh
+      # What `bin/check --changed` decides, held to its examples; and that in doubt it runs everything.
+      - run: bin/test-check-changed

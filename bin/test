@@ -1,32 +1,50 @@
 #!/usr/bin/env bash
 # The tests a change must pass, without a library: the window's (cargo test, then its main flows driven by the scripts
 # in native/dev/qa over a made-up library, on a broadway display of their own) and the engine's (README, Tests).
+#
+#   bin/test                  # both
+#   bin/test window           # the window's alone; `engine` for the engine's. `bin/check --changed` asks so.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+window=1 engine=1
+if (( $# )); then
+  window=0 engine=0
+  for group in "$@"; do
+    case $group in
+      window) window=1 ;;
+      engine) engine=1 ;;
+      *) echo 'usage: bin/test [window] [engine]' >&2; exit 2 ;;
+    esac
+  done
+fi
 # One version everywhere: native/Cargo.toml's is VERSION.
 version=$(cat VERSION)
 [[ $(sed -n '0,/^version = /s/^version = "\(.*\)"/\1/p' native/Cargo.toml) == "$version" ]] \
   || { echo "native/Cargo.toml's version is not $version (VERSION)" >&2; exit 1; }
-command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
-cargo test --locked --manifest-path native/Cargo.toml
-# Feature `qa` only here: release builds leave it off.
-cargo build --locked --features qa --manifest-path native/Cargo.toml
-# Side by side, half as many as there are processors: each has a library, home folder, display and port of its own, and
-# most of a script's time is the window's. Not more at once: each waits on a window that must get a processor in time.
-# Reported in order once all have ended; each command and its answer only for a script that failed.
-qa=$(mktemp -d)
-trap 'rm -rf "${qa:?}"' EXIT
-for script in native/dev/qa/*.jsonl; do
-  while (( $(jobs -rp | wc -l) >= ($(nproc) + 1) / 2 )); do wait -n || true; done
-  { native/dev/qa.sh "$script" > "$qa/${script##*/}" 2>&1 || touch "$qa/${script##*/}.failed"; } &
-done
-wait
-for script in native/dev/qa/*.jsonl; do
-  out=$(< "$qa/${script##*/}")
-  if [[ -e $qa/${script##*/}.failed ]]; then printf '%s\n' "$out" >&2; failed=1; else printf '%s\n' "${out##*$'\n'}"; fi
-done
-[[ -z ${failed:-} ]] || exit 1
-# Every app/tests/test_*.py, as the module app.tests.<name>.
-tests=(app/tests/test_*.py)
-tests=("${tests[@]%.py}")
-PYTHONPATH=$(bin/test-deps) python3 -B -m unittest "${tests[@]//\//.}"
+if (( window )); then
+  command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
+  cargo test --locked --manifest-path native/Cargo.toml
+  # Feature `qa` only here: release builds leave it off.
+  cargo build --locked --features qa --manifest-path native/Cargo.toml
+  # Side by side, half as many as there are processors: each has a library, home folder, display and port of its own,
+  # and most of a script's time is the window's. Not more at once: each waits on a window that must get a processor in
+  # time. Reported in order once all have ended; each command and its answer only for a script that failed.
+  qa=$(mktemp -d)
+  trap 'rm -rf "${qa:?}"' EXIT
+  for script in native/dev/qa/*.jsonl; do
+    while (( $(jobs -rp | wc -l) >= ($(nproc) + 1) / 2 )); do wait -n || true; done
+    { native/dev/qa.sh "$script" > "$qa/${script##*/}" 2>&1 || touch "$qa/${script##*/}.failed"; } &
+  done
+  wait
+  for script in native/dev/qa/*.jsonl; do
+    out=$(< "$qa/${script##*/}")
+    if [[ -e $qa/${script##*/}.failed ]]; then printf '%s\n' "$out" >&2; failed=1; else printf '%s\n' "${out##*$'\n'}"; fi
+  done
+  [[ -z ${failed:-} ]] || exit 1
+fi
+if (( engine )); then
+  # Every app/tests/test_*.py, as the module app.tests.<name>.
+  tests=(app/tests/test_*.py)
+  tests=("${tests[@]%.py}")
+  PYTHONPATH=$(bin/test-deps) python3 -B -m unittest "${tests[@]//\//.}"
+fi

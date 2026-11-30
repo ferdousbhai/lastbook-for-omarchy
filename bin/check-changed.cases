@@ -1,0 +1,119 @@
+# Examples for bin/check-changed.rules, which bin/test-check-changed holds it to: changed paths, `=>`, and what
+# runs for them: groups, `nothing`, or `everything`. Every line of the rules needs a path here that it matches.
+
+# The window.
+native/src/ui.rs                                        => window
+native/src/style.css                                    => window
+native/src/i18n/en.json                                 => window
+native/dev/qa.sh                                        => window
+native/dev/qa/browse.jsonl                              => window
+native/dev/qa/da.json                                   => window
+native/dev/qa/standin.py                                => window
+native/dev/qa/offer.engine/engine_pipe.py               => window
+native/dev/seed.py                                      => window
+native/src/web.rs native/dev/qa/find.jsonl              => window
+# The command's list of the engine's commands is held to the engine's by a Python test.
+native/src/cli.rs                                       => window engine
+
+# The engine, which the window's scripts run for real.
+app/bridge.py                                           => window engine
+app/cli.py                                              => window engine
+app/engine_pipe.py                                      => window engine
+app/main.py                                             => window engine
+engine/library.py                                       => window engine
+engine/setup/api.py                                     => window engine
+engine/setup/roots.pem                                  => window engine
+server.py                                               => window engine
+retrieval.py                                            => window engine
+encyclopedia.py                                         => window engine
+content/gaps.json                                       => window engine
+content/topics/water.json                               => window engine
+
+# The engine's tests alone, and their helper, which the window's made-up library is built with too.
+app/tests/test_bridge.py                                => engine
+app/tests/test_setup.py app/tests/test_maps.py          => engine
+app/tests/fixture.py                                    => window engine
+
+# Read by a test, or compiled into the window, from outside its folder.
+skills/lastbook/SKILL.md                                => window engine
+packaging/arch/manifest-v1.json                         => window engine
+packaging/arch/map-regions.json                         => window engine
+packaging/arch/scan_package.py                          => engine
+packaging/systemd/lastbook-index.service                => engine
+packaging/systemd/default.target.d/lastbook-index.conf  => engine
+packaging/linux/lastbook.desktop                        => window
+tools/validate_topics.py                                => engine
+tools/make_region_list.py                               => engine
+
+# What the build and the check are made of. A release's commit is the first three.
+VERSION                                                 => everything
+native/Cargo.toml                                       => everything
+native/Cargo.lock                                       => everything
+VERSION native/Cargo.toml native/Cargo.lock             => everything
+packaging/arch/PKGBUILD                                 => everything
+bin/check                                               => everything
+bin/check-changed                                       => everything
+bin/check-changed.rules                                 => everything
+bin/check-changed.cases                                 => everything
+bin/test-check-changed                                  => everything
+bin/test                                                => everything
+bin/test-deps                                           => everything
+.github/workflows/ci.yml                                => everything
+.github/workflows/packages.yml                          => everything
+.github/workflows/verify-release.yml                    => everything
+
+# What always runs covers these, or nothing does.
+README.md                                               => nothing
+CONTRIBUTING.md                                         => nothing
+CODE_OF_CONDUCT.md                                      => nothing
+THIRD_PARTY_NOTICES.md                                  => nothing
+LICENSE                                                 => nothing
+docs/ENGINE.md                                          => nothing
+docs/screenshot.png                                     => nothing
+content/SCHEMA.md                                       => nothing
+.agents/skills/faster-ci/SKILL.md                       => nothing
+.agents/skills/faster-ci/scripts/ci-times               => nothing
+.claude/skills/faster-ci                                => nothing
+.gitignore                                              => nothing
+.github/ISSUE_TEMPLATE/bug_report.md                    => nothing
+.github/pull_request_template.md                        => nothing
+install.sh                                              => nothing
+tests/install_test.sh                                   => nothing
+tests/add_signed_repo.sha256                            => nothing
+bin/arch-run                                            => nothing
+bin/build-packages                                      => nothing
+bin/collect-packages                                    => nothing
+bin/release                                             => nothing
+bin/verify-release                                      => nothing
+native/dev/preview.sh                                   => nothing
+tools/eval/run.py                                       => nothing
+tools/eval/questions.json                               => nothing
+packaging/setup_roots.py                                => nothing
+packaging/check_tls_roots.py                            => nothing
+packaging/release-notes.md                              => nothing
+packaging/icon/tile-1024.png                            => nothing
+
+# Together: every rule a path matches counts, and one path that means everything decides.
+README.md native/src/map.rs                             => window
+README.md app/tests/test_cli.py docs/MAPS.md            => engine
+native/src/reader.rs app/tests/test_reading.py          => window engine
+native/dev/qa/map.jsonl packaging/systemd/lastbook-index.path => window engine
+.agents/skills/faster-ci/SKILL.md .claude/skills/faster-ci packaging/linux/lastbook.desktop => window
+README.md native/Cargo.lock                             => everything
+app/tests/test_cli.py .github/workflows/ci.yml          => everything
+packaging/release-notes.md VERSION                      => everything
+
+# A path no rule covers is everything, alone or among others, and so is a file beside one that has a rule.
+llm_local.py                                            => everything
+README.md scripts/new.sh                                => everything
+app/new_module.py                                       => everything
+app/tests/helper.py                                     => everything
+native/build.rs                                         => everything
+native/dev/new-tool.sh                                  => everything
+packaging/arch/lastbook.install                         => everything
+packaging/linux/lastbook.metainfo.xml                   => everything
+tools/new_tool.py                                       => everything
+bin/new-script                                          => everything
+content/new.json                                        => everything
+README.md.orig                                          => everything
+Makefile                                                => everything

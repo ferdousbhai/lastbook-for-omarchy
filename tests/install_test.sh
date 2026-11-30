@@ -21,7 +21,8 @@ check() { # check <description> <command...>
 not() { ! "$@"; }
 
 if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
-  git ls-files bin '*.sh' packaging/arch/PKGBUILD | xargs -n1 bash -n   # every shell script parses
+  # Every shell script parses. bin/check-changed.rules and .cases are tables, not scripts.
+  git ls-files bin '*.sh' packaging/arch/PKGBUILD ':!bin/check-changed.*' | xargs -n1 bash -n
   hash_of() { sed -n '/^# --- add_signed_repo (shared) ---$/,/^# --- end add_signed_repo ---$/p' "$1" | sed '1d;$d' | sha256sum | cut -d' ' -f1; }
   check "add_signed_repo hash in install.sh" [ "$(hash_of install.sh)" = "$(cat tests/add_signed_repo.sha256)" ]
   if ((fail)); then

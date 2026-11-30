@@ -241,7 +241,13 @@ It runs the window's tests (`cargo test`, then its screens driven offscreen by t
 GLib warning fails the run; a script with a stand-in engine beside it shows what the window does while the engine is slow,
 when it fails, and while a download runs) and the engine's (`python3 -m unittest`, with libzim and pypdfium2 from the
 PKGBUILD's pinned wheels, `bin/test-deps`). `test_bridge` builds its own made-up library, which `test_cli` runs the commands against; `test_semantic` runs a stand-in
-Recall; the others run without a library. `bin/check` adds the installer test.
+Recall; the others run without a library. `bin/test window` or `bin/test engine` runs one of the two alone. `bin/check`
+adds the installer test, and is what a release must pass.
+
+`bin/check --changed [BASE]` runs only the groups of tests that what changed since BASE (by default, since the branch
+left `main`) can affect, by the table in `bin/check-changed.rules`, and names them first with those it skips; `--list`
+only names them. Anything it cannot place runs everything, and `CHECK_ALL=1` asks for that. GitHub tests a push to
+`main` so; everything still runs for a pull request, in `bin/release`, and on `main` every night.
 
 ## Contributing and licence
 

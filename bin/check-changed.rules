@@ -1,0 +1,90 @@
+# What `bin/check --changed` runs for a changed path: this repository's rules, read by bin/check-changed (whose
+# header has the form). Every rule a path matches counts; a path no rule matches runs everything, so a new file or
+# folder is checked in full until it has a line here. bin/check-changed.cases has an example for each line, and
+# bin/test-check-changed fails a line that has none.
+#
+# What bin/check runs whatever changed is not here: the test of these rules, and tests/install_test.sh (`bash -n` on
+# every script, install.sh's pinned hash, the installer on stubbed pacman), a second together.
+#
+#   window  bin/test window: cargo test, then the window built with feature `qa` and driven through native/dev/qa
+#   engine  bin/test engine: the Python tests, app/tests/test_*.py
+
+groups: window engine
+
+# The window: one crate. Its Cargo.toml and Cargo.lock are below, with what means everything.
+native/src/*                              window
+native/src/cli.rs                         window engine  # test_cli.py holds its ENGINE list to app/cli.py's
+native/dev/qa.sh                          window
+native/dev/qa/*                           window         # da.json is compiled into the qa build
+native/dev/seed.py                        window         # the made-up library the scripts run over
+
+# The engine, which the window's scripts run for real (qa.sh starts app/engine_pipe.py over seed.py's library, and
+# the stand-in engines import engine.setup), so a change to it runs the window's group too.
+app/bridge.py                             window engine
+app/cli.py                                window engine  # the window's command line becomes it (native/src/cli.rs)
+app/engine_pipe.py                        window engine
+app/main.py                               window engine
+engine/*                                  window engine  # cargo test holds setup.rs's sentences to engine/setup's
+server.py                                 window engine
+retrieval.py                              window engine
+encyclopedia.py                           window engine
+content/gaps.json                         window engine  # the guides server.py reads; two Python tests list them
+content/topics/*                          window engine
+
+# The engine's tests. Their made-up library's helper is also seed.py's, for the map tiles of the window's library.
+app/tests/test_*.py                       engine
+app/tests/fixture.py                      window engine
+
+# Read by a test, or compiled into the window, from outside its folder.
+skills/*                                  window engine  # cli.rs compiles SKILL.md in; test_cli.py reads it
+packaging/arch/manifest-v1.json           window engine  # setup.rs's test and test_setup.py read it
+packaging/arch/map-regions.json           window engine  # engine/setup/maps.py reads it from the checkout
+packaging/arch/scan_package.py            engine         # test_what_ships.py imports it
+packaging/systemd/*                       engine         # test_index_build.py reads the units
+packaging/linux/lastbook.desktop          window         # main.rs's test reads its name, icon and command
+tools/validate_topics.py                  engine         # test_validate_topics.py runs it
+tools/make_region_list.py                 engine         # test_maps.py imports it
+
+# What the build and the check themselves are made of. The PKGBUILD pins the two wheels bin/test-deps unpacks for
+# both groups, and both read it; VERSION is native/Cargo.toml's, which bin/test checks first.
+VERSION                                   everything
+native/Cargo.toml                         everything
+native/Cargo.lock                         everything
+packaging/arch/PKGBUILD                   everything
+bin/check                                 everything
+bin/check-changed*                        everything
+bin/test-check-changed                    everything
+bin/test                                  everything
+bin/test-deps                             everything
+.github/workflows/*                       everything
+
+# Checked by what always runs, or by nothing bin/check has: prose, pictures, the installer and its test, the release
+# and packaging scripts (`bash -n`, in tests/install_test.sh), tools nothing here runs (preview.sh, tools/eval, the
+# two for setup's roots, which need the network and which bin/release runs), and agent skills kept for working here
+# (.agents/skills, with Claude Code's links to them in .claude/skills), which nothing builds, ships or tests: the
+# skill the command installs is skills/, above.
+README.md                                 nothing
+CONTRIBUTING.md                           nothing
+CODE_OF_CONDUCT.md                        nothing
+THIRD_PARTY_NOTICES.md                    nothing
+LICENSE                                   nothing
+docs/*                                    nothing
+content/SCHEMA.md                         nothing
+.agents/*                                 nothing
+.claude/*                                 nothing
+.gitignore                                nothing
+.github/ISSUE_TEMPLATE/*                  nothing
+.github/pull_request_template.md          nothing
+install.sh                                nothing
+tests/*                                   nothing
+bin/arch-run                              nothing
+bin/build-packages                        nothing
+bin/collect-packages                      nothing
+bin/release                               nothing
+bin/verify-release                        nothing
+native/dev/preview.sh                     nothing
+tools/eval/*                              nothing
+packaging/setup_roots.py                  nothing
+packaging/check_tls_roots.py              nothing
+packaging/release-notes.md                nothing
+packaging/icon/*                          nothing

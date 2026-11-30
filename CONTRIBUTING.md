@@ -20,7 +20,11 @@ The README explains the layout.
 bin/test
 ```
 
-Run it before you open a pull request. It also drives the window through the scripts in `native/dev/qa` over a small
+Run it before you open a pull request. `bin/check --changed` runs only the tests your change can affect and says what
+it left out (README, "Tests"); if you make a test of the window read one of the engine's files, or the other way round,
+give that file both groups in `bin/check-changed.rules`.
+
+It also drives the window through the scripts in `native/dev/qa` over a small
 made-up library, on a broadway display of its own (`gtk4-broadwayd`, part of `gtk4`), so no window opens: a change to
 what the window shows or how it is reached may need one of them changed, and `native/dev/qa.sh <script> <folder>` keeps
 the pictures they take. If you change the packaging, also run the build: it ends
