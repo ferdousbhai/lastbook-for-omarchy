@@ -120,7 +120,7 @@ class WhatShips(unittest.TestCase):
             (above,) = scan_package.link_problems(plain, 'plain', scan_package.LIBC, glibc=(2, 1))
             self.assertRegex(above, r'^needs glibc [0-9.]+, above the 2\.1 the package may need: plain$')
         # Names that differ from one system to the next are in neither list.
-        for lib in ('libssl.so.3', 'libcrypto.so.3', 'libpoppler.so.160'):
+        for lib in ('libssl.so.3', 'libcrypto.so.3', 'libpoppler.so.160', 'libpoppler-glib.so.8'):
             self.assertNotIn(lib, scan_package.WINDOW_LIBS | scan_package.WHEEL_LIBS)
 
 

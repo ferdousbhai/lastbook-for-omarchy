@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! The PDF reader: one page at a time, drawn by Poppler at the window's width (and the screen's scale, so text stays
+//! The PDF reader: one page at a time, drawn by PDFium at the window's width (and the screen's scale, so text stays
 //! sharp), with page and zoom controls.
 //!
 //! Keys (`act_for`): Left and Right turn pages, Home and End go to the first and the last; Up and Down (and k, j)
@@ -10,7 +10,7 @@
 //! kept (`Kept`), so going back to a page, or to a width or zoom already seen, draws nothing.
 //!
 //! Find in the document (`find`, the bar's button) looks through the text the library extracted from it (/api/text, a
-//! string a page), so it finds what a scanned page holds too, and turns to the page of each match in turn; Poppler
+//! string a page), so it finds what a scanned page holds too, and turns to the page of each match in turn; PDFium
 //! marks the matches on the page on show where the PDF has the text itself. The bar also copies the page's text,
 //! and lists other documents on the same subject (`Related`, which the web view's bar has too).
 
@@ -126,9 +126,6 @@ fn matches(pages: &[String], needle: &str) -> Vec<i32> {
 fn first_from(hits: &[i32], page: i32) -> usize {
     hits.iter().position(|&p| p >= page).unwrap_or(0)
 }
-
-/// A match's place on the page in points, its top left corner and its bottom right.
-type Rect = (f64, f64, f64, f64);
 
 /// A document's extracted text, as it is copied and as find reads it.
 struct Text {
@@ -345,11 +342,21 @@ impl<T: Clone> Kept<T> {
     }
 }
 
+/// The marks over a page: what was looked for on which page, each match's rectangles (pdf::find), and the match on show.
+#[derive(Default)]
+struct Marked {
+    page: i32,
+    q: String,
+    rects: Vec<Vec<pdf::Rect>>,
+    current: Option<usize>,
+}
+
 /// The document on show.
 struct Open {
     id: String,
-    doc: poppler::Document,
     file: PathBuf,
+    /// Each page's size in points; None for a page that has none to draw at.
+    sizes: Vec<Option<(f64, f64)>>,
 }
 
 pub struct Reader {
@@ -364,6 +371,8 @@ pub struct Reader {
     next: gtk::Button,
     note: gtk::Label,
     doc: RefCell<Option<Open>>,
+    /// The id of the document asked for last, which is the one to show when it has been opened.
+    opening: RefCell<String>,
     page: Cell<i32>,
     zoom: Cell<f64>,
     last_width: Cell<i32>,
@@ -376,9 +385,9 @@ pub struct Reader {
     /// The page of each match of what is looked for, and which of them is on show.
     hits: RefCell<Vec<i32>>,
     at: Cell<usize>,
-    /// Over the page: where Poppler finds the matches on it, in points from its top left, and which is on show.
+    /// Over the page: where PDFium finds the matches on it, and which is on show.
     marks: gtk::DrawingArea,
-    marked: RefCell<(Vec<Rect>, Option<usize>)>,
+    marked: RefCell<Marked>,
     /// The page the picture waits for, while it is being drawn. A page that arrives is shown only if it is this one,
     /// so pages that finish out of order never replace the one on show.
     wanted: RefCell<Option<PageKey>>,
@@ -473,6 +482,7 @@ impl Reader {
             next,
             note,
             doc: RefCell::new(None),
+            opening: RefCell::default(),
             page: Cell::new(1),
             zoom: Cell::new(1.0),
             last_width: Cell::new(0),
@@ -486,7 +496,7 @@ impl Reader {
             hits: RefCell::new(Vec::new()),
             at: Cell::new(0),
             marks,
-            marked: RefCell::new((Vec::new(), None)),
+            marked: RefCell::default(),
         });
         on_click(&find_button, &reader, |r| {
             r.find();
@@ -607,6 +617,8 @@ impl Reader {
             return;
         }
         self.doc.replace(None);
+        self.opening.replace(doc_id.to_owned());
+        self.marked.take();
         self.text.replace(None);
         self.hits.borrow_mut().clear();
         self.find.bar.set_search_mode(false);
@@ -660,15 +672,19 @@ impl Reader {
             let Some(file) = library_file(&app.engine.ready.library, rec["path"].as_str().unwrap_or_default()) else {
                 return me.fail(&tr("The file could not be opened."));
             };
-            let Some(doc) = pdf::document(&file) else {
+            let sizes = pdf::open(&file).await;
+            if !app.showing("reader") || *me.opening.borrow() != id {
+                return;   // left, or another document asked for, while this one was opened
+            }
+            let Some(sizes) = sizes else {
                 return me.fail(&tr("The file could not be opened."));
             };
-            if doc.n_pages() == 0 {
+            if sizes.is_empty() {
                 return me.fail(&tr("This document has no pages."));
             }
-            me.total.set_text(&tr!("of {}", omui::i18n::format_int(doc.n_pages().into())));
+            me.total.set_text(&tr!("of {}", omui::i18n::format_int(sizes.len() as i64)));
             me.related.show_for("doc", &id);
-            me.doc.replace(Some(Open { id, doc, file }));
+            me.doc.replace(Some(Open { id, file, sizes }));
             me.go_to(page);
             // Not left where the screen before handed it: in the page field the keys that turn pages are text keys.
             me.picture.grab_focus();
@@ -699,7 +715,7 @@ impl Reader {
     }
 
     fn pages(&self) -> i32 {
-        self.doc.borrow().as_ref().map(|open| open.doc.n_pages()).unwrap_or(0)
+        self.doc.borrow().as_ref().map(|open| open.sizes.len() as i32).unwrap_or(0)
     }
 
     fn turn(self: &Rc<Self>, step: i32) {
@@ -827,27 +843,52 @@ impl Reader {
         self.mark(true);
     }
 
+    /// The size in points of page `page` (from 1) of the document on show.
+    fn page_size(&self, page: i32) -> Option<(f64, f64)> {
+        *self.doc.borrow().as_ref()?.sizes.get(usize::try_from(page - 1).ok()?)?
+    }
+
     /// Marks the matches on the page on show, while the find bar is open; with `scroll`, scrolls to the one on show.
-    fn mark(&self, scroll: bool) {
-        let q = self.find.entry.text();
+    /// Where they are is PDFium's to say, off the main thread: the marks come when it has answered, unless the page
+    /// or what is looked for has changed by then.
+    fn mark(self: &Rc<Self>, scroll: bool) {
+        let q = self.find.entry.text().trim().to_owned();
         let page = self.page.get();
-        let rects = match self.doc.borrow().as_ref().and_then(|open| open.doc.page(page - 1)) {
-            Some(p) if self.find.bar.is_search_mode() && !q.trim().is_empty() => {
-                let (_, h) = p.size();
-                // Poppler measures from the page's foot; the picture is drawn from its top.
-                p.find_text(q.trim()).iter().map(|r| (r.x1(), h - r.y2(), r.x2(), h - r.y1())).collect()
-            }
-            _ => Vec::new(),
+        let open = self.doc.borrow().as_ref().map(|open| (open.id.clone(), open.file.clone()));
+        let Some((id, file)) = open.filter(|_| self.find.bar.is_search_mode() && !q.is_empty()) else {
+            self.marked.take();
+            return self.marks.queue_draw();
         };
-        // The match on show, counted among this page's: the extracted text and Poppler's may count differently, so
-        // it is marked only when Poppler found as many.
+        if self.marked.borrow().page == page && self.marked.borrow().q == q {
+            return self.place_marks(scroll);   // the same page's, found already: only the match on show changes
+        }
+        self.marked.replace(Marked { page, q: q.clone(), ..Default::default() });
+        self.marks.queue_draw();
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let rects = pdf::find(&file, page - 1, &q).await;
+            let Some(me) = me.upgrade() else { return };
+            let still = me.doc.borrow().as_ref().is_some_and(|open| open.id == id) && me.marked.borrow().page == page && me.marked.borrow().q == q;
+            if still {
+                me.marked.borrow_mut().rects = rects;
+                me.place_marks(scroll);
+            }
+        });
+    }
+
+    /// Says which of the marks is the match on show and, with `scroll`, scrolls to it.
+    fn place_marks(&self, scroll: bool) {
+        let page = self.page.get();
+        // The match on show, counted among this page's: the extracted text and PDFium's may count differently, so
+        // it is marked only when PDFium found as many.
         let hits = self.hits.borrow();
         let on_page = hits.iter().filter(|&&p| p == page).count();
         let current = hits.get(self.at.get()).filter(|&&p| p == page).map(|_| self.at.get() - hits.iter().position(|&p| p == page).unwrap_or(0));
-        let current = current.filter(|_| on_page == rects.len());
+        let mut marked = self.marked.borrow_mut();
+        marked.current = current.filter(|_| on_page == marked.rects.len());
         if scroll
-            && let Some(&(_, top, _, _)) = current.and_then(|i| rects.get(i)).or(rects.first())
-            && let Some((w, _)) = self.doc.borrow().as_ref().and_then(|open| pdf::page_size(&open.doc, page - 1))
+            && let Some(&(_, top, _, _)) = marked.current.and_then(|i| marked.rects.get(i)).or(marked.rects.first()).and_then(|m| m.first())
+            && let Some((w, _)) = self.page_size(page)
         {
             // A third of the way down the window, below the page's margin of 18.
             let (shown_w, shown_h) = self.picture.size_request();
@@ -859,23 +900,23 @@ impl Reader {
                 adj.set_value(0.0);
             }
         }
-        self.marked.replace((rects, current));
         self.marks.queue_draw();
     }
 
     fn draw_marks(&self, _area: &gtk::DrawingArea, cr: &gtk::cairo::Context, width: i32) {
-        let page = self.page.get();
-        let Some((w, _)) = self.doc.borrow().as_ref().and_then(|open| pdf::page_size(&open.doc, page - 1)) else { return };
+        let marked = self.marked.borrow();
+        let Some((w, _)) = self.page_size(marked.page) else { return };
         let scale = f64::from(width) / w;
-        let (rects, current) = &*self.marked.borrow();
-        for (i, &(x1, y1, x2, y2)) in rects.iter().enumerate() {
+        for (i, rects) in marked.rects.iter().enumerate() {
             // Yellow as a highlighter's on the paper; the match on show in orange.
-            if Some(i) == *current {
+            if Some(i) == marked.current {
                 cr.set_source_rgba(1.0, 0.55, 0.0, 0.5);
             } else {
                 cr.set_source_rgba(1.0, 0.85, 0.0, 0.4);
             }
-            cr.rectangle(x1 * scale - 1.0, y1 * scale - 1.0, (x2 - x1) * scale + 2.0, (y2 - y1) * scale + 2.0);
+            for &(x1, y1, x2, y2) in rects {
+                cr.rectangle(x1 * scale - 1.0, y1 * scale - 1.0, (x2 - x1) * scale + 2.0, (y2 - y1) * scale + 2.0);
+            }
             let _ = cr.fill();
         }
     }
@@ -924,7 +965,7 @@ impl Reader {
     fn render(self: &Rc<Self>) -> i32 {
         let page = self.page.get();
         let (file, size) = match self.doc.borrow().as_ref() {
-            Some(open) => (open.file.clone(), pdf::page_size(&open.doc, page - 1)),
+            Some(open) => (open.file.clone(), self.page_size(page)),
             None => return 0,
         };
         self.forget_drawing();

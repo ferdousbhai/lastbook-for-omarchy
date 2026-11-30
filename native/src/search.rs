@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Search: the library's most relevant passages (keyword and meaning search fused, encyclopedias included: /api/retrieve)
-//! above the matching documents (/api/find). PDF pages show as thumbnails drawn with Poppler.
+//! above the matching documents (/api/find). PDF pages show as thumbnails drawn with PDFium.
 
 use std::{
     cell::{Cell, RefCell},

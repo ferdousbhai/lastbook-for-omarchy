@@ -25,7 +25,7 @@ reliable way: <a href="Boiling">a rolling boil</a> for one minute kills the germ
 
 
 def pdf(pages):
-    """A PDF with one line of text a page, written by hand: enough for Poppler to draw a page and a thumbnail."""
+    """A PDF with one line of text a page, written by hand: enough for PDFium to draw a page and a thumbnail."""
     objects = ['<< /Type /Catalog /Pages 2 0 R >>',
                '<< /Type /Pages /Kids [%s] /Count %d >>' % (' '.join(f'{4 + 2 * i} 0 R' for i in range(len(pages))), len(pages)),
                '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']

@@ -34,15 +34,17 @@ ARCH = {'x86_64': 'X86-64', 'aarch64': 'AArch64'}
 # The package is built once, against the newest libraries, and installed on machines whose libraries are older. A library
 # whose name differs between the two, or a glibc symbol newer than theirs, loads where it was built and nowhere else. So
 # a library may be linked only if it is named here, which is a decision: its name must be the same on every Omarchy
-# ring. Not libssl or libcrypto (OpenSSL 3 and 4), and not libpoppler.so.N, which is renamed with each Poppler:
-# libpoppler-glib is the stable one.
+# ring. Not libssl or libcrypto (OpenSSL 3 and 4), and nothing of Poppler, whose libpoppler.so.N is renamed with each
+# release: PDF pages are drawn by the PDFium the package ships.
 GLIBC = (2, 43)   # the newest glibc a shipped file may need; raising it is a decision, checked against Omarchy's stable ring
 LIBC = {'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1'}
-# The window: GTK 4 and what it is made of, WebKitGTK 6, Poppler's GLib side, and SQLite (the map files). All in depends=().
+# The window: GTK 4 and what it is made of, WebKitGTK 6, and SQLite (the map files). All in depends=(). PDFium is not
+# linked: the window loads the wheel's libpdfium.so (PDFIUM) when a PDF is opened (native/src/pdf.rs).
 WINDOW_LIBS = LIBC | {'libgtk-4.so.1', 'libgdk_pixbuf-2.0.so.0', 'libgraphene-1.0.so.0', 'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgio-2.0.so.0',
-                      'libcairo.so.2', 'libpango-1.0.so.0', 'libpangocairo-1.0.so.0', 'libwebkitgtk-6.0.so.4', 'libpoppler-glib.so.8', 'libsqlite3.so.0'}
+                      'libcairo.so.2', 'libpango-1.0.so.0', 'libpangocairo-1.0.so.0', 'libwebkitgtk-6.0.so.4', 'libsqlite3.so.0'}
 # The two wheels' native code (libzim's module and library, pypdfium2's libpdfium.so). libzim.so.9 is the wheel's own, shipped beside its module.
 ZIM = 'usr/lib/lastbook-for-omarchy/lib/libzim/libzim.so.9'
+PDFIUM = 'usr/lib/lastbook-for-omarchy/lib/pypdfium2_raw/libpdfium.so'
 WHEEL_LIBS = LIBC | {'libstdc++.so.6', 'librt.so.1', 'libpthread.so.0', 'libzim.so.9'}
 APP_ID = 'lastbook'   # the desktop entry's and the icon's name, as the window's app id (native/src/main.rs)
 WINDOW = 'usr/bin/lastbook'
@@ -133,7 +135,7 @@ def main():
             if u.startswith('/Users/') or any(FIRST_PARTY.search(w) or w == WINDOW for w in where):
                 problems.append(f'path of a person\'s folder {u} in {where[:3]}')
         for need in [P + f for f in ('engine/setup/roots.pem', 'app/engine_pipe.py', 'app/main.py', 'app/bridge.py', 'app/cli.py', 'setup/manifest-v1.json',
-                                      'VERSION', 'encyclopedia.py', 'server.py')] + [ZIM, WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
+                                      'VERSION', 'encyclopedia.py', 'server.py')] + [ZIM, PDFIUM, WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
             if need not in packaged:
                 problems.append(f'missing from the package: {need}')
         if WINDOW in packaged and (root / WINDOW).read_bytes()[:4] != b'\x7fELF':

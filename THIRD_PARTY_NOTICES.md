@@ -18,9 +18,9 @@ Versions are the pins in `packaging/arch/PKGBUILD` (the two wheels) and `native/
 | Xapian and ICU, built into libzim | Xapian 1.4.23, ICU 73.2 | Xapian: GPL-2.0-or-later; ICU: Unicode License (Unicode, Inc. License Agreement - Data Files and Software) | https://xapian.org, https://icu.unicode.org | Upstream: Xapian's source headers at v1.4.23; ICU's `icu4c/LICENSE` at release-73-2. Versions as the wheel's `libzim.version` reports |
 | zstd and liblzma (xz), used by libzim | zstd 1.5.7, liblzma 5.2.6 | zstd: BSD-3-Clause or GPL-2.0-only; liblzma: public domain | https://github.com/facebook/zstd, https://tukaani.org/xz/ | Upstream: zstd's `README.md`, `LICENSE` and `COPYING` at v1.5.7; xz's `COPYING` at v5.2.6. Versions as the wheel's `libzim.version` reports |
 | pypdfium2 | 5.14.0 | Apache-2.0 or BSD-3-Clause; data files CC-BY-4.0 | https://github.com/pypdfium2-team/pypdfium2 | Checked: `pypdfium2-5.14.0.dist-info/licenses/` |
-| PDFium, inside pypdfium2's `libpdfium.so` | as built by pdfium-binaries | BSD-3-Clause (The PDFium Authors) | https://pdfium.googlesource.com/pdfium, https://github.com/bblanchon/pdfium-binaries | Checked: `BUILD_LICENSES/pdfium.txt`, `pdfium-binaries.txt` |
+| PDFium, inside pypdfium2's `libpdfium.so`, which the window draws PDF pages with too | as built by pdfium-binaries | BSD-3-Clause (The PDFium Authors) | https://pdfium.googlesource.com/pdfium, https://github.com/bblanchon/pdfium-binaries | Checked: `BUILD_LICENSES/pdfium.txt`, `pdfium-binaries.txt` |
 | Libraries built into PDFium: abseil, agg 2.3, fast_float, FreeType, ICU, Little CMS, libjpeg-turbo, OpenJPEG, libpng, LLVM libc, simdutf, zlib | as built | Each under its own licence (Apache-2.0, BSD-style, FreeType/FTL, Unicode, MIT, IJG, zlib and others) | see each file | Checked: the full texts are in the wheel's `pypdfium2-5.14.0.dist-info/licenses/data/<platform>/BUILD_LICENSES/` |
-| Rust crates linked into the window (`/usr/bin/lastbook`): gtk4-rs and gtk-rs-core (gtk4, glib, gio, cairo-rs, pango, pangocairo), webkit6, poppler-rs, rusqlite, serde, serde_json, flate2, base64, async-channel, urlencoding, and what they depend on | as locked in `native/Cargo.lock` (111 packages, omui among them: see below) | MIT, or a choice that includes MIT (mostly MIT OR Apache-2.0), for all but five: two under Zlib, one under Apache-2.0 WITH LLVM-exception, one under (MIT OR Apache-2.0) AND Unicode-3.0, and omui under MIT AND ISC | https://crates.io | Checked: each crate's package metadata (`cargo metadata`), not its licence file |
+| Rust crates linked into the window (`/usr/bin/lastbook`): gtk4-rs and gtk-rs-core (gtk4, glib, gio, cairo-rs, pango, pangocairo), webkit6, rusqlite, serde, serde_json, flate2, base64, async-channel, urlencoding, and what they depend on | as locked in `native/Cargo.lock` (111 packages, omui among them: see below) | MIT, or a choice that includes MIT (mostly MIT OR Apache-2.0), for all but five: two under Zlib, one under Apache-2.0 WITH LLVM-exception, one under (MIT OR Apache-2.0) AND Unicode-3.0, and omui under MIT AND ISC | https://crates.io | Checked: each crate's package metadata (`cargo metadata`), not its licence file |
 
 The window's look and shared widgets come from omui (https://github.com/ferdousbhai/omui, MIT), which is linked into
 `/usr/bin/lastbook` and brings two more notices with it:
@@ -74,7 +74,7 @@ their licences allow.
 
 ## Used from the system, not bundled
 
-Python 3, NumPy, the time zone database (tzdata, for the map offer), GTK 4, WebKitGTK 6, Poppler, GStreamer and its plugins, SQLite, glib2 and
+Python 3, NumPy, the time zone database (tzdata, for the map offer), GTK 4, WebKitGTK 6, GStreamer and its plugins, SQLite, glib2 and
 the GCC runtime come from Arch's own packages under their own licences (the PKGBUILD's `depends`).
 
 ## Downloaded by setup, never bundled

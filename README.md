@@ -171,7 +171,7 @@ sources page by page) stays in the language it was written in. The command line 
 
 | Path | What it is |
 |---|---|
-| `native/` | The desktop window: a Rust crate (binary `lastbook`, which is also its app id, desktop entry and icon name) on GTK 4, WebKitGTK 6 and Poppler. It starts the engine as a child process. |
+| `native/` | The desktop window: a Rust crate (binary `lastbook`, which is also its app id, desktop entry and icon name) on GTK 4 and WebKitGTK 6, drawing PDF pages with the PDFium the engine uses. It starts the engine as a child process. |
 | `app/` | The engine's side of the app: the pipe the window talks to (`engine_pipe.py`), the command line (`cli.py`), library lookup and setup hooks (`main.py`), the no-port bridge (`bridge.py`), and tests (`app/tests/`). |
 | `engine/` | Paths, the request handler's base and file rules (`library.py`), saved pages, the help points of `place --nearby` read from the street-level maps (`map_pois.py`) and setup (`engine/setup/`, which also makes the map). |
 | `server.py`, `retrieval.py`, `encyclopedia.py` | The engine: request handler and the fused search (`server.hybrid`), meaning-based search (through Recall), and encyclopedia articles as passages. |
@@ -184,7 +184,7 @@ sources page by page) stays in the language it was written in. The command line 
 ## Run from source
 
 You need Arch's Python 3.14 (the pinned libzim and pypdfium2 wheels are built for it), `python-numpy` from
-pacman, Rust, the GTK 4, WebKitGTK 6 and Poppler development files (the Arch packages in the
+pacman, Rust, the GTK 4 and WebKitGTK 6 development files (the Arch packages in the
 PKGBUILD's `depends`), and a **data folder**. A data folder holds `library-data/catalog.json` (the library) and gets a
 `derived/` folder for the map, indexes, caches and logs. Get one by running the app once and letting setup download a
 pack, or by unzipping a pack from lastbook.org.
@@ -195,7 +195,8 @@ LASTBOOK_DEV=1 PYTHONPATH=$(bin/test-deps) native/target/debug/lastbook --data /
 ```
 
 `bin/test-deps` unpacks the two wheels the PKGBUILD pins and prints their folder. `LASTBOOK_DEV=1` lets the engine
-(`/usr/bin/python3 app/engine_pipe.py`, started by the window) take its dependencies from `PYTHONPATH`. Without `--data`, the engine checks `LASTBOOK_DATA`, the folder chosen last time, and its own data folder.
+(`/usr/bin/python3 app/engine_pipe.py`, started by the window) take its dependencies from `PYTHONPATH`, and the window
+load pypdfium2's `libpdfium.so` from there to draw PDF pages. Without `--data`, the engine checks `LASTBOOK_DATA`, the folder chosen last time, and its own data folder.
 Existing libraries elsewhere are accessed when the person chooses them. If no library is available, it opens setup.
 The full order is in `app/main.py`.
 
