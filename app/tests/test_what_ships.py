@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """What a pack's app shows and ships: encyclopedia articles with their scripts taken out, guide items that open nothing hidden,
-and the guides as the only part of content/ the package scan lets through.
+and the guides as the only part of content/ the package scan lets through, and no native code that would not load on an older system.
 
   python3 -B app/tests/test_what_ships.py [-v]
 
 Uses the made-up library in derived/app-build/testdata. Never packaged."""
-import json, os, sys, unittest
+import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -105,6 +105,23 @@ class WhatShips(unittest.TestCase):
             self.assertTrue(scan_package.GUIDES.search(at + rel), rel)
         for rel in ('SCHEMA.md', 'home-area.json', 'topics/notes.md', 'topics/deeper/x.json'):
             self.assertIsNone(scan_package.GUIDES.search(at + rel), rel)
+
+    def test_the_package_scan_refuses_native_code_that_would_not_load_everywhere(self):
+        sys.path.insert(0, str(ROOT / 'packaging' / 'arch'))
+        import scan_package
+        with tempfile.TemporaryDirectory() as tmp:
+            src, plain, zlib = (Path(tmp) / n for n in ('main.c', 'plain', 'zlib'))
+            src.write_text('int main(void) { return 0; }\n')
+            subprocess.run(['cc', '-o', plain, src], check=True)
+            subprocess.run(['cc', '-o', zlib, src, '-Wl,--no-as-needed', '-lz'], check=True)
+            for allowed in (scan_package.WINDOW_LIBS, scan_package.WHEEL_LIBS):
+                self.assertEqual(scan_package.link_problems(plain, 'plain', allowed), [])
+                self.assertEqual(scan_package.link_problems(zlib, 'zlib', allowed), ['links a library the scan does not allow: zlib -> libz.so.1'])
+            (above,) = scan_package.link_problems(plain, 'plain', scan_package.LIBC, glibc=(2, 1))
+            self.assertRegex(above, r'^needs glibc [0-9.]+, above the 2\.1 the package may need: plain$')
+        # Names that differ from one system to the next are in neither list.
+        for lib in ('libssl.so.3', 'libcrypto.so.3', 'libpoppler.so.160'):
+            self.assertNotIn(lib, scan_package.WINDOW_LIBS | scan_package.WHEEL_LIBS)
 
 
 if __name__ == '__main__':

@@ -173,7 +173,10 @@ fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
 
 fn world_to_lonlat(x: f64, y: f64) -> (f64, f64) {
     let lon = x * 360.0 - 180.0;
-    let lat = (PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees();
+    // sinh, written out: glibc 2.44 gave x86_64's sinh a new symbol version, and a window built against it would not
+    // start on a machine with an older glibc (packaging/arch/scan_package.py, GLIBC).
+    let t = PI * (1.0 - 2.0 * y);
+    let lat = ((t.exp() - (-t).exp()) / 2.0).atan().to_degrees();
     (lon, lat)
 }
 

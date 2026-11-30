@@ -3,8 +3,8 @@
   python3 packaging/arch/scan_package.py lastbook-for-omarchy-<version>-<arch>.pkg.tar.zst
 
 Refused: test code, model files,
-/Users/... and /home/<name> paths, anything in content/ but the guides (gaps.json, topics/*.json), native code not built for the package's architecture or that links a library from outside the package and the system
-(the window, /usr/bin/lastbook, may also link the GTK 4, WebKitGTK, Poppler and GStreamer it depends on), and in our own Python any network module outside the one way out (setup's downloader) and
+/Users/... and /home/<name> paths, anything in content/ but the guides (gaps.json, topics/*.json), native code not built for the package's architecture, or that would not load on a machine with older libraries than
+the one that built it (a library not named below, or a glibc above GLIBC), and in our own Python any network module outside the one way out (setup's downloader) and
 the engine's request handler, which the app runs with no port, and retrieval.py's local (AF_UNIX) socket to Recall. roots.pem must be there: without it setup downloads nothing.
 """
 import argparse
@@ -31,16 +31,25 @@ NET_ALLOWED = {
     P + 'retrieval.py',               # Recall's owner-only Unix socket (checked below: AF_UNIX only)
 }
 ARCH = {'x86_64': 'X86-64', 'aarch64': 'AArch64'}
-SYSTEM_LIBS = re.compile(r'^(libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s|ld-linux-x86-64|ld-linux-aarch64|libz|libglib-2\.0|libgobject-2\.0)\.so')
+# The package is built once, against the newest libraries, and installed on machines whose libraries are older. A library
+# whose name differs between the two, or a glibc symbol newer than theirs, loads where it was built and nowhere else. So
+# a library may be linked only if it is named here, which is a decision: its name must be the same on every Omarchy
+# ring. Not libssl or libcrypto (OpenSSL 3 and 4), and not libpoppler.so.N, which is renamed with each Poppler:
+# libpoppler-glib is the stable one.
+GLIBC = (2, 43)   # the newest glibc a shipped file may need; raising it is a decision, checked against Omarchy's stable ring
+LIBC = {'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1'}
+# The window: GTK 4 and what it is made of, WebKitGTK 6, Poppler's GLib side, and SQLite (the map files). All in depends=().
+WINDOW_LIBS = LIBC | {'libgtk-4.so.1', 'libgdk_pixbuf-2.0.so.0', 'libgraphene-1.0.so.0', 'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgio-2.0.so.0',
+                      'libcairo.so.2', 'libpango-1.0.so.0', 'libpangocairo-1.0.so.0', 'libwebkitgtk-6.0.so.4', 'libpoppler-glib.so.8', 'libsqlite3.so.0'}
+# The two wheels' native code (libzim's module and library, pypdfium2's libpdfium.so). libzim.so.9 is the wheel's own, shipped beside its module.
+ZIM = 'usr/lib/lastbook-for-omarchy/lib/libzim/libzim.so.9'
+WHEEL_LIBS = LIBC | {'libstdc++.so.6', 'librt.so.1', 'libpthread.so.0', 'libzim.so.9'}
 APP_ID = 'lastbook'   # the desktop entry's and the icon's name, as the window's app id (native/src/main.rs)
 WINDOW = 'usr/bin/lastbook'
 # The background indexer (packaging/systemd): its user service, the path unit that starts it when Recall appears, and the
 # drop-in that has every login want them.
 UNITS = ('usr/lib/systemd/user/lastbook-index.service', 'usr/lib/systemd/user/lastbook-index.path',
          'usr/lib/systemd/user/default.target.d/lastbook-index.conf')
-# What the window links besides SYSTEM_LIBS: the GTK 4 stack, WebKitGTK 6, Poppler and GStreamer, all in depends=().
-WINDOW_LIBS = re.compile(r'^(libgtk-4|libgdk_pixbuf-2\.0|libgio-2\.0|libgmodule-2\.0|libpango(cairo)?-1\.0|libcairo(-gobject)?|libharfbuzz|libgraphene-1\.0|'
-                         r'libwebkitgtk-6\.0|libjavascriptcoregtk-6\.0|libpoppler-glib|libgst[a-z]*-1\.0|libsoup-3\.0|libsqlite3)\.so')   # sqlite: the map files
 
 
 def bad_name(name):
@@ -56,6 +65,19 @@ def net_imports(source):
         elif isinstance(node, ast.ImportFrom) and node.module:
             out.add(node.module)
     return sorted(m for m in out if m in NET_MODULES or m.split('.')[0] in {'requests', 'urllib3', 'xmlrpc'})
+
+
+def link_problems(path, rel, allowed, glibc=GLIBC):
+    """Why the ELF file at `path` (named `rel` in the package) would not load everywhere: each library it links that is
+    not in `allowed`, and the glibc it needs when that is above `glibc`."""
+    def readelf(flag):
+        return subprocess.run(['readelf', flag, str(path)], capture_output=True, text=True, check=True).stdout
+    out = [f'links a library the scan does not allow: {rel} -> {lib}'
+           for lib in re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', readelf('-d')) if lib not in allowed]
+    needs = max((tuple(map(int, v.split('.'))) for v in re.findall(r'Name: GLIBC_(\d+(?:\.\d+)+)', readelf('-V'))), default=glibc)
+    if needs > glibc:
+        out.append(f'needs glibc {".".join(map(str, needs))}, above the {".".join(map(str, glibc))} the package may need: {rel}')
+    return out
 
 
 def main():
@@ -105,16 +127,13 @@ def main():
                 head = subprocess.run(['readelf', '-h', str(p)], capture_output=True, text=True).stdout
                 if machine not in head:
                     problems.append(f'not {machine}: {rel}')
-                dyn = subprocess.run(['readelf', '-d', str(p)], capture_output=True, text=True).stdout
-                beside = {q.name for q in p.parent.iterdir()}
-                for lib in re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', dyn):
-                    if lib not in beside and not SYSTEM_LIBS.match(lib) and not rel.startswith(P + 'lib/') and not (rel == WINDOW and WINDOW_LIBS.match(lib)):
-                        problems.append(f'links outside the package and the system: {rel} -> {lib}')
+                # Native code ships in two places only; anywhere else it may link nothing.
+                problems += link_problems(p, rel, WINDOW_LIBS if rel == WINDOW else WHEEL_LIBS if rel.startswith(P + 'lib/') else set())
         for u, where in user_paths.items():
             if u.startswith('/Users/') or any(FIRST_PARTY.search(w) or w == WINDOW for w in where):
                 problems.append(f'path of a person\'s folder {u} in {where[:3]}')
         for need in [P + f for f in ('engine/setup/roots.pem', 'app/engine_pipe.py', 'app/main.py', 'app/bridge.py', 'app/cli.py', 'setup/manifest-v1.json',
-                                      'VERSION', 'encyclopedia.py', 'server.py')] + [WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
+                                      'VERSION', 'encyclopedia.py', 'server.py')] + [ZIM, WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
             if need not in packaged:
                 problems.append(f'missing from the package: {need}')
         if WINDOW in packaged and (root / WINDOW).read_bytes()[:4] != b'\x7fELF':
