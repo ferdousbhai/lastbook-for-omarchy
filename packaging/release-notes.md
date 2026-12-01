@@ -1,12 +1,8 @@
-Lastbook for Omarchy v1.5.0 makes the library work better with your own AI agent, and offers the street map of where you are.
+Lastbook for Omarchy v1.5.1 fixes Find in a page, and installs on older Omarchy rings.
 
-- The agent skill is half the size and tells an agent to answer as Lastbook's built-in assistant once did: search, read the page, cite it, and keep the library and its own knowledge apart.
-- `lastbook search --read` returns the whole page behind the best four results, so one command is often enough to answer from. Search output no longer carries fields only the window uses, and says when it matched by words only.
-- When you are online somewhere no installed street map covers, Lastbook offers that region's streets as it opens: one press downloads it. First-run setup and Library and downloads suggest the same regions.
-- Lastbook reads where you are from Omarchy's weather location or time zone, or you can type your town; nothing is sent to find you. A switch under Map in Library and downloads turns the offer off.
-- `lastbook place` and `lastbook status` tell an agent when no street map covers where the computer is, for it to pass on. No command downloads anything.
-- The library's files are at `~/.local/share/Lastbook/library` after any `lastbook` command, not only after the window has opened.
-- The README and docs are rewritten for new users, with how this fork differs from Lastbook.
+- Find in a web page shows the number of the match that is highlighted. Two quick presses of Enter could leave the count at 1 while the page showed the next match, and so could changing the words after stepping.
+- PDFs are drawn with the PDFium the package already ships. Poppler is no longer needed, and its library is named differently from one Omarchy ring to the next.
+- The x86_64 window of 1.5.0 needed glibc 2.44, which older rings lack. The package now refuses, as it is built, any program that would not load there.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
