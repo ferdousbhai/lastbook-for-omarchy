@@ -97,6 +97,39 @@ Search by meaning needs an index of the library, which the `lastbook-index` user
 through Recall (an hour or more for a new library; `lastbook status` shows how far it is, and `lastbook index` builds it
 in the foreground). To switch it off: `systemctl --user mask lastbook-index.service lastbook-index.path`.
 
+## Search from the Omarchy shell
+
+An Omarchy shell plugin (`manifest.json`, `plugin/`) puts the library one key away, without opening the window: a
+panel where you type a question and the best eight passages appear as you type, each with its title, where it comes
+from (the publisher or encyclopedia, with the page, the moment in a video or the section) and a line of the passage.
+Up and Down move, Enter opens that page in Lastbook, Esc closes.
+
+![The Lastbook search panel](docs/shell-plugin.png)
+
+```bash
+omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable   # add it, with its icon on the bar
+omarchy plugin update ferdousbhai.lastbook                                           # update it
+omarchy plugin remove ferdousbhai.lastbook                                           # remove it
+```
+
+It needs Lastbook itself, the `lastbook-for-omarchy` package ([Install](#install)), with a library set up; without
+them the panel says which is missing, and Enter opens Lastbook where a library is still to be set up or downloaded.
+
+Open the panel with the book icon the plugin adds to the bar, or with a key: in `~/.config/hypr/bindings.lua`,
+
+```lua
+o.bind("SUPER + CTRL + L", "Lastbook search", { panel = "ferdousbhai.lastbook" })
+```
+
+(any free key; from a script, `omarchy-shell shell toggle ferdousbhai.lastbook`).
+
+The plugin runs the `lastbook` command and nothing else: `lastbook status` once as the panel opens,
+`lastbook search --limit 8 -- QUESTION` a quarter of a second after you stop typing (one at a time; of what you type
+while one runs, only the last is asked), and `lastbook open -- DOC_ID [PAGE]` for Enter. It makes no network request,
+downloads nothing, and runs nothing while the panel is closed: the bar icon has no timer behind it. A search takes
+the time the command takes, about a second on a large library, since each one starts the engine anew. Titles and
+passages are other people's text: they are shown as plain text, cut to length, and never become part of a command.
+
 ## How it differs from Lastbook
 
 | | Lastbook (upstream) | Lastbook for Omarchy |
@@ -186,6 +219,7 @@ sources page by page) stays in the language it was written in. The command line 
 | `content/` | The curated guides (`topics/*.json`) and what curators looked for and did not find (`gaps.json`). Format: `content/SCHEMA.md`. |
 | `packaging/` | The Arch package (`arch/`: PKGBUILD, the manifest and map region list it ships, the package scan), the desktop entry (`linux/`), the icon (`icon/`), the TLS roots tools. |
 | `tools/` | Curator helper (`validate_topics.py`), the map area list's maker (`make_region_list.py`), and the retrieval check (`eval/`). |
+| `manifest.json`, `plugin/` | The Omarchy shell plugin: a search panel (`SearchPanel.qml`, `PanelCard.qml`), the `lastbook` commands it runs (`Backend.qml`), its bar icon (`Widget.qml`) and its words (`i18n/`). Not part of the package: Omarchy installs it from this repository ([Search from the Omarchy shell](#search-from-the-omarchy-shell)). |
 | `docs/` | How the window and the engine talk (`ENGINE.md`), the setup contract (`SETUP-API.md`) and how the offline map is put together (`MAPS.md`). |
 
 ## Run from source
@@ -252,7 +286,9 @@ GLib warning fails the run; a script with a stand-in engine beside it shows what
 when it fails, and while a download runs) and the engine's (`python3 -m unittest`, with libzim and pypdfium2 from the
 PKGBUILD's pinned wheels, `bin/test-deps`). `test_bridge` builds its own made-up library, which `test_cli` runs the commands against; `test_semantic` runs a stand-in
 Recall; the others run without a library. `bin/test window` or `bin/test engine` runs one of the two alone. `bin/check`
-adds the installer test, and is what a release must pass.
+adds the installer test and the shell plugin's (`tests/plugin_test.sh`: the real panel driven offscreen in a Quickshell of
+its own, against a stand-in `lastbook` with a made-up library; `--look DIR` saves pictures of its views), and is what a
+release must pass.
 
 `bin/check --changed [BASE]` runs only the groups of tests that what changed since BASE (by default, since the branch
 left `main`) can affect, by the table in `bin/check-changed.rules`, and names them first with those it skips; `--list`

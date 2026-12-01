@@ -5,7 +5,8 @@
 #
 # What bin/check runs whatever changed is not here: the test of these rules, tests/install_test.sh (`bash -n` on
 # every script, install.sh's pinned hash, the install commands' pinned SHA-256, the installer on stubbed pacman) and
-# tests/release_test.sh (what bin/release refuses), seconds together.
+# tests/release_test.sh (what bin/release refuses) and tests/plugin_test.sh (the Omarchy shell plugin, driven offscreen
+# against a stand-in command), seconds together.
 #
 #   window  bin/test window: cargo test, then the window built with feature `qa` and driven through native/dev/qa
 #   engine  bin/test engine: the Python tests, app/tests/test_*.py
@@ -62,7 +63,8 @@ bin/test-deps                             everything
 # Checked by what always runs, or by nothing bin/check has: prose, pictures, the installer and its test, the release
 # and packaging scripts (`bash -n`, in tests/install_test.sh), tools nothing here runs (preview.sh, tools/eval, the
 # two for setup's roots, which need the network and which bin/release runs), and agent skills kept for working here
-# (.agents/skills, with Claude Code's links to them in .claude/skills), which nothing builds, ships or tests: the
+# (.agents/skills; no link to them is committed, since Omarchy refuses a plugin whose repository holds a symbolic
+# link, which tests/plugin_test.sh checks), which nothing builds, ships or tests: the
 # skill the command installs is skills/, above.
 README.md                                 nothing
 CONTRIBUTING.md                           nothing
@@ -76,6 +78,8 @@ content/SCHEMA.md                         nothing
 .gitignore                                nothing
 .github/ISSUE_TEMPLATE/*                  nothing
 .github/pull_request_template.md          nothing
+manifest.json                             nothing        # the shell plugin: tests/plugin_test.sh, every run
+plugin/*                                  nothing
 install.sh                                nothing
 tests/*                                   nothing
 bin/arch-run                              nothing

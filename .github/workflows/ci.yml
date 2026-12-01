@@ -111,6 +111,19 @@ jobs:
             ~/.cargo/registry/cache
             native/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+  # The Omarchy shell plugin (manifest.json, plugin/): the real panel in a Quickshell of its own, offscreen, against a
+  # stand-in `lastbook` and stand-ins for the Omarchy shell's own types (tests/plugin/qs). Every run, whatever changed.
+  plugin:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Arch packages
+        run: pacman -Syu --noconfirm --needed git python quickshell qt6-declarative
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          git config --global --add safe.directory "$PWD"
+          tests/plugin_test.sh
   installer:
     runs-on: ubuntu-24.04
     steps:

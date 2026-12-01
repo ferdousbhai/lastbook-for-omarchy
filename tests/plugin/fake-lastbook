@@ -1,0 +1,71 @@
+#!/usr/bin/python3 -I
+"""Stands in for the `lastbook` command in the plugin's checks (tests/plugin_test.sh): it answers `status`, `search`
+and `open` with a made-up library, so the checks need no library, engine or window, and writes every call to
+LASTBOOK_FAKE_LOG, one line a call with each argument in brackets, with `begin`/`end` around a call that prints.
+
+LASTBOOK_FAKE_MODE: `ok`; `nolibrary` (every command fails as the real one does with no library); `hang` (never
+answers). The question picks the answer: `none`, `words`, `markup` (titles shaped like markup, oversized passages,
+ids that are not ids, more results than asked for), `broken` (not JSON), `slow …` (takes over a second)."""
+import json, os, sys, time
+
+args = sys.argv[1:]
+mode = os.environ.get('LASTBOOK_FAKE_MODE', 'ok')
+
+
+def log(line):
+    with open(os.environ['LASTBOOK_FAKE_LOG'], 'a', encoding='utf-8') as f:
+        f.write(line + '\n')
+
+
+call = ''.join(f'[{a}]' for a in args) or '[]'
+if not args or args[0] == 'open':
+    log(call)
+    sys.exit(0)
+log('begin ' + call)
+try:
+    if mode == 'hang':
+        time.sleep(60)
+    if mode == 'nolibrary':
+        print('lastbook: No library yet: run `lastbook` to set one up.', file=sys.stderr)
+        sys.exit(1)
+    if args[0] == 'status':
+        print(json.dumps({'version': '1.5.1', 'library': '/home/you/.local/share/Lastbook/library',
+                          'counts': {'documents': 314, 'pdfs': 148, 'pages': 12894, 'videos': 41, 'encyclopedias': 2}}))
+        sys.exit(0)
+    if args[:4] != ['search', '--limit', '8', '--'] or len(args) != 5:
+        print('lastbook: unexpected arguments', file=sys.stderr)
+        sys.exit(2)
+    query = args[4]
+    hits = [
+        {'doc_id': 'first-aid-field-guide', 'title': 'First aid field guide', 'publisher': 'Field Press', 'year': 2019, 'kind': 'pdf',
+         'trust': 'Reference', 'page': 12, 't': None,
+         'excerpt': 'Cool the burn under cool running water for at least twenty minutes. Do not use ice, butter or ointments.'},
+        {'doc_id': 'video-campfire-burns', 'title': 'Treating burns away from help', 'publisher': 'Trail School', 'year': 2021,
+         'kind': 'video', 'trust': 'Community', 'page': None, 't': 185.4,
+         'excerpt': 'so once it has cooled, cover it loosely with a clean dry cloth'},
+        {'doc_id': 'zim:pocket_medical.zim/Burn', 'title': 'Burn', 'publisher': 'Pocket Medical', 'encyclopedia': 'Pocket Medical Encyclopedia',
+         'kind': 'article', 'section': 'Treatment', 'page': None, 't': None,
+         'excerpt': 'Small burns are managed with cooling, cleaning and a dressing; large or deep burns need trained care.'},
+    ]
+    out = {'query': query, 'results': hits}
+    if query.startswith('slow'):
+        time.sleep(1.2)
+    if query == 'none':
+        out['results'] = []
+    elif query == 'words':
+        out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
+    elif query == 'broken':
+        print('Traceback (most recent call last):')
+        sys.exit(0)
+    elif query == 'markup':
+        bad = {'doc_id': 'safe-water', 'title': '<img src="https://example.invalid/t.png"><b>Bold</b> &amp; <a href="file:///etc/passwd">link</a>',
+               'publisher': '<i>Press</i>\u202e', 'kind': 'pdf', 'page': 2, 't': None,
+               'excerpt': '<h1>Loud</h1>\nline two\tand more ' + 'x' * 5000}
+        out['results'] = [
+            {**bad, 'doc_id': '--data'}, {**bad, 'doc_id': 'two\nlines'}, {**bad, 'title': ''}, {**bad, 'doc_id': 7}, 'not a result', None,
+            bad,
+            {**bad, 'title': 'T' * 5000, 'page': '7; touch pwned', 'publisher': 'P' * 5000},
+        ] + [{**hits[0], 'doc_id': f'filler-{n}', 'title': f'Filler {n}'} for n in range(12)]
+    print(json.dumps(out, ensure_ascii=False))
+finally:
+    log('end')

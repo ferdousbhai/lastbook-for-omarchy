@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "ferdousbhai.lastbook",
+  "name": "Lastbook",
+  "version": "1.0.0",
+  "author": "Ferdous Bhai",
+  "license": "MIT",
+  "description": "Search your offline survival library from anywhere on the desktop: type a question, see the best eight passages from Lastbook's manuals, videos and encyclopedias as you type, and press Enter to open that page in Lastbook. Everything is searched on this computer, with no network. Needs the lastbook-for-omarchy package and a library set up in it.",
+  "kinds": ["panel", "bar-widget"],
+  "entryPoints": {"panel": "plugin/SearchPanel.qml", "barWidget": "plugin/Widget.qml"},
+  "barWidget": {
+    "displayName": "Lastbook",
+    "description": "Opens the Lastbook search panel.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

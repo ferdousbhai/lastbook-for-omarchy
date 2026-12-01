@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Every check a release must pass, run on this machine: the tests (bin/test, which also checks that native/Cargo.toml has
 # VERSION's version), then `bash -n` on the scripts, install.sh's shared add_signed_repo hash, the install commands'
-# pinned SHA-256 and install.sh itself against stubbed pacman (tests/install_test.sh), and what bin/release refuses
-# (tests/release_test.sh).
+# pinned SHA-256 and install.sh itself against stubbed pacman (tests/install_test.sh), what bin/release refuses
+# (tests/release_test.sh), and the Omarchy shell plugin driven offscreen (tests/plugin_test.sh).
 #
 #   bin/check                        # everything
 #   bin/check --changed [BASE]       # only the groups of tests the change can affect
@@ -63,6 +63,8 @@ elif ((${#run[@]})); then
 fi
 tests/install_test.sh
 tests/release_test.sh
+step "the Omarchy shell plugin (tests/plugin_test.sh)"
+tests/plugin_test.sh
 
 if ((${#skipped[@]})); then
   # Not the full run's line: what was skipped has not passed.
