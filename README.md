@@ -119,6 +119,8 @@ omarchy plugin update ferdousbhai.lastbook                                      
 omarchy plugin remove ferdousbhai.lastbook                                           # remove it
 ```
 
+After an update the bar may keep running the previous version: the Omarchy shell (up to at least 4.6.0rc2) re-creates an updated plugin from code it loaded earlier ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
+
 It needs Lastbook itself, the `lastbook-for-omarchy` package ([Install](#install)), with a library set up; without
 them the panel says which is missing, and Enter opens Lastbook where a library is still to be set up or downloaded.
 
