@@ -39,6 +39,9 @@ want = {'schemaVersion': 1, 'id': 'ferdousbhai.lastbook', 'name': 'Lastbook', 'a
 for key, value in want.items():
     assert m.get(key) == value, f'manifest.json: {key} is {m.get(key)!r}'
 assert re.fullmatch(r'\d+\.\d+\.\d+', m['version']) and m['description'] and m['barWidget']['displayName'] == 'Lastbook'
+# What the plugin marketplace takes at most, in characters.
+for key, most in {'id': 128, 'name': 120, 'author': 120, 'license': 120, 'version': 64, 'description': 500}.items():
+    assert len(m[key]) <= most, f'manifest.json: {key} is {len(m[key])} characters, and the marketplace takes {most}'
 for entry in m['entryPoints'].values():
     assert (root / entry).is_file(), entry
 catalog = json.loads((root / 'plugin/i18n/en.json').read_text())
