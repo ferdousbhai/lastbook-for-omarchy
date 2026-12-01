@@ -34,8 +34,9 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # own text) run an installer only after checking it: a release's install.sh by its version, with the SHA-256 it
   # must have. Nothing there pipes a download into a shell. Lastbook's pinned file is this tree's install.sh
   # (bin/release refuses a pin that is not what its version published), so a change to install.sh needs the pin moved
-  # to the version that will carry it. Recall's installer is another repository's: its version and SHA-256 cannot be
-  # checked from here, only that the window gives the README's.
+  # to the version that will carry it. Recall's installer is another repository's: its version and SHA-256 would only
+  # go stale here, so every page, the window and install.sh point at that project's own install instructions, and
+  # install.sh neither downloads nor runs another project's installer.
   pinned=0
   while read -r page; do
     if grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' "$page"; then
@@ -49,9 +50,17 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
     done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
   done < <(git ls-files README.md CONTRIBUTING.md 'docs/*.md' packaging/release-notes.md 'skills/*.md' 'native/src/*.rs')
   check "the README has a checked install command" [ "$pinned" -ge 1 ]
-  recall_pin() { grep -o "recall-for-omarchy/releases/download/v[0-9.]*/install.sh\|[0-9a-f]\{64\}  install.sh" "$1" | grep -A1 '^recall-for-omarchy' | tr '\n' ' '; }
-  check "the README checks Recall's installer" grep -qE '^recall-for-omarchy/releases/download/v[0-9.]+/install\.sh [0-9a-f]{64}  install\.sh $' <<< "$(recall_pin README.md)"
-  check "the window gives the README's command for Recall" [ "$(recall_pin native/src/search.rs)" = "$(recall_pin README.md)" ]
+  recall_page='https://github.com/ferdousbhai/recall-for-omarchy#install'
+  for page in README.md native/src/search.rs install.sh; do
+    check "$page points at Recall's own install instructions" grep -qF "$recall_page" "$page"
+  done
+  # No page, script or text of the window carries a command for Recall's installer (a release of it, or a copy on the
+  # website), and the one SHA-256 written beside an install.sh anywhere is this tree's.
+  check "nothing names an installer of Recall" not git grep -qE 'recall(-for-omarchy)?/(releases/[^ ]*/)?install\.sh' -- . ':!tests/install_test.sh'
+  check "the only installer SHA-256 written anywhere is this tree's" [ "$(git grep -ohE '[0-9a-f]{64}  install\.sh' -- . | sort -u)" = "$(sha256sum install.sh | cut -d' ' -f1)  install.sh" ]
+  check "install.sh shows no download piped into a shell" not grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' install.sh
+  # The one download install.sh makes is the package-signing key, checked against the pinned fingerprint.
+  check "install.sh downloads the signing key and nothing else" [ "$(grep -c 'curl ' install.sh)" = 1 ]
   ((fail == 0)) || exit 1
   if ! unshare -rm true 2>/dev/null; then
     echo "skip install_test: unprivileged user namespaces are unavailable" >&2
@@ -67,8 +76,10 @@ if [[ ! -f /etc/pacman.conf || ! -d /etc/pacman.d ]]; then
   echo "install_test: /etc/pacman.conf and /etc/pacman.d must exist (they are never written)" >&2
   exit 1
 fi
-# Stubs: pacman logs its arguments, curl
-# "downloads" an empty key, gpg reports the pinned fingerprint for it.
+# Stubs: pacman logs its arguments, curl "downloads" an empty key and logs what it was asked for, gpg reports the
+# pinned fingerprint for it. `lastbook` stands in for the installed command (install.sh runs it through
+# LASTBOOK_COMMAND), and id, getent and runuser make a desktop user, "tester", whose home is /root/tester: runuser
+# cannot change user in this namespace, so it writes down who the command was to run as, and runs it.
 mkdir -p "$work/bin"
 cat >"$work/bin/pacman" <<'STUB'
 #!/bin/sh
@@ -87,7 +98,33 @@ exit 0
 STUB
 cat >"$work/bin/curl" <<'STUB'
 #!/bin/sh
+echo "curl $*" >>"$CURL_LOG"
 while [ $# -gt 0 ]; do [ "$1" = -o ] && : >"$2"; shift; done
+STUB
+cat >"$work/bin/lastbook" <<'STUB'
+#!/bin/sh
+echo "lastbook $* (as ${STUB_RAN_AS:-nobody}, HOME=$HOME)" >>"$SKILL_LOG"
+[ -z "${STUB_SKILL_REFUSES:-}" ] || { echo "lastbook: could not install the skill: it is not Lastbook's" >&2; exit 1; }
+mkdir -p "$HOME/.agents/skills/lastbook" && : >"$HOME/.agents/skills/lastbook/SKILL.md"
+STUB
+real_id=$(command -v id) real_getent=$(command -v getent)
+cat >"$work/bin/id" <<STUB
+#!/bin/sh
+[ "\$*" = "-u tester" ] && { echo 1000; exit 0; }
+exec $real_id "\$@"
+STUB
+cat >"$work/bin/getent" <<STUB
+#!/bin/sh
+[ "\$*" = "passwd tester" ] && { echo 'tester:x:1000:1000::/root/tester:/bin/bash'; exit 0; }
+exec $real_getent "\$@"
+STUB
+cat >"$work/bin/runuser" <<'STUB'
+#!/bin/sh
+[ "$1" = -u ] && [ "$3" = -- ] || { echo "runuser: unexpected arguments: $*" >&2; exit 1; }
+STUB_RAN_AS=$2
+export STUB_RAN_AS
+shift 3
+exec "$@"
 STUB
 cat >"$work/bin/uname" <<'STUB'
 #!/bin/sh
@@ -96,13 +133,14 @@ STUB
 fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' install.sh)
 printf '#!/bin/sh\necho "pub:u:4096:1:A89CA1A6A1E74251:1:::u:::scESC:"\necho "fpr:::::::::%s:"\n' "$fingerprint" >"$work/bin/gpg"
 chmod 755 "$work/bin/"*
-export PATH="$work/bin:$PATH" PACMAN_LOG="$work/pacman.log" SUDO_USER=root
+export PATH="$work/bin:$PATH" PACMAN_LOG="$work/pacman.log" CURL_LOG="$work/curl.log" SKILL_LOG="$work/skill.log" SUDO_USER=root
+export LASTBOOK_COMMAND="$work/bin/lastbook"
 
 # A fresh scratch /etc and /root for each scenario.
 setup() {
   local s="$work/scene"
   umount -q /etc/pacman.conf /etc/pacman.d /root 2>/dev/null || true
-  rm -rf "${s:?}" "$PACMAN_LOG"
+  rm -rf "${s:?}" "$PACMAN_LOG" "$SKILL_LOG"
   mkdir -p "$s/pacman.d" "$s/root/.config/omarchy/hooks/pre-refresh-pacman.d"
   printf '[options]\nArchitecture = auto\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' >"$s/pacman.conf"
   mount --bind "$s/pacman.conf" /etc/pacman.conf
@@ -112,10 +150,12 @@ setup() {
 hooks=/root/.config/omarchy/hooks/pre-refresh-pacman.d
 # What the last install asked for, whichever way it installed (omarchy-pkg-add on Omarchy).
 installed() { grep -E '^(pacman -Syu|omarchy-pkg-add) ' "$PACMAN_LOG" | tail -1 | sed -E 's/^(pacman -Syu --needed --noconfirm|omarchy-pkg-add) //'; }
+# The package commands of the last run, in order, without the database sync and the check that it is there.
+transactions() { grep -vE '^pacman (-Sy|-Q .*)$' "$PACMAN_LOG" | tr '\n' ';'; }
 count_include() { grep -cxF "Include = /etc/pacman.d/$1.conf" /etc/pacman.conf || true; }
 
 setup
-# Nobody is at a terminal here, so Recall is never offered: the installer says how to add it, unless it is there already.
+# Recall is another project's: the installer says where its install instructions are, unless it is there already.
 export LASTBOOK_RECALL_COMMAND=no-such-recall-command
 bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
 check "install.sh installs lastbook-for-omarchy" [ "$(installed)" = "lastbook-for-omarchy" ]
@@ -123,19 +163,47 @@ check "the repository config is written" grep -qx 'Server = https://github.com/f
 check "the repository requires signatures" grep -qx 'SigLevel = Required DatabaseRequired' /etc/pacman.d/lastbook-for-omarchy.conf
 check "the Include line is added" [ "$(count_include lastbook-for-omarchy)" = 1 ]
 check "the Omarchy hook is installed" [ -x "$hooks/lastbook-for-omarchy" ]
-check "it says how to add Recall, without installing it" grep -q 'ferdousbhai.com/recall/install.sh' "$work/out"
+check "it says where Recall's install instructions are" grep -qx '  https://github.com/ferdousbhai/recall-for-omarchy#install' "$work/out"
 check "it never installs Recall itself" not grep -q recall "$PACMAN_LOG"
+check "it prints no command that pipes into a shell" not grep -qE '\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh' "$work/out"
+check "it prints no command for another installer" not grep -qE 'curl|install\.sh' "$work/out"
+# omarchy-pkg-add only adds what is missing: the pacman after it brings an installed copy to the repository's version.
+check "an installed copy is brought up to date" [ "$(transactions)" = 'omarchy-pkg-add lastbook-for-omarchy;pacman -S --needed --noconfirm lastbook-for-omarchy;' ]
 check "the installer says it is done" grep -q '^Done' "$work/out"
 # The skill belongs to the desktop user. Here the installer runs as root itself, so it writes none and says how.
 check "as root it says how to install the agent skill" grep -qx 'For AI agents, as your desktop user: lastbook skill install' "$work/out"
 check "as root it writes no skill" [ ! -e /root/.agents ]
+check "as root it does not run the command" [ ! -e "$SKILL_LOG" ]
+check "it says how to add the search panel" grep -qx 'Search in the bar: omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable' "$work/out"
 check "it names the command line" grep -q 'lastbook --help' "$work/out"
 check "updates come through omarchy update" grep -q 'omarchy update' "$work/out"
 LASTBOOK_RECALL_COMMAND=true bash install.sh >"$work/have-recall.out" 2>&1
-check "with Recall already installed it does not suggest it" not grep -q 'recall/install.sh' "$work/have-recall.out"
+check "with Recall already installed it does not suggest it" not grep -qi 'recall' "$work/have-recall.out"
 bash install.sh --yes >/dev/null 2>&1
 check "re-running (with --yes) keeps one Include line" [ "$(count_include lastbook-for-omarchy)" = 1 ]
 check "on Omarchy it never runs pacman -Syu (Omarchy's update guard aborts it)" not grep -q '^pacman -Syu' "$PACMAN_LOG"
+
+# A desktop user ran sudo: the agent skill is installed as them, in their home, and said.
+setup
+mkdir -p /root/tester/.config/omarchy
+SUDO_USER=tester bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
+check "the skill is installed as the desktop user, in their home" [ "$(cat "$SKILL_LOG")" = 'lastbook skill install (as tester, HOME=/root/tester)' ]
+check "the skill is in the desktop user's home" [ -e /root/tester/.agents/skills/lastbook/SKILL.md ]
+check "root's home gets no skill" [ ! -e /root/.agents ]
+check "it says the skill is there, and how to take it out" grep -qx 'Coding agents have the lastbook skill (take it out with: lastbook skill uninstall)' "$work/out"
+check "the Omarchy hook is the desktop user's" [ -x /root/tester/.config/omarchy/hooks/pre-refresh-pacman.d/lastbook-for-omarchy ]
+# A refusal (a skill of that name that is not Lastbook's) is a note: the install still succeeds.
+setup
+status=0
+SUDO_USER=tester STUB_SKILL_REFUSES=1 bash install.sh >"$work/out" 2>&1 || status=$?
+check "a refused skill does not fail the installer" [ "$status" = 0 ]
+check "a refused skill is a note saying how to see why" grep -qx 'The agent skill was not installed. To see why, as tester: lastbook skill install' "$work/out"
+check "and the installer still says it is done" grep -q '^Done' "$work/out"
+check "and does not claim the skill" not grep -q 'Coding agents have' "$work/out"
+# pkexec names the caller by number.
+setup
+env -u SUDO_USER PKEXEC_UID=0 USER=root bash install.sh >"$work/out" 2>&1
+check "run by root itself, by pkexec too, it says how to install the skill" grep -qx 'For AI agents, as your desktop user: lastbook skill install' "$work/out"
 
 setup
 status=0
@@ -185,6 +253,11 @@ for tool in bash sh sed grep mktemp rm tee id getent cut install chown chmod cat
 done
 PATH="$work/plain" bash install.sh >"$work/plain.out" 2>&1 || true
 check "without Omarchy it installs in one pacman -Syu" grep -qx 'pacman -Syu --needed --noconfirm lastbook-for-omarchy' "$PACMAN_LOG"
+check "without Omarchy there is no second transaction" [ "$(transactions)" = 'pacman -Syu --needed --noconfirm lastbook-for-omarchy;' ]
+
+# In every run above, the one thing downloaded was the package-signing key: never another project's installer.
+check "only the signing key was ever downloaded" not grep -qv -- '-signing-key\.asc -o ' "$CURL_LOG"
+check "the signing key was downloaded" grep -q 'lastbook-for-omarchy-signing-key.asc' "$CURL_LOG"
 
 umount -q /etc/pacman.conf /etc/pacman.d /root 2>/dev/null || true
 if (( fail )); then

@@ -14,27 +14,24 @@ native Omarchy app ([what changed](#how-it-differs-from-lastbook)). MIT licensed
 On Omarchy (x86_64, or aarch64 Apple silicon through Asahi):
 
 ```bash
-curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.1/install.sh
-echo "c428ecb20ce61ff7dd4a4034733c4533a38b1b90138d183431562a6e26bb635f  install.sh" | sha256sum -c && sudo bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
+echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing
-unchecked runs as root. It adds Lastbook's signed package repository and installs `lastbook-for-omarchy`; running it
-again is safe. Updates then come with the rest of the system (`omarchy update`). The installer works on plain Arch
-Linux too.
+unchecked runs as root. It adds Lastbook's signed package repository and installs `lastbook-for-omarchy`, bringing a
+copy that is already installed up to the newest version, and installs the agent skill for you
+([below](#ask-your-own-ai-agent)); running it again is safe. Updates then come with the rest of the system
+(`omarchy update`). The installer works on plain Arch Linux too.
 
 Open Lastbook from the application menu. First-run setup offers three libraries (Small, about 8 GB; Medium, about 67 GB;
 All, about 388 GB) and the map: the whole world to city level (about 0.6 GB) plus street-level detail for the regions
 you pick. It downloads and checks them, and can be paused and resumed. A library already on the computer (a folder or a
 pack zip) can be used instead.
 
-The installer offers [Recall for Omarchy](https://github.com/ferdousbhai/recall-for-omarchy), which adds search by
-meaning. Without it everything works, and search matches words. To add it later, checked the same way:
-
-```bash
-curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh
-echo "dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh" | sha256sum -c && sudo bash install.sh
-```
+[Recall for Omarchy](https://github.com/ferdousbhai/recall-for-omarchy) adds search by meaning. It is optional and
+installed on its own: without it everything works, and search matches words. Lastbook's installer does not install
+it; to add it, before or after, follow [Recall's own install instructions](https://github.com/ferdousbhai/recall-for-omarchy#install).
 
 To build the package from a checkout instead (needs Rust): `cd packaging/arch && makepkg -si`. To remove Lastbook:
 `sudo pacman -Rns lastbook-for-omarchy`; your library and settings stay in your home folder (`~/.local/share/Lastbook`,
@@ -77,6 +74,7 @@ it and keeps it removed; `lastbook skill install` puts it back.
 
 ```bash
 lastbook search "treat a burn" --read             # ranked passages (doc_id, title, page, excerpt, trust), the best four with their whole page
+lastbook search --serve                           # stays: a question a line on standard input, a line of the same JSON for each
 lastbook read med-443ae5cfaa6ecc68 --pages 37,38  # the text of PDF pages, an encyclopedia article (zim:…) or a saved page
 lastbook page med-443ae5cfaa6ecc68 38             # one PDF page as a PNG (in ~/.cache/Lastbook/pages, or --out FILE)
 lastbook transcript VIDEO_ID --query "tinder"     # a video's timed lines
@@ -93,6 +91,15 @@ installed, and says plainly when none covers a place; `place` and `status` also 
 covers where the computer is, for it to pass on (no command downloads anything). The library's files are also at one stable path,
 `~/.local/share/Lastbook/library`, for an agent's `grep` and `jq`.
 
+Every command starts the engine and loads the library's indexes, about a quarter of a second to a second on a large
+library. For many questions in a row, `lastbook search --serve` (with `--kind`, `--limit` and `--read` as for
+`search`) does that once: it prints one line saying it is ready (`{"serving": "search", …}`), then reads a question a
+line on standard input and answers each, in order, with one line of the JSON `lastbook search` prints for it. The
+whole line is the question; nothing in it is read as an option. A question that fails is answered
+`{"query": …, "error": …}` and the next is still read. It ends, with exit 0, when its input closes or when no
+question has come for `--idle SECONDS` (600 unless given), so one that is forgotten does not stay. It answers from
+the library as it is: a library changed while it runs is seen at the next question.
+
 Search by meaning needs an index of the library, which the `lastbook-index` user service builds in the background
 through Recall (an hour or more for a new library; `lastbook status` shows how far it is, and `lastbook index` builds it
 in the foreground). To switch it off: `systemctl --user mask lastbook-index.service lastbook-index.path`.
@@ -104,7 +111,7 @@ panel where you type a question and the best eight passages appear as you type, 
 from (the publisher or encyclopedia, with the page, the moment in a video or the section) and a line of the passage.
 Up and Down move, Enter opens that page in Lastbook, Esc closes.
 
-![The Lastbook search panel](docs/shell-plugin.png)
+![The Lastbook search panel, with the results for a question](preview.png)
 
 ```bash
 omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable   # add it, with its icon on the bar
@@ -123,12 +130,17 @@ o.bind("SUPER + CTRL + L", "Lastbook search", { panel = "ferdousbhai.lastbook" }
 
 (any free key; from a script, `omarchy-shell shell toggle ferdousbhai.lastbook`).
 
-The plugin runs the `lastbook` command and nothing else: `lastbook status` once as the panel opens,
-`lastbook search --limit 8 -- QUESTION` a quarter of a second after you stop typing (one at a time; of what you type
-while one runs, only the last is asked), and `lastbook open -- DOC_ID [PAGE]` for Enter. It makes no network request,
-downloads nothing, and runs nothing while the panel is closed: the bar icon has no timer behind it. A search takes
-the time the command takes, about a second on a large library, since each one starts the engine anew. Titles and
-passages are other people's text: they are shown as plain text, cut to length, and never become part of a command.
+The plugin runs the `lastbook` command and nothing else: `lastbook status` once as the panel opens, then one
+`lastbook search --serve --limit 8` kept while the panel is open, which loads the library once and is given each
+question as a line on its standard input a quarter of a second after you stop typing (one at a time; of what you type
+while one is being answered, only the last is asked), and `lastbook open -- DOC_ID [PAGE]` for Enter. An answer then
+takes the search's own time, a few hundredths of a second to a fifth of a second on a large library, not the engine's
+start as well. Closing the panel stops that process. With Lastbook 1.5.1 or older, which has no `--serve`, and if that
+process dies or says anything that is not an answer, each question is its own `lastbook search --limit 8 -- QUESTION`
+instead, about a second each on a large library, until the panel is next opened. The plugin makes no network request,
+downloads nothing, and runs nothing while the panel is closed: the bar icon has no timer behind it. Titles and
+passages are other people's text: they are shown as plain text, cut to length, and never become part of a command;
+what you type is one argument or one line, never part of a command line either.
 
 ## How it differs from Lastbook
 
@@ -287,7 +299,8 @@ when it fails, and while a download runs) and the engine's (`python3 -m unittest
 PKGBUILD's pinned wheels, `bin/test-deps`). `test_bridge` builds its own made-up library, which `test_cli` runs the commands against; `test_semantic` runs a stand-in
 Recall; the others run without a library. `bin/test window` or `bin/test engine` runs one of the two alone. `bin/check`
 adds the installer test and the shell plugin's (`tests/plugin_test.sh`: the real panel driven offscreen in a Quickshell of
-its own, against a stand-in `lastbook` with a made-up library; `--look DIR` saves pictures of its views), and is what a
+its own, against a stand-in `lastbook` with a made-up library; `--look DIR` saves pictures of its views, and
+`preview.png`, the picture the plugin marketplace shows, is its `list.png` made with `QT_SCALE_FACTOR=2`), and is what a
 release must pass.
 
 `bin/check --changed [BASE]` runs only the groups of tests that what changed since BASE (by default, since the branch

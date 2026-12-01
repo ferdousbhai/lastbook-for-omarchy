@@ -2,24 +2,32 @@
 # Install Lastbook for Omarchy (or any Arch Linux) from its signed package
 # repository and keep it updating with the system:
 #
-#   curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash
+#   sudo bash install.sh
+#
+# The README gives the two lines that download a release's copy of this file
+# and run it only if its SHA-256 is the one written there.
 #
 # Every step is idempotent, so re-running is safe. It trusts the
 # package-signing key (checked against the fingerprint pinned below), adds
 # the [lastbook-for-omarchy] repository, installs an Omarchy hook that
 # restores it after `omarchy refresh pacman` rewrites /etc/pacman.conf, and
-# installs the package. Then, as the desktop user who ran sudo, it installs
-# the agent skill (`lastbook skill install`). The first launch opens
-# Lastbook's own setup, which downloads the library you choose.
-# At a terminal it then asks whether to add Recall for Omarchy (optional:
-# search by meaning); `| sudo bash -s -- --yes` asks nothing.
+# installs the package, bringing a copy that was already installed up to the
+# repository's version. Then, as the desktop user who ran sudo, it installs
+# the agent skill (`lastbook skill install`; `lastbook skill uninstall` takes
+# it out). The first launch opens Lastbook's own setup, which downloads the
+# library you choose. It asks nothing, and runs no other project's installer:
+# where Recall for Omarchy (optional: search by meaning) is not installed, it
+# says where that project's own install instructions are.
 set -euo pipefail
 
 REPO=lastbook-for-omarchy
 RELEASES=${LASTBOOK_RELEASES:-https://github.com/ferdousbhai/lastbook-for-omarchy/releases/latest/download}
 SIGNING_KEY_FINGERPRINT=52130299581DAD685226900CA89CA1A6A1E74251
 PACKAGE=lastbook-for-omarchy
-RECALL_INSTALLER=https://ferdousbhai.com/recall/install.sh
+# Where Recall for Omarchy says how to install it. Only ever printed: its
+# installer is that project's, with a version and SHA-256 that this file
+# would only carry out of date.
+RECALL_INSTALL_PAGE=https://github.com/ferdousbhai/recall-for-omarchy#install
 
 # --- add_signed_repo (shared) ---
 # Trust a project's package-signing key (checked against the pinned
@@ -110,10 +118,9 @@ add_signed_repo() {
 }
 # --- end add_signed_repo ---
 
-yes=0
 for arg in "$@"; do
   case $arg in
-    -y|--yes) yes=1 ;; # No questions: Recall is not offered.
+    -y|--yes) ;; # Accepted as before; this installer asks nothing either way.
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -142,6 +149,14 @@ if command -v omarchy-pkg-add >/dev/null; then
   # through `omarchy update`), so install the way Omarchy installs its own
   # apps; the next `omarchy update` brings everything current.
   omarchy-pkg-add "$PACKAGE"
+  # omarchy-pkg-add only adds what is missing. A copy that was already
+  # installed is brought to this repository's version (nothing is done where
+  # it is current).
+  if (( EUID == 0 )); then
+    pacman -S --needed --noconfirm "$PACKAGE"
+  else
+    sudo pacman -S --needed --noconfirm "$PACKAGE"
+  fi
 else
   # Upgrade and install in one transaction. add_signed_repo has just synced
   # every repository's database, and installing from those without upgrading
@@ -160,9 +175,13 @@ fi
 
 # The agent skill (how an AI agent on this computer uses the `lastbook`
 # commands) is the desktop user's own file, ~/.agents/skills/lastbook, so it is
-# written as the user who ran sudo (or pkexec), never as root. Lastbook itself
-# also installs it on first use and keeps it current, so this only makes it
-# available before the first run.
+# written as the user who ran sudo (or pkexec), never as root, and in their
+# home. Lastbook itself also installs it on first use and keeps it current, so
+# this only makes it available before the first run. A refusal (a skill of that
+# name that is not Lastbook's, a home that cannot be written) is a note, not a
+# failure. Sets skill: installed, refused, or none (no desktop user to give it
+# to: the installer was run by root itself).
+skill=none skill_user=''
 install_skill() {
   local user uid home as_user=()
   user="${SUDO_USER:-}"
@@ -172,49 +191,34 @@ install_skill() {
   uid="$(id -u "$user" 2>/dev/null)" || uid=''
   home="$(getent passwd "$user" | cut -d: -f6)" || home=''
   if [[ -z $uid || $uid == 0 || -z $home ]]; then
-    echo 'For AI agents, as your desktop user: lastbook skill install'
     return 0
   fi
+  skill_user=$user
   (( EUID == 0 )) && as_user=(runuser -u "$user" --)
-  if ! "${as_user[@]}" env "HOME=$home" /usr/bin/lastbook skill install </dev/null >/dev/null; then
-    echo "Lastbook is installed, but its agent skill is not. As $user, run: lastbook skill install" >&2
+  # The variable is for the tests.
+  if "${as_user[@]}" env "HOME=$home" "${LASTBOOK_COMMAND:-/usr/bin/lastbook}" skill install </dev/null >/dev/null 2>&1; then
+    skill=installed
+  else
+    skill=refused
   fi
 }
 install_skill
 
-# Recall for Omarchy is optional: with it, Lastbook also searches by meaning.
-# Asked only when someone is at a terminal to answer (`curl … | sudo bash`
-# reads this script from the pipe, so the answer comes from the terminal
-# itself), and never with --yes. Recall's own installer does the work, with
-# its stdin closed so it cannot read the rest of this script from the pipe.
-recall_hint=1
-if PATH="$PATH:/usr/bin" command -v "${LASTBOOK_RECALL_COMMAND:-recall}" >/dev/null; then   # the variable is for the tests
-  recall_hint=0
-elif (( ! yes )) && [[ -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
-  question='Add Recall? Lastbook then also searches by meaning, and Recall searches your own files (about 865 MB of models).'
-  if command -v gum >/dev/null; then
-    gum confirm --default=false "$question" </dev/tty && answer=y || answer=n
-  else
-    printf '%s [y/N] ' "$question" >/dev/tty
-    read -r answer </dev/tty || answer=''
-  fi
-  if [[ $answer == [yY]* ]]; then
-    recall_installer="$(mktemp)"
-    if curl -fsSL "$RECALL_INSTALLER" -o "$recall_installer" && bash "$recall_installer" </dev/null; then
-      recall_hint=0
-    else
-      echo "Recall was not installed; Lastbook works without it." >&2
-    fi
-    rm -f "$recall_installer"
-  fi
-fi
-
 echo
 echo "Done. Open Lastbook from the application menu; its first launch sets up the"
 echo "library and the map."
-if (( recall_hint )); then
-  echo "For meaning-based search, add Recall for Omarchy (optional):"
-  echo "  curl -fsSL $RECALL_INSTALLER | sudo bash"
+# Recall for Omarchy is optional: with it, Lastbook also searches by meaning.
+# It is another project, with its own installer: this one neither downloads nor
+# runs it, and says where its install instructions are.
+if ! PATH="$PATH:/usr/bin" command -v "${LASTBOOK_RECALL_COMMAND:-recall}" >/dev/null; then   # the variable is for the tests
+  echo "For search by meaning, add Recall for Omarchy (optional). How to install it:"
+  echo "  $RECALL_INSTALL_PAGE"
 fi
 echo "From a terminal or an AI agent: lastbook --help, lastbook skill"
+case $skill in
+  installed) echo "Coding agents have the lastbook skill (take it out with: lastbook skill uninstall)" ;;
+  refused) echo "The agent skill was not installed. To see why, as $skill_user: lastbook skill install" ;;
+  none) echo 'For AI agents, as your desktop user: lastbook skill install' ;;
+esac
+echo "Search in the bar: omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable"
 echo "Updates arrive with the rest of the system through: omarchy update"

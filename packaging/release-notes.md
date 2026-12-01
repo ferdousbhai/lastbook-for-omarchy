@@ -1,14 +1,15 @@
-Lastbook for Omarchy v1.5.1 fixes Find in a page, and installs on older Omarchy rings.
+Lastbook for Omarchy v1.5.2 makes the shell panel's search answer as you type, and the installer brings an installed copy up to date.
 
-- Find in a web page shows the number of the match that is highlighted. Two quick presses of Enter could leave the count at 1 while the page showed the next match, and so could changing the words after stepping.
-- PDFs are drawn with the PDFium the package already ships. Poppler is no longer needed, and its library is named differently from one Omarchy ring to the next.
-- The x86_64 window of 1.5.0 needed glibc 2.44, which older rings lack. The package now refuses, as it is built, any program that would not load there.
+- `lastbook search --serve` is new: it loads the library once, then reads a question a line on standard input and answers each with one line of the JSON `lastbook search` prints. It ends when its input closes, or after ten minutes without a question (`--idle SECONDS`). On a library of 314 documents an answer took 0.05 to 0.18 seconds from it, against 0.3 to 1.0 seconds for a `lastbook search` each.
+- The Omarchy shell plugin's panel keeps one such search while it is open, and stops it when it closes. With an older Lastbook, or if that process fails, it asks as before, a command a question. Update the plugin with `omarchy plugin update ferdousbhai.lastbook`.
+- Running the installer where Lastbook is already installed now brings it to the newest version, and says that the agent skill is installed.
+- The installer no longer offers to install Recall for Omarchy, and runs no other project's installer. It, the README and the window's Search screen point to Recall's own install instructions instead.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.1/install.sh
-echo "c428ecb20ce61ff7dd4a4034733c4533a38b1b90138d183431562a6e26bb635f  install.sh" | sha256sum -c && sudo bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
+echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 Installed copies update through `omarchy update`.
