@@ -78,6 +78,7 @@ content/SCHEMA.md                                       => nothing
 .github/ISSUE_TEMPLATE/bug_report.md                    => nothing
 .github/pull_request_template.md                        => nothing
 manifest.json                                           => nothing
+preview.png                                             => nothing
 plugin/PanelCard.qml                                    => nothing
 plugin/i18n/en.json                                     => nothing
 tests/plugin_test.sh                                    => nothing

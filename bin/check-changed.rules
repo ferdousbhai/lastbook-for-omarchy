@@ -79,6 +79,7 @@ content/SCHEMA.md                         nothing
 .github/ISSUE_TEMPLATE/*                  nothing
 .github/pull_request_template.md          nothing
 manifest.json                             nothing        # the shell plugin: tests/plugin_test.sh, every run
+preview.png                               nothing        # its picture for the plugin marketplace
 plugin/*                                  nothing
 install.sh                                nothing
 tests/*                                   nothing
