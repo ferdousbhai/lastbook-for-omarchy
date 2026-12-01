@@ -15,8 +15,10 @@ if [[ $(cat "$deps/.stamp" 2>/dev/null) != "$stamp" ]]; then
   mkdir -p "$deps/wheels"
   for i in "${!wheels[@]}"; do
     wheel=$deps/wheels/${wheels[$i]##*/}
-    curl -fsSL --retry 3 "${wheels[$i]}" -o "$wheel"
-    echo "${sums[$i]}  $wheel" | sha256sum -c --quiet
+    # Downloaded under another name: a file has its wheel's name only once its hash is the PKGBUILD's.
+    curl -fsSL --retry 3 "${wheels[$i]}" -o "$wheel.unchecked"
+    echo "${sums[$i]}  $wheel.unchecked" | sha256sum -c --quiet
+    mv "$wheel.unchecked" "$wheel"
     python3 -I -m zipfile -e "$wheel" "$deps/lib"
   done
   rm -rf "$deps/wheels"

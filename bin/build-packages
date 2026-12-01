@@ -41,5 +41,6 @@ fi
 (cd "$work/source/packaging/arch" && SRCDEST="$sources" PKGDEST="$output" PKGEXT=.pkg.tar.zst makepkg --force --nodeps)
 package=$output/$pkgname-$pkgver-$pkgrel-$architecture.pkg.tar.zst
 [[ -f $package ]] || { echo "makepkg did not write $package" >&2; exit 1; }
-python3 -I -B "$work/source/packaging/arch/scan_package.py" "$package"
+# The scanner is this checkout's, like this script: nothing is run out of the clone, which only gives makepkg the commit.
+python3 -I -B packaging/arch/scan_package.py "$package"
 printf '%s\n' "$source_commit" > "$output/source-commit.txt"

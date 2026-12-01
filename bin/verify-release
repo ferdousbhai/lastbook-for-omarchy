@@ -11,9 +11,11 @@ source packaging/arch/PKGBUILD
 download=$url/releases/download/$tag
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-curl -fsSL "$download/install.sh" -o "$work/install.sh"
-cmp install.sh "$work/install.sh"
-LASTBOOK_RELEASES="$download" bash "$work/install.sh"
+curl -fsSL "$download/install.sh" -o "$work/published-install.sh"
+# The published installer is this checkout's, byte for byte, or nothing runs. What runs is then the copy here, so
+# the download itself is never executed.
+cmp install.sh "$work/published-install.sh"
+LASTBOOK_RELEASES="$download" bash install.sh
 [[ $(pacman -Q "$pkgname") == "$pkgname ${tag#v}-$pkgrel" ]]
 [[ $(lastbook --version) == "lastbook ${tag#v}" ]]
 pacman -Qkk "$pkgname" >/dev/null
@@ -23,6 +25,6 @@ pacman -Qkk "$pkgname" >/dev/null
 site=https://ferdousbhai.com/lastbook/install.sh
 curl -fsSL "$site" -o "$work/site-install.sh" \
   || { echo "$site is missing or unreachable: publish this release's install.sh there." >&2; exit 1; }
-cmp -s "$work/install.sh" "$work/site-install.sh" \
+cmp -s install.sh "$work/site-install.sh" \
   || { echo "$site differs from the install.sh of $tag: publish the release's copy there." >&2; exit 1; }
 echo "Verified: $pkgname ${tag#v} on $(uname -m)"

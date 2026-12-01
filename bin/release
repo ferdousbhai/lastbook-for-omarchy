@@ -13,7 +13,11 @@ version=$1 tag=v$1
 gh_repo=${url#https://github.com/}
 remote=$(git remote -v | awk -v repo="$gh_repo" '$3 == "(push)" && $2 ~ ("github\\.com[:/]" repo "(\\.git)?$") { print $1; exit }')
 [[ -n $remote ]] || { echo "No git remote points at $gh_repo." >&2; exit 1; }
-git fetch -q "$remote" main --tags
+# Fetched by its address, written out: the checks below then run this repository's own code, and it reads so. The
+# remote's main is put where a fetch by the remote's name puts it, for the comparisons below and before the push.
+[[ $url == https://github.com/ferdousbhai/lastbook-for-omarchy ]] \
+  || { echo "packaging/arch/PKGBUILD names another repository than bin/release fetches." >&2; exit 1; }
+git fetch -q https://github.com/ferdousbhai/lastbook-for-omarchy.git "+refs/heads/main:refs/remotes/$remote/main" --tags
 # Resuming at the tag after main moved on is fine as long as main already holds the tag.
 tag_at_head() { [[ $(git rev-parse -q --verify "refs/tags/$tag^{commit}") == $(git rev-parse HEAD) ]]; }
 git merge-base --is-ancestor "$remote/main" HEAD || { tag_at_head && git merge-base --is-ancestor HEAD "$remote/main"; } \
