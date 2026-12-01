@@ -6,7 +6,7 @@
 {"do":"key","keys":"<Control>f"}
 {"do":"wait","role":"window","name":"Search — Lastbook"}
 {"do":"wait","role":"label","name":"Searching by words only: Recall for Omarchy is not installed.","visible":true}
-{"do":"wait","role":"label","name":"Recall for Omarchy is optional: with it, search also finds pages by what they mean, not only by the words in them. To add it, run this in a terminal: curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash","visible":true}
+{"do":"wait","role":"label","name":"Recall for Omarchy is optional: with it, search also finds pages by what they mean, not only by the words in them. To add it, run this in a terminal: curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh && echo \"dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh\" | sha256sum -c && sudo bash install.sh","visible":true}
 {"do":"type","text":"boil water"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"generic","name":"Safe water at home, Preview Press · page 1 of 2","visible":true}

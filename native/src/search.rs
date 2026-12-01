@@ -27,8 +27,9 @@ const THUMB_H: i32 = 84;   // the box a page is fitted into: 64 wide for a lette
 /// How long the line on how search finds things is kept before the engine is asked again: asking costs Recall a
 /// small embedding, which waits behind the indexer's.
 const ASK_AGAIN: Duration = Duration::from_secs(30);
-/// How Recall for Omarchy is added, as README.md gives it: the window shows the command and runs nothing.
-const RECALL_INSTALL: &str = "curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash";
+/// How Recall for Omarchy is added, as README.md gives it, on one line: a release's installer, run only if it has the
+/// SHA-256 written here (tests/install_test.sh holds the two to each other). The window shows the command and runs nothing.
+const RECALL_INSTALL: &str = "curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh && echo \"dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh\" | sha256sum -c && sudo bash install.sh";
 
 /// The line that says how search finds things (the engine's /api/search-status, what `lastbook status` reports as
 /// meaning_search), and whether to say what Recall is and how to add it.

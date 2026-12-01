@@ -14,11 +14,14 @@ native Omarchy app ([what changed](#how-it-differs-from-lastbook)). MIT licensed
 On Omarchy (x86_64, or aarch64 Apple silicon through Asahi):
 
 ```bash
-curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.1/install.sh
+echo "c428ecb20ce61ff7dd4a4034733c4533a38b1b90138d183431562a6e26bb635f  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
-This adds Lastbook's signed package repository and installs `lastbook-for-omarchy`; running it again is safe. Updates
-then come with the rest of the system (`omarchy update`). The installer works on plain Arch Linux too.
+The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing
+unchecked runs as root. It adds Lastbook's signed package repository and installs `lastbook-for-omarchy`; running it
+again is safe. Updates then come with the rest of the system (`omarchy update`). The installer works on plain Arch
+Linux too.
 
 Open Lastbook from the application menu. First-run setup offers three libraries (Small, about 8 GB; Medium, about 67 GB;
 All, about 388 GB) and the map: the whole world to city level (about 0.6 GB) plus street-level detail for the regions
@@ -26,8 +29,12 @@ you pick. It downloads and checks them, and can be paused and resumed. A library
 pack zip) can be used instead.
 
 The installer offers [Recall for Omarchy](https://github.com/ferdousbhai/recall-for-omarchy), which adds search by
-meaning (or later: `curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash`). Without it everything works, and
-search matches words.
+meaning. Without it everything works, and search matches words. To add it later, checked the same way:
+
+```bash
+curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh
+echo "dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh" | sha256sum -c && sudo bash install.sh
+```
 
 To build the package from a checkout instead (needs Rust): `cd packaging/arch && makepkg -si`. To remove Lastbook:
 `sudo pacman -Rns lastbook-for-omarchy`; your library and settings stay in your home folder (`~/.local/share/Lastbook`,
@@ -215,8 +222,11 @@ against a real data folder.
 built package with `python3 packaging/arch/scan_package.py <package>`. Releases: `bin/release <version>` (with
 `packaging/release-notes.md` written first) tags, builds both architectures natively in CI (`.github/workflows/packages.yml`,
 `bin/build-packages`), signs the packages and repository databases locally and publishes them with `install.sh`.
-Release day, in order: commit the release notes on main; publish this commit's `install.sh` at
-`https://ferdousbhai.com/lastbook/install.sh` (verification compares the two); run `bin/release <version>` (a run
+Release day, in order: if `install.sh` changed since the last release, point the install commands in this page and
+the release notes at the new version and the file's new SHA-256 (`tests/install_test.sh` says which pages;
+`bin/release` refuses a release whose README names an `install.sh` that is not its own); commit the release notes on
+main; publish this commit's `install.sh` at `https://ferdousbhai.com/lastbook/install.sh` (verification compares the
+two); run `bin/release <version>` (a run
 stopped part way is resumed by running it again); `verify-release.yml` then installs the release on both
 architectures.
 

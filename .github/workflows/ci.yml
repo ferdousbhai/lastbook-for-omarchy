@@ -121,5 +121,7 @@ jobs:
           sudo touch /etc/pacman.conf && sudo mkdir -p /etc/pacman.d   # what the scenarios mount their scratch copies over
       # `bash -n` on every script, then the installer (tests/install_test.sh). Every run, whatever changed.
       - run: tests/install_test.sh
+      # A release whose README installs another release's installer is refused (bin/release, with stand-ins).
+      - run: tests/release_test.sh
       # What `bin/check --changed` decides, held to its examples; and that in doubt it runs everything.
       - run: bin/test-check-changed

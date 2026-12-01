@@ -7,7 +7,8 @@ Lastbook for Omarchy v1.5.1 fixes Find in a page, and installs on older Omarchy 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
 ```sh
-curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.1/install.sh
+echo "c428ecb20ce61ff7dd4a4034733c4533a38b1b90138d183431562a6e26bb635f  install.sh" | sha256sum -c && sudo bash install.sh
 ```
 
 Installed copies update through `omarchy update`.

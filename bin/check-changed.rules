@@ -3,8 +3,9 @@
 # folder is checked in full until it has a line here. bin/check-changed.cases has an example for each line, and
 # bin/test-check-changed fails a line that has none.
 #
-# What bin/check runs whatever changed is not here: the test of these rules, and tests/install_test.sh (`bash -n` on
-# every script, install.sh's pinned hash, the installer on stubbed pacman), a second together.
+# What bin/check runs whatever changed is not here: the test of these rules, tests/install_test.sh (`bash -n` on
+# every script, install.sh's pinned hash, the install commands' pinned SHA-256, the installer on stubbed pacman) and
+# tests/release_test.sh (what bin/release refuses), seconds together.
 #
 #   window  bin/test window: cargo test, then the window built with feature `qa` and driven through native/dev/qa
 #   engine  bin/test engine: the Python tests, app/tests/test_*.py

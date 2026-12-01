@@ -4,8 +4,9 @@
 # /etc/pacman.d and /root are scratch copies: nothing on this machine
 # changes. Covers both architectures, plain Arch, re-running and options.
 # First, outside the namespace, checks that every shell script parses
-# (`bash -n`) and the add_signed_repo hash; only the installer runs are
-# skipped where unprivileged namespaces are off.
+# (`bash -n`), the add_signed_repo hash, and that the install commands
+# people are given check install.sh before running it; only the installer
+# runs are skipped where unprivileged namespaces are off.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
@@ -29,6 +30,29 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
     echo "add_signed_repo drifted from its pinned hash: review the change and update tests/add_signed_repo.sha256" >&2
     exit 1
   fi
+  # The install commands people are given (the README, the docs, the release notes, the agent skill, the window's
+  # own text) run an installer only after checking it: a release's install.sh by its version, with the SHA-256 it
+  # must have. Nothing there pipes a download into a shell. Lastbook's pinned file is this tree's install.sh
+  # (bin/release refuses a pin that is not what its version published), so a change to install.sh needs the pin moved
+  # to the version that will carry it. Recall's installer is another repository's: its version and SHA-256 cannot be
+  # checked from here, only that the window gives the README's.
+  pinned=0
+  while read -r page; do
+    if grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' "$page"; then
+      echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2
+      exit 1
+    fi
+    while read -r version; do
+      grep -qF "echo \"$(sha256sum install.sh | cut -d' ' -f1)  install.sh\" | sha256sum -c && sudo bash install.sh" "$page" \
+        || { echo "$page downloads v$version's install.sh without checking it against this tree's SHA-256" >&2; exit 1; }
+      [[ $page != README.md ]] || pinned=$((pinned + 1))
+    done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
+  done < <(git ls-files README.md CONTRIBUTING.md 'docs/*.md' packaging/release-notes.md 'skills/*.md' 'native/src/*.rs')
+  check "the README has a checked install command" [ "$pinned" -ge 1 ]
+  recall_pin() { grep -o "recall-for-omarchy/releases/download/v[0-9.]*/install.sh\|[0-9a-f]\{64\}  install.sh" "$1" | grep -A1 '^recall-for-omarchy' | tr '\n' ' '; }
+  check "the README checks Recall's installer" grep -qE '^recall-for-omarchy/releases/download/v[0-9.]+/install\.sh [0-9a-f]{64}  install\.sh $' <<< "$(recall_pin README.md)"
+  check "the window gives the README's command for Recall" [ "$(recall_pin native/src/search.rs)" = "$(recall_pin README.md)" ]
+  ((fail == 0)) || exit 1
   if ! unshare -rm true 2>/dev/null; then
     echo "skip install_test: unprivileged user namespaces are unavailable" >&2
     exit ${CI:+1}   # skipped on a computer that cannot run them; in CI a skip is a failure
