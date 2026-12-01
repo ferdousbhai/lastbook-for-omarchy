@@ -263,6 +263,8 @@ ShellRoot {
     ],
     // The bar icon: a glyph, a tooltip, and one fixed command.
     "widget": [
+      // The catalog is read from disk as the widget is made: give that a moment before reading the tooltip.
+      root.pause(6),
       {run: function() {
         var button = root.widget.children[0]
         for (var i = 0; i < root.widget.children.length; i++)
