@@ -8,6 +8,10 @@ One JSON value on standard output; an error is one line on standard error. Exit 
 0 success (including no matches), 1 any failure (invalid arguments, no library, unknown document); the line on standard
 error says which.
 
+`search --serve` is the one command that stays: it loads the library once, then reads a question a line from standard
+input and answers each with one line (serve(), below), for a caller that asks many times, such as the shell plugin's
+panel. It ends when its input closes, or when no question has come for --idle seconds.
+
 It reads the same library as the window and may run beside it: it writes only the caches the engine already keeps
 (rendered pages, encyclopedia openings). Only `open` starts a window, and only `index` builds the meaning-search index
 (retrieval.py), in the foreground, until nothing is left to embed: what the user service lastbook-index.service runs, so
@@ -30,6 +34,7 @@ KINDS = ('any', 'manual', 'video', 'encyclopedia')
 ROUTES = ('read', 'wiki', 'watch', 'guide', 'web', 'search', 'shelf', 'map', 'section', 'manage')   # native/src/ui.rs Route::from_key
 MAX_PAGES = 10
 READ_FIRST = 4       # search --read: the best results whose whole page comes with them
+SERVE_LINE = 65536   # search --serve: the bytes of one question's line; a longer one is refused, not kept in memory
 PAGE_CHARS = 3200   # as the built-in assistant had it: four of them fit a small model's context
 ARTICLE_CHARS = 20000
 
@@ -80,8 +85,8 @@ def parser():
         for names, opts in args:
             p.add_argument(*names, **opts)
         return p
-    cmd('search', (['query'], {}), (['--kind'], {'choices': KINDS, 'default': 'any'}), (['--limit'], {'type': bounded(1, 20), 'default': 8}),
-        (['--read'], {'action': 'store_true'}))
+    cmd('search', (['query'], {'nargs': '?'}), (['--kind'], {'choices': KINDS, 'default': 'any'}), (['--limit'], {'type': bounded(1, 20), 'default': 8}),
+        (['--read'], {'action': 'store_true'}), (['--serve'], {'action': 'store_true'}), (['--idle'], {'type': bounded(1, 86400), 'default': 600}))
     cmd('read', (['doc_id'], {}), (['--pages'], {'type': page_list}), (['--section'], {}))
     cmd('page', (['doc_id'], {}), (['page'], {'type': bounded(1, 100000)}), (['--out'], {}), (['--width'], {'type': bounded(160, 1600), 'default': 1200}))
     cmd('transcript', (['video_id'], {}), (['--query'], {}))
@@ -181,6 +186,58 @@ def search(S, a):
         out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
     nudge(S)
     return out
+
+
+def serve(S, a, out, fd=0):
+    """`search --serve`: the library is loaded; now one question a line on standard input (UTF-8, the whole line is the
+    question: nothing in it is read as an option), and for each one line on standard output, the JSON `search` prints
+    for it, in order. The first line of all says it is ready: {"serving": "search", "version", "limit", "kind", "idle"}.
+    A question that fails is answered {"query", "error"} and the next is still read. An empty line has no results.
+    Ends (exit 0) when the input closes, when nothing has been asked for a.idle seconds, so that a forgotten one does
+    not linger, or when nobody reads the answers any more."""
+    import select
+    import main as app_main
+
+    def say(value):
+        out.write(json.dumps(value, ensure_ascii=False) + '\n')
+        out.flush()
+
+    def answer(raw):
+        query = raw.decode('utf-8', 'replace').rstrip('\r')
+        if not query.strip():
+            return {'query': query, 'results': []}
+        try:
+            return search(S, argparse.Namespace(**{**vars(a), 'query': query}))
+        except Exception as e:   # this question's failure, not the end of the others
+            return {'query': query, 'error': str(e) if isinstance(e, Failed) else f'search failed ({type(e).__name__}: {e})'}
+    try:
+        say({'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle})
+        held, long = b'', None   # the line being read; where it has outgrown SERVE_LINE, how it began (the rest is dropped)
+        while True:
+            if not select.select([fd], [], [], a.idle)[0]:
+                return 0
+            chunk = os.read(fd, 65536)
+            lines = (held + chunk).split(b'\n')
+            held = lines.pop() if chunk else b''
+            for line in lines:
+                if long is not None or len(line) > SERVE_LINE:
+                    began = (line if long is None else long)[:200].decode('utf-8', 'replace')
+                    say({'query': began, 'error': f'a question is at most {SERVE_LINE} bytes'})
+                    long = None
+                elif chunk or line:   # at the end of the input, a last line without its newline is a question too
+                    say(answer(line))
+            if not chunk:
+                return 0
+            if long is None and len(held) > SERVE_LINE:
+                held, long = b'', held
+            elif long is not None:
+                held = b''
+    except BrokenPipeError:
+        try:   # the interpreter would flush standard output once more as it ends, and complain
+            os.dup2(os.open(os.devnull, os.O_WRONLY), out.fileno())
+        except OSError:
+            pass
+        return 0
 
 
 def read(S, a):
@@ -474,7 +531,12 @@ COMMANDS = {'search': search, 'read': read, 'page': page, 'transcript': transcri
 
 
 def main(argv=None):
-    a = parser().parse_args(argv)
+    ap = parser()
+    a = ap.parse_args(argv)
+    if a.command == 'search' and a.serve and a.query is not None:
+        ap.error('search --serve takes its questions on standard input, one a line, not as an argument')
+    if a.command == 'search' and not a.serve and a.query is None:
+        ap.error('the following arguments are required: query')
     out = sys.stdout
     sys.stdout = sys.stderr   # whatever the engine prints stays out of the JSON
     global DEFAULT_LIBRARY
@@ -489,7 +551,10 @@ def main(argv=None):
             out.write(json.dumps({'outcome': 'no library'}) + '\n')
             out.flush()
             return 0
-        result = COMMANDS[a.command](engine(data), a)
+        S = engine(data)
+        if a.command == 'search' and a.serve:
+            return serve(S, a, out)
+        result = COMMANDS[a.command](S, a)
     except Failed as e:
         print(f'lastbook: {e}', file=sys.stderr)
         return 1

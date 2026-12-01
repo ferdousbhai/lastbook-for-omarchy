@@ -7,6 +7,7 @@
 #
 #   tests/plugin_test.sh                      every check
 #   tests/plugin_test.sh --look DIR           pictures of the panel's views, with the made-up library
+#   QT_SCALE_FACTOR=2 tests/plugin_test.sh --look DIR     the same at twice the size: preview.png is its list.png
 #
 # Needs quickshell, qmllint (Arch: quickshell, qt6-declarative) and python3. With an Omarchy shell (OMARCHY_PATH,
 # default /usr/share/omarchy) the plugin runs against the shell's own Commons and Ui, and Omarchy's validator reads
@@ -126,20 +127,22 @@ lint=$("$qmllint" -I "$work/imports" "$plugin"/*.qml 2>&1 | awk '
 [[ -z $lint ]] || { echo "$lint"; fail "qmllint"; }
 echo "ok   qmllint, with $with"
 
-# Runs one scene: its picture, the stand-in command's mode, the command to run.
+# Runs one scene: its picture, the stand-in command's mode, the command to run, and the name its files go by (the
+# scene's, unless the same scene is run again in another mode).
 scene() {
-  local name=$1 shot=${2:-} mode=${3:-ok} program=${4:-$fake} log=$work/$1.log
+  local scene=$1 shot=${2:-} mode=${3:-ok} program=${4:-$fake} name=${5:-$1}
+  local log=$work/$name.log
   : > "$work/$name.calls"
   env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$work/home" XDG_STATE_HOME="$work/home/.local/state" \
     XDG_CONFIG_HOME="$work/home/.config" XDG_RUNTIME_DIR="$work/runtime" OMARCHY_PATH="$omarchy" \
     OMARCHY_LANGUAGE_FILE="$work/language" QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= \
-    QT_STYLE_OVERRIDE= LASTBOOK_PLUGIN="$plugin" LASTBOOK_PROGRAM="$program" LASTBOOK_SCENE="$name" LASTBOOK_SHOT="$shot" \
+    QT_STYLE_OVERRIDE= LASTBOOK_PLUGIN="$plugin" LASTBOOK_PROGRAM="$program" LASTBOOK_SCENE="$scene" LASTBOOK_SHOT="$shot" \
     LASTBOOK_FAKE_MODE="$mode" LASTBOOK_FAKE_LOG="$work/$name.calls" \
     timeout 90 quickshell -p "$work/config" --no-color >"$log" 2>&1 </dev/null || true
   # Anything the plugin's own files warn about counts, even when the scene's assertions pass.
   local problems
   problems=$(grep -E "WARN|ERROR" "$log" | grep -F "$plugin" | sed -E 's/^ *(WARN|ERROR)[^:]*: //' | sort -u || true)
-  if grep -q "HARNESS_OK $name" "$log" && [[ -z $problems ]]; then
+  if grep -q "HARNESS_OK $scene" "$log" && [[ -z $problems ]]; then
     echo "ok   $name${shot:+  $shot}"
   else
     echo "FAIL $name"
@@ -152,8 +155,8 @@ scene() {
 # Each scene is a Quickshell of its own with its own log, so they run side by side.
 failed=0 names=() pids=()
 beside() {
-  scene "$@" >"$work/$1.out" 2>&1 &
-  names+=("$1") pids+=($!)
+  scene "$@" >"$work/${5:-$1}.out" 2>&1 &
+  names+=("${5:-$1}") pids+=($!)
 }
 gather() {
   local i
@@ -177,51 +180,144 @@ if [[ -n $look ]]; then
   exit $failed
 fi
 
-for name in list plain-text words-only no-match markup one-argument latest-wins broken widget; do beside "$name"; done
+# With the stand-in as it is, every search goes to its `search --serve`.
+for name in list plain-text words-only no-match markup one-argument latest-wins broken widget \
+  served server-dies server-leaves server-failing server-wrong server-huge server-chatter server-stall one-line; do
+  beside "$name"
+done
 beside missing "" ok "$work/no-such-lastbook"
 beside no-library "" nolibrary
 beside hang "" hang
+beside server-babble "" babble
+beside server-unready "" unready
+# A lastbook from before `search --serve`: the same scenes, each question a command of its own.
+for name in fallback list words-only no-match markup one-argument latest-wins broken; do beside "$name" "" old "$fake" "old-$name"; done
 gather
 ((failed == 0)) || fail "the panel's scenes"
 
-# What the panel ran, as the stand-in command wrote it down.
-calls() { cat "$work/$1.calls"; }
+# What the panel ran, as the stand-in command wrote it down. A server still there when its scene ended is stopped
+# with the scene's shell, and whether it wrote that down in time says nothing.
+calls() { sed -E '${/^serve (stopped|ended)$/d}' "$work/$1.calls"; }
 expect() {   # scene, what its calls must be
   [[ $(calls "$1") == "$2" ]] || { echo "the calls of $1:"; calls "$1"; echo "expected:"; echo "$2"; fail "what $1 ran"; }
 }
-# One command at a time, in every scene: no call begins before the one before it has ended.
+# One command at a time, in every scene: no call begins before the one before it has ended. One server at a time too,
+# no command of a search's own while there is one, and no question to a server before the answer to the one before.
 for file in "$work"/*.calls; do
-  awk '/^begin / { if (open) { print FILENAME ": two commands at once: " $0; bad = 1 } open = 1 } /^end$/ { open = 0 } END { exit bad }' "$file" \
+  awk '/^begin / { if (open) { print FILENAME ": two commands at once: " $0; bad = 1 } open = 1 } /^end$/ { open = 0 }
+       /^serve \[/ { if (serving) { print FILENAME ": two servers at once"; bad = 1 } serving = 1 }
+       /^serve (stopped|ended)$/ { serving = 0 }
+       /^begin \[search\]/ && serving { print FILENAME ": a search command beside a server: " $0; bad = 1 }
+       END { exit bad }' "$file" \
     || fail "one command at a time"
 done
-expect list 'begin [status]
-end
-begin [search][--limit][8][--][treat a burn]
-end
-[open][--][video-campfire-burns][185]'
-expect markup 'begin [status]
-end
-begin [search][--limit][8][--][markup]
-end
-[open][--][safe-water]'
-expect one-argument 'begin [status]
-end
-begin [search][--limit][8][--][--data /tmp "$(touch pwned)"; `touch pwned` '"'x'"']
+status='begin [status]
 end'
-expect latest-wins 'begin [status]
-end
-begin [search][--limit][8][--][slow]
-end
-begin [search][--limit][8][--][burn]
-end'
+serve='serve [search][--serve][--limit][8]'
+refused='refused [search][--serve][--limit][8]'
+command() { printf 'begin [search][--limit][8][--][%s]\nend' "$1"; }
+hostile='--data /tmp "$(touch pwned)"; `touch pwned` '"'x'"
+expect list "$status
+$serve
+ask [treat a burn]
+[open][--][video-campfire-burns][185]"
+expect markup "$status
+$serve
+ask [markup]
+[open][--][safe-water]"
+expect one-argument "$status
+$serve
+ask [$hostile]"
+expect one-line "$status
+$serve
+ask [burn status --serve x y [2J]
+ask [$(printf 'q%.0s' {1..199})…]"
+expect latest-wins "$status
+$serve
+ask [slow]
+ask [burn]"
+expect no-match "$status
+$serve
+ask [none]"
+expect served "$status
+$serve
+ask [burn]
+ask [none]
+ask [words]
+serve stopped
+$status
+$serve
+ask [treat a burn]"
+expect server-dies "$status
+$serve
+ask [burn]
+ask [die]
+serve ended
+$(command die)
+$(command none)"
+expect server-leaves "$status
+$serve
+ask [leave]
+serve ended
+$serve
+ask [burn]"
+expect server-failing "$status
+$serve
+ask [failing]
+ask [burn]"
+expect server-wrong "$status
+$serve
+ask [wrong]
+serve stopped
+$(command wrong)"
+expect server-huge "$status
+$serve
+ask [huge]
+serve stopped
+$(command huge)"
+expect server-chatter "$status
+$serve
+ask [chatter]
+serve stopped
+$(command none)"
+expect server-babble "$status
+$serve
+serve stopped
+$(command burn)"
+expect server-unready "$status
+$serve
+serve stopped
+$(command burn)"
+expect server-stall "$status
+$serve
+ask [stall]"
+# Without the mode, what 1.5.1 is asked: the option once, refused, then a command a question, as before it.
+expect old-fallback "$status
+$refused
+$(command burn)
+$(command none)"
+expect old-list "$status
+$refused
+$(command 'treat a burn')
+[open][--][video-campfire-burns][185]"
+expect old-markup "$status
+$refused
+$(command markup)
+[open][--][safe-water]"
+expect old-one-argument "$status
+$refused
+$(command "$hostile")"
+expect old-latest-wins "$status
+$refused
+$(command slow)
+$(command burn)"
+expect old-no-match "$status
+$refused
+$(command none)"
 expect no-library 'begin [status]
 end
 []'
 expect missing ''
-expect no-match 'begin [status]
-end
-begin [search][--limit][8][--][none]
-end'
 [[ ! -e pwned && ! -e $work/pwned && ! -e $work/config/pwned ]] || fail "a question was run as a command"
-echo "ok   one command at a time; the question and the id are single arguments"
+echo "ok   one question at a time; a served question is one line, and the question and the id of a command single arguments"
 echo "Plugin checks passed, with $with."

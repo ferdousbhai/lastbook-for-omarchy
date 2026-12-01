@@ -77,6 +77,15 @@ through the command line and the agent skill.
 - **Commands.** `native/src/cli.rs` decides whether the arguments open the window or are a command, and for a command
   becomes `app/cli.py` (no GTK, no window). That file starts the same engine (`server.init`, without its indexer thread)
   and prints one JSON value; `lastbook --help` lists the commands. A failure is one line on standard error and exit 1.
+- **`search --serve`.** The one command that stays (`app/cli.py` `serve`): the engine is started once, then a question
+  is read a line from standard input and answered with one line, the JSON `search` prints for it, in order. Its
+  first line says it is ready (`{"serving": "search", "version", "limit", "kind", "idle"}`): a caller that does not
+  get that line (a Lastbook from before 1.5.2 refuses the option and exits 1 at once) asks a command a question
+  instead. A line is the question whole, of at most 65,536 bytes (a longer one, like any search that fails, is
+  answered `{"query", "error"}`); an empty line has no results. It ends when its input closes, after `--idle`
+  seconds without a question (600), or when nobody reads its answers. It is as read-only as `search`, and sees a
+  changed library at the next question, as the window's engine does. The shell plugin's panel keeps one while it is
+  open (`plugin/Backend.qml`).
 - **The skill** (`skills/lastbook/SKILL.md`) tells an agent when to use the library and how to search, read and cite.
   It is compiled into the program: `lastbook skill` prints it, and the window and every command but `index` write it to
   `~/.agents/skills/lastbook` (linked from `~/.claude/skills` and `~/.codex/skills`) if it is missing or older, leaving

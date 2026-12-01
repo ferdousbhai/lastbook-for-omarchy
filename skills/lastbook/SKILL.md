@@ -21,6 +21,8 @@ lastbook status                              # what the library and the map hold
 lastbook open DOC_ID 38                      # show the owner that page in a window
 ```
 
+Each command starts the library afresh (up to a second on a large one). For many searches in a row, start one `lastbook search --serve --read` and keep it: it prints a line saying it is ready, then answers each line you write to its standard input (the whole line is the question) with one line of the JSON `search` prints, in order. A failed question is answered `{"query", "error"}`. It ends when you close its input, or after ten minutes without a question (`--idle SECONDS`). It only searches: `read`, `page` and the rest are commands of their own. Lastbook 1.5.1 and older have no `--serve`.
+
 ## Answering a question
 
 1. **Search** with `--read`. If the pages that come back answer the question, answer straight away. If they are weak, search once or twice more in the words a manual would use ("hemorrhage" for "bleeding"), or one part of the question at a time. When the question matches a guide, `guide ID` gives the pages directly.

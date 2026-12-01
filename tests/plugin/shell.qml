@@ -97,6 +97,8 @@ ShellRoot {
   function phase(name) { return {until: function() { return root.backend.phase === name }, what: "the library to be " + name} }
   function view(name) { return {until: function() { return root.card.view === name }, what: "the view " + name} }
   function answered(query) { return {until: function() { return root.backend.answered === query && !root.backend.searching }, what: "the answer to " + query} }
+  function server(up) { return {until: function() { return root.backend.serving === up && root.backend.ready === up }, what: "the server to be " + (up ? "ready" : "gone")} }
+  function ask(query) { return {run: function() { root.card.queryText = query }} }
   function pause(ticks) { var n = 0; return {until: function() { return ++n > ticks }, what: "a pause"} }
 
   readonly property var scenes: ({
@@ -260,6 +262,123 @@ ShellRoot {
         root.equal(root.backend.tookTooLong, true, "it was stopped")
         root.equal(root.text("lastbookEmptyDetail"), "Lastbook took too long to answer. Press Enter to try again.", "what happened")
       }}
+    ],
+    // One server answers every question while the panel is open; closing the panel stops it, and the next opening
+    // starts another.
+    "served": [
+      root.present(), root.phase("ready"), root.server(true),
+      root.ask("burn"), root.answered("burn"),
+      {run: function() {
+        root.equal(root.text("lastbookStatus"), "3 results", "the server's answer")
+        root.equal(root.backend.via, "server", "who answered")
+      }},
+      root.ask("none"), root.view("none"),
+      root.ask("words"), root.answered("words"),
+      {run: function() {
+        root.equal(root.find("lastbookWordsOnly").visible, true, "the note of an answer from the server")
+        root.equal([root.backend.serveOff, root.backend.serving], [false, true], "the same server throughout")
+        root.backend.cancel()
+      }},
+      root.server(false),
+      {run: function() { root.card.queryText = ""; root.card.present() }},
+      root.server(true),
+      root.ask("treat a burn"), root.answered("treat a burn"),
+      {run: function() { root.backend.cancel() }},
+      root.server(false)
+    ],
+    // A lastbook from before `search --serve` (1.5.1): it refuses the option, and each question is a command.
+    "fallback": [
+      root.present(), root.phase("ready"),
+      {until: function() { return root.backend.serveOff }, what: "the server to be given up"},
+      root.ask("burn"), root.answered("burn"),
+      {run: function() {
+        root.equal(root.text("lastbookStatus"), "3 results", "the command's answer")
+        root.equal([root.backend.via, root.backend.serving], ["command", false], "who answered")
+      }},
+      root.ask("none"), root.view("none")
+    ],
+    // The server dies with a question in hand: that question is asked again as a command, and so are the next.
+    "server-dies": [
+      root.present(), root.phase("ready"), root.server(true),
+      root.ask("burn"), root.answered("burn"),
+      root.ask("die"), root.answered("die"),
+      {run: function() {
+        root.equal(root.text("lastbookStatus"), "3 results", "the answer, from a command")
+        root.equal([root.backend.via, root.backend.serving, root.backend.serveOff], ["command", false, true], "no server any more")
+      }},
+      root.ask("none"), root.view("none")
+    ],
+    // The server ends by itself with nothing asked of it (left idle): the next question starts another.
+    "server-leaves": [
+      root.present(), root.phase("ready"), root.server(true),
+      root.ask("leave"), root.answered("leave"),
+      root.server(false),
+      {run: function() { root.equal(root.backend.serveOff, false, "an idle end is no failure") }},
+      root.ask("burn"), root.answered("burn"),
+      {run: function() { root.equal([root.backend.via, root.backend.serving], ["server", true], "another server answered") }}
+    ],
+    // A search the server says failed: said, and the server is still there for the next.
+    "server-failing": [
+      root.present(), root.phase("ready"),
+      root.ask("failing"), root.view("error"),
+      {run: function() {
+        root.equal(root.text("lastbookSaid"), "search failed (OperationalError: disk I/O error)", "what the server said of it")
+        root.equal([root.backend.serving, root.backend.serveOff], [true, false], "the server stays")
+      }},
+      root.ask("burn"), root.answered("burn")
+    ],
+    // What a server may say that is no answer: an answer to another question, a line too long to be one, more
+    // lines than were asked for, something else instead of saying it is ready. None of it is shown; the server is
+    // stopped and the question is asked as a command.
+    "server-wrong": [
+      root.present(), root.phase("ready"),
+      root.ask("wrong"), root.answered("wrong"),
+      {run: function() { root.equal([root.backend.via, root.backend.serveOff, root.text("lastbookTitle0")], ["command", true, "First aid field guide"], "the command's answer") }}
+    ],
+    "server-huge": [
+      root.present(), root.phase("ready"),
+      root.ask("huge"), root.answered("huge"),
+      {run: function() { root.equal([root.backend.via, root.backend.serveOff], ["command", true], "the command's answer") }}
+    ],
+    "server-chatter": [
+      root.present(), root.phase("ready"),
+      root.ask("chatter"), root.answered("chatter"),
+      {until: function() { return root.backend.serveOff }, what: "the second line to be heard"},
+      root.server(false),
+      {run: function() { root.equal([root.card.view, root.text("lastbookStatus")], ["list", "3 results"], "the answer stays") }},
+      root.ask("none"), root.view("none")
+    ],
+    "server-babble": [
+      root.present(), root.phase("ready"),
+      root.ask("burn"), root.answered("burn"),
+      {run: function() { root.equal([root.backend.via, root.backend.serveOff], ["command", true], "the command's answer") }}
+    ],
+    // A server that never says it is ready is stopped, and a question it never answers is said to take too long.
+    "server-unready": [
+      {run: function() { root.backend.patience = 600; root.card.present() }},
+      root.phase("ready"),
+      root.ask("burn"), root.answered("burn"),
+      {run: function() { root.equal([root.backend.via, root.backend.serveOff, root.backend.serving], ["command", true, false], "the command's answer") }}
+    ],
+    "server-stall": [
+      root.present(), root.phase("ready"), root.server(true),
+      {run: function() { root.backend.patience = 400; root.card.queryText = "stall" }},
+      root.view("error"),
+      {run: function() {
+        root.equal(root.backend.tookTooLong, true, "it was stopped")
+        root.equal(root.text("lastbookEmptyDetail"), "Lastbook took too long to answer. Press Enter to try again.", "what happened")
+      }},
+      root.server(false)
+    ],
+    // What reaches the server is one line, whatever was typed or pasted: no line break, no control character, and
+    // no more than the longest question.
+    "one-line": [
+      root.present(), root.phase("ready"),
+      {run: function() { root.backend.search("burn\nstatus\r\n--serve\u2028x \u0000y\u001b[2J") }},
+      root.answered("burn status --serve x y [2J"),
+      {run: function() { root.backend.search(new Array(5001).join("q")) }},
+      {until: function() { return root.backend.answered.length === 200 && !root.backend.searching }, what: "the long question's answer"},
+      {run: function() { root.equal(root.backend.via, "server", "who answered") }}
     ],
     // The bar icon: a glyph, a tooltip, and one fixed command.
     "widget": [

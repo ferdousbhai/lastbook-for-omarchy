@@ -236,6 +236,90 @@ class Shapes(unittest.TestCase):
             self.assertEqual(out['command'][1:], ['--data', str(SMALL.resolve())])
 
 
+class Serving(unittest.TestCase):
+    """`search --serve`: the library loaded once, a question a line in, a line of `search`'s JSON out for each."""
+
+    def start(self, *args, data=DATA):
+        p = subprocess.Popen([sys.executable, '-B', str(ROOT / 'app' / 'cli.py'), '--data', str(data), 'search', '--serve', *args],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+        self.addCleanup(lambda: (p.kill(), p.wait(), [f.close() for f in (p.stdin, p.stdout, p.stderr) if f]))
+        return p
+
+    def ask(self, p, line):
+        p.stdin.write(line if isinstance(line, bytes) else line.encode() + b'\n')
+        p.stdin.flush()
+        return json.loads(p.stdout.readline())
+
+    def test_it_says_it_is_ready_then_answers_each_line_as_search_does(self):
+        p = self.start('--limit', '3')
+        hello = json.loads(p.stdout.readline())
+        self.assertEqual((hello['serving'], hello['limit'], hello['kind'], hello['idle']), ('search', 3, 'any', 600))
+        for query in ('boil water', 'zzzqqqxxx', 'boil water'):   # the same process answers them all, and the same question twice
+            code, alone, err = run('search', query, '--limit', '3')
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.ask(p, query), alone)
+        self.assertEqual(self.ask(p, 'boil water')['results'][0]['doc_id'], 'pdfsmall')
+        p.stdin.close()   # the input closes: it ends, with nothing more said
+        self.assertEqual((p.wait(timeout=20), p.stdout.read(), p.stderr.read()), (0, b'', b''))
+
+    def test_the_options_hold_for_every_question(self):
+        p = self.start('--read', '--kind', 'manual', data=SMALL)
+        self.assertEqual(json.loads(p.stdout.readline())['kind'], 'manual')
+        for _ in range(2):
+            hit = self.ask(p, 'boil')['results'][0]
+            self.assertEqual((hit['doc_id'], hit['page'], hit['text']), ('manual', 2, 'Page two: boil it for one minute.'))
+
+    def test_a_line_is_a_question_whatever_it_holds(self):
+        p = self.start(data=SMALL)
+        p.stdout.readline()
+        # Options, quotes, a command: words to look for, and nothing else. Nothing of the line is an argument.
+        for line in ('--limit 1 --data /nowhere', '--serve', '"$(touch pwned)"; `touch pwned`', "'; DROP TABLE pages; --", '\\', '{"query": "boil"}'):
+            out = self.ask(p, line)
+            self.assertEqual((out['query'], out.get('error')), (line, None))
+            self.assertIsInstance(out['results'], list)
+        self.assertFalse(Path('pwned').exists() or (ROOT / 'pwned').exists())
+        self.assertEqual(self.ask(p, ''), {'query': '', 'results': []})                     # an empty line: one line back, nothing found
+        self.assertEqual(self.ask(p, b'boil\r\n')['query'], 'boil')                            # a line ending of the other kind
+        self.assertEqual(self.ask(p, b'bo\xffil \x00\x1b[2J\n')['query'], 'bo\ufffdil \x00\x1b[2J')  # not UTF-8, control characters
+        long = self.ask(p, 'boil ' * 30000)                                                  # 150,000 bytes: refused, not searched
+        self.assertEqual((long['query'], 'results' in long), (('boil ' * 40), False))
+        self.assertIn('at most 65536 bytes', long['error'])
+        self.assertEqual(self.ask(p, 'boil')['results'][0]['doc_id'], 'manual')              # and the next is still answered
+        # Many at once: an answer each, in order.
+        p.stdin.write(b''.join(b'boil %d\n' % n for n in range(40)))
+        p.stdin.flush()
+        self.assertEqual([json.loads(p.stdout.readline())['query'] for _ in range(40)], [f'boil {n}' for n in range(40)])
+        p.stdin.write(b'boil')   # the last line, without its newline, when the input closes
+        p.stdin.close()
+        self.assertEqual(json.loads(p.stdout.readline())['query'], 'boil')
+        self.assertEqual((p.wait(timeout=20), p.stdout.read()), (0, b''))
+
+    def test_it_ends_when_left_idle_or_when_nobody_reads(self):
+        p = self.start('--idle', '1', data=SMALL)
+        p.stdout.readline()
+        self.assertEqual(self.ask(p, 'boil')['query'], 'boil')
+        self.assertEqual(p.wait(timeout=20), 0)   # its input is still open: it was the second without a question
+        self.assertEqual(p.stderr.read(), b'')
+        p = self.start(data=SMALL)
+        p.stdout.readline()
+        p.stdout.close()                          # the reader has gone
+        p.stdin.write(b'boil\n')
+        p.stdin.flush()
+        self.assertEqual((p.wait(timeout=20), p.stderr.read()), (0, b''))
+
+    def test_what_it_refuses_before_it_starts(self):
+        # A question given as an argument is not served, a bad option is a bad option, and with no library there is
+        # nothing to serve: each is one line and exit 1 at once, as for any command, and nothing on standard output.
+        for args, said in ((['search', '--serve', 'boil'], 'on standard input'), (['search', '--serve', '--idle', '0'], '--idle'),
+                           (['search', '--serve', '--limit', '21'], '--limit')):
+            code, out, err = run(*args, data=SMALL)
+            self.assertEqual((code, out, len(err.strip().splitlines())), (1, None, 1), err)
+            self.assertIn(said, err)
+        code, out, err = run('search', '--serve', data=None)
+        self.assertEqual((code, out), (1, None))
+        self.assertIn('No library yet', err)
+
+
 class ExitCodes(unittest.TestCase):
     def fails(self, code, *args, data=DATA, env=ENV):
         got, out, err = run(*args, data=data, env=env)

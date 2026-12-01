@@ -17,6 +17,7 @@ pub const HELP: &str = "lastbook — offline survival library: manuals, health g
 
 Commands:
   search QUERY [--kind any|manual|video|encyclopedia] [--limit 1..20] [--read]   ranked passages; --read adds the whole page of the best four
+  search --serve [--kind …] [--limit 1..20] [--read] [--idle SECONDS]   stays: a question a line on standard input, a line of search's JSON for each; ends with its input, or after --idle seconds (600) without a question
   read DOC_ID [--pages 3,4,5] [--section TEXT]   text of pages, of an encyclopedia article (zim:…) or of a saved page
   page DOC_ID PAGE [--out FILE.png] [--width 160..1600]   one PDF page as a picture
   transcript VIDEO_ID [--query TEXT]  timed lines of a video: all, or those nearest the query

@@ -3,9 +3,15 @@ import Quickshell.Io
 import QtQuick
 
 // The panel's only way to the library: the `lastbook` command, which prints one JSON value, reads this computer's
-// files and never reaches the network. One command runs at a time; a search asked for while one runs waits, and
+// files and never reaches the network. One question is asked at a time; a search asked for while one runs waits, and
 // only the newest waits. Nothing runs while the panel is closed, and there is no timer but the one that stops a
 // command that hangs.
+//
+// Searches go to one `lastbook search --serve` kept while the panel is open (Lastbook 1.5.2 on): it loads the library
+// once, takes a question a line on its standard input and answers each with a line, so an answer takes the search's
+// time and not the engine's start again. It is stopped when the panel closes. A lastbook without that mode (1.5.1 and
+// older) ends at once without saying it is ready, and one that dies or says something that is no answer is stopped:
+// from then until the panel is next opened each question is its own `lastbook search` command, as before.
 //
 // What a command prints is other people's text (titles and passages of downloaded manuals and encyclopedias):
 // it is kept here as bounded plain strings, never as markup, and the only values that go back to a command are the
@@ -42,6 +48,16 @@ Item {
   // What runs now ("", "status" or "search") and what runs next (null, or {kind, query}).
   property string current: ""
   property string currentQuery: ""
+  // Whether the search in hand was written to the server ("server") or is a command of its own ("command").
+  property string via: ""
+  // The panel is open: only then is a server started.
+  property bool wanted: false
+  // The server: whether its process is there, has said it is ready, and has been told to stop.
+  property bool serving: false
+  property bool ready: false
+  property bool stopping: false
+  // No server until the panel is next opened: this lastbook has none, or its server failed.
+  property bool serveOff: false
   property var waiting: null
   property bool exited: true
   property bool drained: true
@@ -81,6 +97,8 @@ Item {
 
   // Asks the command whether there is a library. Called as the panel opens.
   function check() {
+    backend.wanted = true
+    backend.serveOff = false
     backend.ask({kind: "status", query: ""})
   }
   function search(text: string) {
@@ -104,26 +122,123 @@ Item {
     backend.waiting = request
     backend.pump()
   }
+  // `sh -c 'exec "$0" "$@"'` only so that a command that is not installed is an exit status (127) and not a
+  // process that never starts. The script is fixed, and every value is an argument of its own.
+  function command(args: var): var {
+    return ["/bin/sh", "-c", "exec \"$0\" \"$@\"", backend.program].concat(args)
+  }
   function pump() {
-    if (runner.running || !backend.exited || !backend.drained || backend.waiting === null) return
+    if (runner.running || !backend.exited || !backend.drained || backend.current !== "" || backend.waiting === null) return
     var request = backend.waiting
+    if (request.kind === "search" && backend.wanted && !backend.serveOff) {
+      // The server's: it is started if it is not there (left idle, it ends by itself), and asked once it is ready.
+      // The question is a line of its input, never an argument: plain() left it no line break.
+      if (!backend.serving) {
+        backend.startServer()
+        return
+      }
+      if (!backend.ready || backend.stopping) return
+      backend.waiting = null
+      backend.current = "search"
+      backend.currentQuery = request.query
+      backend.via = "server"
+      backend.tookTooLong = false
+      patienceTimer.restart()
+      server.write(request.query + "\n")
+      return
+    }
     backend.waiting = null
     backend.current = request.kind
     backend.currentQuery = request.query
+    backend.via = "command"
     backend.exited = false
     backend.drained = false
     backend.tookTooLong = false
-    // `sh -c 'exec "$0" "$@"'` only so that a command that is not installed is an exit status (127) and not a
-    // process that never starts. The script is fixed; the question is its own argument, after `--`.
-    var argv = ["/bin/sh", "-c", "exec \"$0\" \"$@\"", backend.program]
-    runner.command = argv.concat(request.kind === "status" ? ["status"]
+    // The question is its own argument, after `--`.
+    runner.command = backend.command(request.kind === "status" ? ["status"]
       : ["search", "--limit", String(backend.maxResults), "--", request.query])
     runner.running = true
   }
-  // The panel closed: nothing waits, and what still runs is let finish (it is reading, and its answer is dropped).
+  // The panel closed: nothing waits, the server is stopped, and a command that still runs is let finish (it is
+  // reading, and its answer is dropped).
   function cancel() {
+    backend.wanted = false
     backend.waiting = null
     backend.searching = false
+    if (backend.current === "search" && backend.via === "server") {
+      backend.current = ""
+      patienceTimer.stop()
+    }
+    backend.stopServer()
+  }
+
+  function startServer() {
+    if (backend.serving || backend.serveOff || !backend.wanted) return
+    backend.serving = true
+    backend.ready = false
+    backend.stopping = false
+    server.command = backend.command(["search", "--serve", "--limit", String(backend.maxResults)])
+    server.running = true
+    if (!runner.running) patienceTimer.restart()
+  }
+  function stopServer() {
+    if (!backend.serving || backend.stopping) return
+    backend.stopping = true
+    server.running = false
+  }
+  // The question the server was asked and will not answer waits again, unless a newer one does.
+  function takeBack() {
+    if (backend.current !== "search" || backend.via !== "server") return
+    if (backend.waiting === null) backend.waiting = {kind: "search", query: backend.currentQuery}
+    backend.current = ""
+    patienceTimer.stop()
+  }
+  // The server said something that is no answer to what it was asked: it is stopped, and not started again until the
+  // panel is next opened.
+  function distrust() {
+    backend.serveOff = true
+    backend.takeBack()
+    backend.stopServer()
+  }
+  // A line from the server: that it is ready, or the answer to the one question in hand, which says which it answers.
+  function heard(line: string) {
+    if (backend.stopping) return
+    var reply = backend.parse(line)
+    if (!backend.ready) {
+      if (reply && reply.serving === "search") {
+        backend.ready = true
+        if (!runner.running) patienceTimer.stop()
+        backend.pump()
+      } else {
+        backend.distrust()
+      }
+      return
+    }
+    if (backend.current !== "search" || backend.via !== "server" || !reply || reply.query !== backend.currentQuery) {
+      backend.distrust()
+      return
+    }
+    var query = backend.currentQuery
+    backend.current = ""
+    patienceTimer.stop()
+    backend.answer(reply, query, backend.plain(reply.error, 200))
+    Qt.callLater(backend.pump)
+  }
+  function serverEnded() {
+    var asked = backend.stopping
+    var was = backend.ready
+    backend.serving = false
+    backend.ready = false
+    backend.stopping = false
+    if (!asked) {
+      // It ended by itself. Before it was ready: this lastbook has no such mode, or it could not start. With a
+      // question in hand: it died. Either way each question is a command from here on, that one first. One that
+      // ended with nothing asked of it was left idle, and the next question starts another.
+      if (!was || (backend.current === "search" && backend.via === "server")) backend.serveOff = true
+      if (!was && !runner.running) patienceTimer.stop()
+      backend.takeBack()
+    }
+    Qt.callLater(backend.pump)
   }
 
   // Shows a result in Lastbook's own window, at its page or its moment. Arguments, never a command line.
@@ -149,6 +264,7 @@ Item {
     var said = backend.plain(String(err.text || "").slice(0, 2000).split("\n")[0].replace(/^lastbook: /, ""), 200)
     backend.current = ""
     patienceTimer.stop()
+    if (backend.serving && !backend.ready) patienceTimer.restart()
     if (code === 127 || code === 126) {
       backend.phase = "missing"
       backend.settle("")
@@ -158,36 +274,39 @@ Item {
         backend.documents = backend.whole(status.counts.documents, 100000000)
         backend.phase = "ready"
         backend.detail = ""
+        // There is a library: the server loads it while the question is still being typed.
+        backend.startServer()
       } else {
         // A command that had to be stopped says nothing about the library.
         backend.phase = backend.tookTooLong ? "error" : "nolibrary"
         backend.settle(said)
       }
     } else if (kind === "search") {
-      let reply = code === 0 ? backend.parse(output) : null
-      // An answer to a question that has since been replaced is dropped: the newer one is about to run.
-      let stale = backend.waiting !== null && backend.waiting.kind === "search"
-      if (reply && Array.isArray(reply.results)) {
-        if (!stale) {
-          let kept = []
-          for (let i = 0; i < reply.results.length && kept.length < backend.maxResults; i++) {
-            let hit = backend.result(reply.results[i])
-            if (hit) kept.push(hit)
-          }
-          backend.results = kept
-          backend.answered = query
-          backend.wordsOnly = typeof reply.note === "string" && reply.note.length > 0
-          backend.searching = false
-          backend.phase = "ready"
-          backend.detail = ""
-        }
-      } else if (!stale) {
-        // The library may have gone since the panel opened (its disk, a reinstall): the next opening asks again.
-        backend.phase = "error"
-        backend.settle(said)
-      }
+      backend.answer(code === 0 ? backend.parse(output) : null, query, said)
     }
     Qt.callLater(backend.pump)
+  }
+  // What a search said, from its own command or from the server: results, or a failure with the line said of it.
+  function answer(reply: var, query: string, said: string) {
+    // An answer to a question that has since been replaced is dropped: the newer one is about to be asked.
+    if (backend.waiting !== null && backend.waiting.kind === "search") return
+    if (reply && Array.isArray(reply.results)) {
+      let kept = []
+      for (let i = 0; i < reply.results.length && kept.length < backend.maxResults; i++) {
+        let hit = backend.result(reply.results[i])
+        if (hit) kept.push(hit)
+      }
+      backend.results = kept
+      backend.answered = query
+      backend.wordsOnly = typeof reply.note === "string" && reply.note.length > 0
+      backend.searching = false
+      backend.phase = "ready"
+      backend.detail = ""
+    } else {
+      // The library may have gone since the panel opened (its disk, a reinstall): the next opening asks again.
+      backend.phase = "error"
+      backend.settle(said)
+    }
   }
   function settle(said: string) {
     backend.detail = said
@@ -222,13 +341,39 @@ Item {
     }
   }
 
-  // Not a poll: it runs once, only while a command does, and stops one that hangs.
+  // The long-lived search. What it prints is read a line at a time; what it says of itself on standard error is
+  // not kept.
+  Process {
+    id: server
+    stdinEnabled: true
+    stdout: SplitParser { onRead: data => backend.heard(data) }
+    stderr: SplitParser { onRead: data => {} }
+    onExited: function(exitCode, exitStatus) { backend.serverEnded() }
+  }
+
+  // Not a poll: it runs once, only while a command or a question does, and stops one that hangs.
   Timer {
     id: patienceTimer
     interval: backend.patience
     onTriggered: {
-      backend.tookTooLong = true
-      runner.signal(15)
+      if (runner.running) {
+        backend.tookTooLong = true
+        runner.signal(15)
+      } else if (backend.serving && !backend.ready) {
+        // A server that does not get ready: stopped, and each question is a command.
+        backend.serveOff = true
+        backend.stopServer()
+      } else if (backend.current === "search" && backend.via === "server") {
+        // A question the server does not answer: it is stopped, and the search is said to have taken too long.
+        let stale = backend.waiting !== null && backend.waiting.kind === "search"
+        backend.current = ""
+        backend.stopServer()
+        if (!stale) {
+          backend.tookTooLong = true
+          backend.phase = "error"
+          backend.settle("")
+        }
+      }
     }
   }
 }
