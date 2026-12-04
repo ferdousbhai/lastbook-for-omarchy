@@ -68,6 +68,11 @@ change to a command's arguments, output or errors changes the skill in the same 
 what an agent needs to answer well, nothing about how the engine works, and nothing a command's own output or error
 already says.
 
+**A command says what it showed, where asked.** Where `GHOST_SOURCES` names a file, a command that shows pages,
+articles, videos, places or guides adds a line to it for each (`app/cli.py`, `shown`): `listed` among results, `read`
+when it prints the one item, with an `id` that `lastbook open` takes. Nothing is written where the variable is not set,
+and a line that cannot be written changes nothing. A new command that shows items says them too.
+
 **Plain words.** Interface text is short, concrete and calm. Many readers will be stressed, tired, or reading in a second
 language.
 

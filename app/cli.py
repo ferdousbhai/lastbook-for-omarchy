@@ -225,7 +225,8 @@ def serve(S, a, out, fd=0):
                     say({'query': began, 'error': f'a question is at most {SERVE_LINE} bytes'})
                     long = None
                 elif chunk or line:   # at the end of the input, a last line without its newline is a question too
-                    say(answer(line))
+                    say(got := answer(line))
+                    say_shown('search', got)
             if not chunk:
                 return 0
             if long is None and len(held) > SERVE_LINE:
@@ -404,6 +405,86 @@ def guide(S, a):
     return out
 
 
+# ------------------------------------------------------------------------------------------------- what a command showed --
+# Said to an agent's harness that asked: where GHOST_SOURCES names a file, each page, article, video, place or guide a
+# command shows is a line added to it, one JSON object an item, which Ghost draws as cards under its answer (its
+# CONTRACTS.md, "Sources"). Nothing is written where the variable is not set, and a file that cannot be written changes
+# nothing the command does or prints.
+SOURCES_MOST = 50    # the items of one answer that are said
+SOURCES_TEXT = 300   # the characters of an item's first words
+
+
+def source(how, id, title, where=None, text=None):
+    """One item: `id` is what `lastbook open` takes to show it; `where` (the line's `from`) and `text` only if it has them."""
+    def words(v, most):
+        return ' '.join(str(v or '').split())[:most].rstrip()
+    out = {'app': 'lastbook', 'id': str(id), 'how': how, 'title': words(title, 200)}
+    if words(where, 120):
+        out['from'] = words(where, 120)
+    if words(text, SOURCES_TEXT):
+        out['text'] = words(text, SOURCES_TEXT)
+    return out
+
+
+def shown(command, out):
+    """The items in a command's answer `out`: `listed` among a search's, a place's or the guides' results, `read` when the
+    command prints the one item itself. An id is the document's (an article, a saved page, a whole video), or the
+    window's route to the page or moment: read:DOC_ID:PAGE, watch:VIDEO_ID:SECONDS, map:LAT,LON,NAME, guide:ID."""
+    def page_of(doc_id, title, page):
+        return f'read:{doc_id}:{page}', f'{title}, p. {page}'
+    items = []
+    if command == 'search':
+        for hit in out.get('results') or []:
+            id, title = hit['doc_id'], hit.get('title')
+            if hit.get('kind') == 'pdf' and hit.get('page'):
+                id, title = page_of(id, title, hit['page'])
+            elif hit.get('t') is not None:
+                t = int(hit['t'])
+                id, title = f'watch:{id}:{t}', f'{title} ({t // 60}:{t % 60:02})'
+            items.append(source('listed', id, title, hit.get('encyclopedia') or hit.get('publisher'), hit.get('text') or hit.get('excerpt')))
+    elif command == 'read':
+        where = out.get('encyclopedia') or out.get('publisher')
+        for t in out['texts']:
+            id, title = page_of(out['doc_id'], out.get('title'), t['page']) if out.get('kind') == 'pdf' and t.get('page') else (out['doc_id'], out.get('title'))
+            items.append(source('read', id, title, where, t.get('text')))
+    elif command == 'page':
+        items.append(source('read', *page_of(out['doc_id'], out.get('title'), out['page'])))
+    elif command == 'transcript':
+        items.append(source('read', out['doc_id'], out.get('title'), out.get('publisher'), ' '.join(c.get('text') or '' for c in out['lines'][:12])))
+    elif command == 'place':
+        for p in out.get('places') or []:
+            items.append(source('listed', f"map:{p['lat']},{p['lon']},{p['name']}", p['name'], 'Map', ' · '.join(x for x in (p.get('kind'), p.get('detail')) if x)))
+        for p in out.get('nearby') or []:
+            name = p.get('name') or p.get('label') or p['cls']
+            items.append(source('listed', f"map:{p['lat']},{p['lon']},{name}", name, 'Map',
+                                f"{p.get('label') or p['cls']} · {p['km']} km {p['dir']} of {out.get('nearby_of')}"))
+    elif command == 'guides':
+        items = [source('listed', f"guide:{g['id']}", g.get('title'), 'Guides', g.get('short')) for g in out['guides']]
+    elif command == 'guide':
+        items.append(source('read', f"guide:{out['id']}", out.get('title'), 'Guides', out.get('short') or out.get('intro')))
+    return [i for i in items if i['title']][:SOURCES_MOST]
+
+
+def say_to(file, items):
+    if not items:
+        return
+    try:   # added to, never rewritten: other commands of the same turn say theirs in the same file
+        with open(file, 'a', encoding='utf-8') as f:
+            f.write(''.join(json.dumps(i, ensure_ascii=False) + '\n' for i in items))
+    except OSError:
+        pass
+
+
+def say_shown(command, out):
+    """Say what a command's answer shows, where a harness asked. Never the reason a command fails."""
+    file = os.environ.get('GHOST_SOURCES')
+    if file:
+        try:
+            say_to(file, shown(command, out))
+        except Exception:
+            pass
+
+
 DEFAULT_LIBRARY = True   # main(): False when --data or LASTBOOK_DATA named the library (the index service finds its own)
 
 
@@ -565,6 +646,7 @@ def main(argv=None):
         return 1
     out.write(json.dumps(result, ensure_ascii=False) + '\n')
     out.flush()
+    say_shown(a.command, result)
     return 0
 
 

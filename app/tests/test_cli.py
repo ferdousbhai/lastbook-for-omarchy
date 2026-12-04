@@ -19,7 +19,7 @@ TMP = Path(tempfile.mkdtemp(prefix='lastbook-cli-'))
 ENV = {**os.environ, 'HOME': str(TMP / 'home'), 'XDG_CONFIG_HOME': str(TMP / 'home/config'), 'XDG_DATA_HOME': str(TMP / 'home/data'),
        'XDG_CACHE_HOME': str(TMP / 'home/cache'), 'LASTBOOK_RECALL_SOCKET': str(TMP / 'no-recall.sock'),
        'LASTBOOK_MAP_OFFER': '0'}   # what the computer running the tests knows of where it is stays out of them (test_here.py)
-for k in ('LASTBOOK_DATA', 'LASTBOOK_DEV', 'LASTBOOK_OPEN'):
+for k in ('LASTBOOK_DATA', 'LASTBOOK_DEV', 'LASTBOOK_OPEN', 'GHOST_SOURCES'):
     ENV.pop(k, None)
 
 
@@ -429,6 +429,67 @@ class Reading(unittest.TestCase):
             with self.assertRaises(self.cli.Failed) as e:
                 self.read('scan', pages=pages)
             self.assertIn('lastbook page scan', str(e.exception))
+
+
+class Sources(unittest.TestCase):
+    """What a command showed, said where GHOST_SOURCES names a file: a line an item, for Ghost's cards."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path[:0] = [str(ROOT / 'app')]
+        import cli
+        cls.cli = cli
+
+    def lines(self, file):
+        return [json.loads(line) for line in file.read_text(encoding='utf-8').splitlines()]
+
+    def test_each_item_is_a_line_added_to_the_file(self):
+        cli, file = self.cli, TMP / 'said.jsonl'
+        found = {'query': 'boil', 'results': [
+            {'doc_id': 'manual', 'title': 'Water Manual 2019', 'publisher': 'CDC', 'kind': 'pdf', 'page': 2, 'excerpt': 'boil  it\nfor one minute ' + 'é' * 400},
+            {'doc_id': 'zim:w.zim/Burn', 'title': 'Burn', 'publisher': 'Kiwix', 'kind': 'article', 'encyclopedia': 'MDWiki'},
+            {'doc_id': 'video-a', 'title': 'Fire', 'publisher': '', 'kind': 'video', 't': 70.4, 'excerpt': 'Then strike the ferro rod'}]}
+        cli.say_to(file, cli.shown('search', found))
+        cli.say_to(file, cli.shown('read', {'doc_id': 'manual', 'title': 'Water Manual 2019', 'publisher': 'CDC', 'kind': 'pdf', 'pages': 2,
+                                            'texts': [{'page': 2, 'text': 'Page two: boil it for one minute.'}]}))
+        cli.say_to(file, cli.shown('search', {'query': 'zzz', 'results': []}))   # nothing shown: nothing said
+        cli.say_to(file, cli.shown('status', {'version': '1'}))
+        said = self.lines(file)
+        self.assertEqual(len(said), 4)
+        text = said[0].pop('text')
+        self.assertEqual(said[0], {'app': 'lastbook', 'id': 'read:manual:2', 'how': 'listed', 'title': 'Water Manual 2019, p. 2', 'from': 'CDC'})
+        self.assertTrue(text.startswith('boil it for one minute é') and len(text) == cli.SOURCES_TEXT, text)
+        self.assertEqual(said[1], {'app': 'lastbook', 'id': 'zim:w.zim/Burn', 'how': 'listed', 'title': 'Burn', 'from': 'MDWiki'})   # no words: no `text`
+        self.assertEqual(said[2], {'app': 'lastbook', 'id': 'watch:video-a:70', 'how': 'listed', 'title': 'Fire (1:10)', 'text': 'Then strike the ferro rod'})
+        self.assertEqual(said[3], {'app': 'lastbook', 'id': 'read:manual:2', 'how': 'read', 'title': 'Water Manual 2019, p. 2', 'from': 'CDC',
+                                   'text': 'Page two: boil it for one minute.'})
+        many = {'results': [{'doc_id': f'd{i}', 'title': 'T', 'kind': 'html'} for i in range(60)]}
+        self.assertEqual(len(cli.shown('search', many)), cli.SOURCES_MOST)
+        cli.say_to(TMP / 'no-such-folder' / 'said.jsonl', cli.shown('search', found))   # cannot be written: no error
+
+    def test_the_commands_say_what_they_show_only_where_asked(self):
+        file = TMP / 'asked.jsonl'
+        env = {**ENV, 'GHOST_SOURCES': str(file)}
+        asked = [('search', 'boil'), ('read', 'manual', '--pages', '1-2'), ('read', 'web'), ('transcript', 'video-a'),
+                 ('place', 'mapton', '--nearby', 'hospital'), ('guides',), ('guide', 'hurt'), ('status',), ('open', 'manual', '--dry-run')]
+        for args in asked:
+            code, out, err = run(*args, data=SMALL, env=env)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(run(*args, data=SMALL)[1], out, args)   # the answer is the same, asked or not
+        said = self.lines(file)
+        self.assertTrue(all(s['app'] == 'lastbook' and s['id'] and s['title'] and 'at' not in s for s in said))
+        guides = sum(1 for p in (ROOT / 'content' / 'topics').glob('*.json'))
+        self.assertEqual([(s['how'], s['id']) for s in said if not s['id'].startswith('guide:') or s['how'] == 'read'],
+                         [('listed', 'read:manual:2'), ('read', 'read:manual:1'), ('read', 'read:manual:2'), ('read', 'web'), ('read', 'video-a'),
+                          ('listed', 'map:-8.5,115.25,Mapton'), ('listed', said[6]['id']), ('listed', said[7]['id']), ('listed', said[8]['id']),
+                          ('read', 'guide:hurt')])
+        self.assertEqual((said[6]['title'], said[6]['from'], said[6]['text']), ('RS Mapton', 'Map', 'Hospital · 0.44 km north of Mapton'))
+        self.assertEqual(len([s for s in said if s['how'] == 'listed' and s['id'].startswith('guide:')]), guides)
+        self.assertEqual((said[4]['title'], said[4]['from'], said[4]['text']), ('Fire', 'Test', 'Gather dry tinder first Then strike the ferro rod'))
+        # An id is what `open` takes, as one argument.
+        for s in said[:5]:
+            self.assertEqual(run('open', s['id'], '--dry-run', data=SMALL)[0], 0, s['id'])
+        self.assertFalse([p for p in TMP.rglob('*.jsonl') if p not in (file, TMP / 'said.jsonl')])   # not asked: nothing written
 
 
 class Shipped(unittest.TestCase):
