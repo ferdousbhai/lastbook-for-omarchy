@@ -1,9 +1,8 @@
-Lastbook for Omarchy v1.5.2 makes the shell panel's search answer as you type, and the installer brings an installed copy up to date.
+Lastbook for Omarchy v1.5.3 lets Ghost show what a `lastbook` command found as cards under its answer.
 
-- `lastbook search --serve` is new: it loads the library once, then reads a question a line on standard input and answers each with one line of the JSON `lastbook search` prints. It ends when its input closes, or after ten minutes without a question (`--idle SECONDS`). On a library of 314 documents an answer took 0.05 to 0.18 seconds from it, against 0.3 to 1.0 seconds for a `lastbook search` each.
-- The Omarchy shell plugin's panel keeps one such search while it is open, and stops it when it closes. With an older Lastbook, or if that process fails, it asks as before, a command a question. Update the plugin with `omarchy plugin update ferdousbhai.lastbook`.
-- Running the installer where Lastbook is already installed now brings it to the newest version, and says that the agent skill is installed.
-- The installer no longer offers to install Recall for Omarchy, and runs no other project's installer. It, the README and the window's Search screen point to Recall's own install instructions instead.
+- A command says what it showed, where it is asked. Where the `GHOST_SOURCES` environment variable names a file, `lastbook search`, `read`, `page`, `transcript`, `place`, `guides` and `guide` add a line to that file for each page, article, video, place or guide they showed (the first 50 of an answer): its title, where it is from, its first words, and an ID that `lastbook open` takes. Ghost draws these as cards under its answer.
+- Nothing is written where the variable is not set, and what a command prints is the same either way.
+- Nothing else changes in the window, the engine or the shell plugin. The installer is the same file as in v1.5.2, so the install command still names that release.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
