@@ -8,7 +8,7 @@ Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
 ```sh
 curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
-echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && cp install.sh "$f" && echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  $f" | sha256sum -c && bash "$f"'
 ```
 
 Installed copies update through `omarchy update`.

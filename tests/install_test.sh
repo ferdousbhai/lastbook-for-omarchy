@@ -44,7 +44,8 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
       exit 1
     fi
     while read -r version; do
-      grep -qF "echo \"$(sha256sum install.sh | cut -d' ' -f1)  install.sh\" | sha256sum -c && sudo bash install.sh" "$page" \
+      # Root checks a copy only root can write and runs that same copy: the bytes checked are the bytes run.
+      grep -qF "sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT && cp install.sh \"\$f\" && echo \"$(sha256sum install.sh | cut -d' ' -f1)  \$f\" | sha256sum -c && bash \"\$f\"'" "$page" \
         || { echo "$page downloads v$version's install.sh without checking it against this tree's SHA-256" >&2; exit 1; }
       [[ $page != README.md ]] || pinned=$((pinned + 1))
     done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
@@ -57,7 +58,7 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # No page, script or text of the window carries a command for Recall's installer (a release of it, or a copy on the
   # website), and the one SHA-256 written beside an install.sh anywhere is this tree's.
   check "nothing names an installer of Recall" not git grep -qE 'recall(-for-omarchy)?/(releases/[^ ]*/)?install\.sh' -- . ':!tests/install_test.sh'
-  check "the only installer SHA-256 written anywhere is this tree's" [ "$(git grep -ohE '[0-9a-f]{64}  install\.sh' -- . | sort -u)" = "$(sha256sum install.sh | cut -d' ' -f1)  install.sh" ]
+  check "the only installer SHA-256 written anywhere is this tree's" [ "$(git grep -ohE '[0-9a-f]{64}  (install\.sh|\$f)' -- . | cut -d' ' -f1 | sort -u)" = "$(sha256sum install.sh | cut -d' ' -f1)" ]
   check "install.sh shows no download piped into a shell" not grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' install.sh
   # The one download install.sh makes is the package-signing key, checked against the pinned fingerprint.
   check "install.sh downloads the signing key and nothing else" [ "$(grep -c 'curl ' install.sh)" = 1 ]

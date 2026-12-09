@@ -15,11 +15,11 @@ On Omarchy (x86_64, or aarch64 Apple silicon through Asahi):
 
 ```bash
 curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
-echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && cp install.sh "$f" && echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  $f" | sha256sum -c && bash "$f"'
 ```
 
-The second line runs the installer only if it is the file this page was written for (its SHA-256), so nothing
-unchecked runs as root. It adds Lastbook's signed package repository and installs `lastbook-for-omarchy`, bringing a
+The second line has root copy the installer to a file only root can write, check that copy against the SHA-256 this
+page was written for, and run that same copy, so nothing unchecked runs as root. It adds Lastbook's signed package repository and installs `lastbook-for-omarchy`, bringing a
 copy that is already installed up to the newest version, and installs the agent skill for you
 ([below](#ask-your-own-ai-agent)); running it again is safe. Updates then come with the rest of the system
 (`omarchy update`). The installer works on plain Arch Linux too.
