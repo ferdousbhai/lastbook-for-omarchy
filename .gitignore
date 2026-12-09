@@ -10,3 +10,8 @@ build/
 *.zim
 *.zip
 /native/target
+# makepkg run from packaging/arch
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.whl
+/packaging/arch/*.pkg.tar.*
