@@ -38,7 +38,13 @@ if (( window )); then
   wait
   for script in native/dev/qa/*.jsonl; do
     out=$(< "$qa/${script##*/}")
-    if [[ -e $qa/${script##*/}.failed ]]; then printf '%s\n' "$out" >&2; failed=1; else printf '%s\n' "${out##*$'\n'}"; fi
+    # omui's runner ends its output with `qa: passed` or `qa: failed with status <n>`, naming no script: named here.
+    if [[ -e $qa/${script##*/}.failed ]]; then
+      printf '%s\nqa: %s failed\n' "$out" "${script##*/}" >&2
+      failed=1
+    else
+      printf 'qa: %s passed\n' "${script##*/}"
+    fi
   done
   [[ -z ${failed:-} ]] || exit 1
 fi
