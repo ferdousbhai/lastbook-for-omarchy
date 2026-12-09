@@ -238,7 +238,7 @@ sources page by page) stays in the language it was written in. The command line 
 
 ## Run from source
 
-You need Arch's Python 3.14 (the pinned libzim and pypdfium2 wheels are built for it), `python-numpy` from
+You need Arch's Python (3.14 or newer), `python-numpy` from
 pacman, Rust, the GTK 4 and WebKitGTK 6 development files (the Arch packages in the
 PKGBUILD's `depends`), and a **data folder**. A data folder holds `library-data/catalog.json` (the library) and gets a
 `derived/` folder for the map, indexes, caches and logs. Get one by running the app once and letting setup download a

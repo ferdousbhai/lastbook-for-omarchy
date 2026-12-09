@@ -314,14 +314,14 @@ class Encyclopedias:
                     out.append((name, path))
 
         def ft(arc, ws, n):
-            return Searcher(arc).search(Query().set_query(' '.join(ws))).getResults(0, n)
+            return [r.path for r in Searcher(arc).search(Query().set_query(' '.join(ws))).get_results(0, n)]
         for name, arc in arcs:
             if arc.has_fulltext_index:
                 add(name, lambda: ft(arc, words, PER_ZIM))
         for name, arc in arcs:
             if arc.has_title_index:
                 for w in [w for g in groups for w in g[:3] if len(w) > 3]:
-                    add(name, lambda: SuggestionSearcher(arc).suggest(w).getResults(0, 2))
+                    add(name, lambda: SuggestionSearcher(arc).suggest(w).get_results(0, 2))
         if 2 < len(words) <= 7:
             for name, arc in arcs:
                 if arc.has_fulltext_index:

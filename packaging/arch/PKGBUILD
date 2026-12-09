@@ -3,7 +3,6 @@
 pkgname=lastbook-for-omarchy
 _root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 _version=$(cat "$_root/VERSION")
-_python=3.14                  # the wheels below are built for this Python; a new Arch Python needs new wheels
 pkgver=$_version
 pkgrel=1
 pkgdesc='Offline survival library for Omarchy: manuals, videos, encyclopedias and offline maps, with a CLI and agent skill'
@@ -12,22 +11,21 @@ url='https://github.com/ferdousbhai/lastbook-for-omarchy'
 license=('MIT')
 # The engine is Python (numpy and the two wheels below); the window is GTK 4 (native/), with WebKitGTK 6 for
 # articles, the wheel's PDFium for PDFs and GStreamer for videos: H.264/AAC through gst-libav, VP9 through gst-plugins-good, AV1 through gst-plugin-dav1d.
-depends=('python>=3.14' 'python<3.15' 'python-numpy' 'glib2' 'gtk4' 'webkitgtk-6.0'
+depends=('python>=3.14' 'python-numpy' 'glib2' 'gtk4' 'webkitgtk-6.0'
   'gstreamer' 'gst-plugins-base' 'gst-plugins-good' 'gst-libav' 'gst-plugin-dav1d' 'sqlite' 'gcc-libs')
 optdepends=('recall-for-omarchy: meaning-based search, with the embedding model Recall already runs')
 makedepends=('git' 'rust' 'python-pillow')   # with base-devel (gcc, pkgconf, binutils), which bin/build-packages installs
 options=('!debug' '!lto' '!strip')
 # Not in the Arch repositories: the ZIM reader and PDFium's bindings, as published on PyPI (pinned files, checked here).
-# libzim stays below 4: 4.0.0 renamed getResults and getEstimatedMatches, which engine/library.py calls. pypdfium2's
-# bitmap.to_numpy() is why the engine needs numpy (server.py draws PDF pages through it).
-source_x86_64=("https://files.pythonhosted.org/packages/31/f3/16820fa6041ecbf6c6b54d1b3dcc23e3489f71447870f36a3d2779092434/libzim-3.13.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-  "https://files.pythonhosted.org/packages/4f/a3/c9cc797fc8bdfb8f37b9b0f8b9d02a5fc196b2015f408d53624cab5b0519/pypdfium2-5.14.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
-sha256sums_x86_64=('bc29b54e91690de33706d765605d3ca9a63e066ce70175f51bf1169ba63bef70'
-  '11f281613fa22313d9c7ab89947665e84eccf8ebe40e1198a84a88352305648d')
-source_aarch64=("https://files.pythonhosted.org/packages/b6/98/08ce16f4e3d6ec20a8c775272943efda63cd077ef9ebd0e64b83df544f9c/libzim-3.13.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
-  "https://files.pythonhosted.org/packages/92/b4/0c31aa51887cd6cd032191dfe010a6d01ed43cf03204cfbd2184ebe4b715/pypdfium2-5.14.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl")
-sha256sums_aarch64=('77864105f08cceaf8ad3c9d7d4a9cc682a33b4962ac0ee1c31976e5330b24dc8'
-  'f1b696e6901e16f114a2ec6332e5e3f8f5033a901614ead28499ab18ca6024f5')
+# pypdfium2's bitmap.to_numpy() is why the engine needs numpy (server.py draws PDF pages through it).
+source_x86_64=("https://files.pythonhosted.org/packages/52/bd/a87402490110377c1411ef83b802f64ac1cc76ab7654ce1802a8b42ac9a7/libzim-4.1.0-cp311-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+  "https://files.pythonhosted.org/packages/c8/e5/2e668bc1bc6fe22f9006694b5571a2dd2c9b874d6a21d16ee839c8f7f6ea/pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
+sha256sums_x86_64=('cd26c60e90a2d7f619a6db98e89892d1f429cdbb80d47a4318a659b1d985db1f'
+  'dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37')
+source_aarch64=("https://files.pythonhosted.org/packages/cb/2b/4a36963684f181b023cfd9be3db930ae817a437a9bac788d8b2e89bc1c31/libzim-4.1.0-cp311-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+  "https://files.pythonhosted.org/packages/03/1f/7a18e64c50049dce8512239bcdb9f8469d0a0c352dd42ae85b6b01d143f8/pypdfium2-5.15.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl")
+sha256sums_aarch64=('791fccae1b3364c310320326dfea0277bc4677cb72719472ab9591750dd4a5e8'
+  'dd46e93c0c3a73f6cea8489baff6d77a5d0759dd53fbbce0aeb49c91830176fc')
 noextract=("${source_x86_64[@]##*/}" "${source_aarch64[@]##*/}")
 
 prepare() {
@@ -35,7 +33,6 @@ prepare() {
   mkdir -p "$srcdir/lastbook"
   git -C "$_root" archive HEAD | tar -x -C "$srcdir/lastbook"
   cargo fetch --locked --manifest-path "$srcdir/lastbook/native/Cargo.toml"
-  [ "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$_python" ] || { echo "Python is not $_python: update the wheels" >&2; return 1; }
 }
 
 build() {
@@ -64,6 +61,8 @@ package() {
   for whl in "$srcdir"/*.whl; do
     python -I -m zipfile -e "$(realpath "$whl")" "$lib/lib"
   done
+  # libzim's wheel carries its library twice, as libzim.so and libzim.so.9; its module loads libzim.so.9.
+  rm -f "$lib/lib/libzim/libzim.so"
   find "$lib/lib" -depth \( -name tests -o -name testing -o -name __pycache__ -o -name pypdfium2_cli \) -type d -exec rm -rf {} +
   python -I -m compileall -q -j 0 -s "$pkgdir" -p / "$lib" >/dev/null
 

@@ -18,7 +18,7 @@ permissions:
   actions: read # whether the run for the commit before a push passed
 jobs:
   test:
-    # Arch itself: the package's Python (3.14, which the pinned wheels are built for), GTK 4 and WebKitGTK 6.
+    # Arch itself: the package's Python, GTK 4 and WebKitGTK 6.
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 60
