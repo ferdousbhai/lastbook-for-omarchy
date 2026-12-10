@@ -6,7 +6,7 @@
 Runs the commands as the native program does (a Python process each) against the made-up library the bridge tests use,
 and against a second small one made here with a text, a transcript, a gazetteer and a street map of one of its two towns.
 No Recall. Never packaged."""
-import json, os, sqlite3, subprocess, sys, tempfile, unittest
+import json, os, shutil, sqlite3, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -505,6 +505,10 @@ class Shipped(unittest.TestCase):
             self.assertIn(f'lastbook {c} ', skill, c)
         pkgbuild = (ROOT / 'packaging' / 'arch' / 'PKGBUILD').read_text(encoding='utf-8')
         self.assertIn('app/cli.py', pkgbuild)
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == '__main__':

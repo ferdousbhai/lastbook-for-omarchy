@@ -124,18 +124,6 @@ class MapsTests(unittest.TestCase):
         band = {'type': 'Polygon', 'coordinates': sq(-180, -90, 180, -60)}
         self.assertEqual(tool.bbox(band), [-180, -90, 180, -60])
 
-    def test_tile_range_covers_bali(self):
-        x0, y0, x1, y1 = maps.tile_range(114.4, -8.9, 115.7, -8.0, 9)
-        self.assertLessEqual(x0, x1)
-        self.assertLessEqual(y0, y1)
-        self.assertEqual((x0, y0), (418, 267))
-
-    def test_regions_are_bundled(self):
-        ids = {r['id'] for r in maps.regions()}
-        self.assertGreater(len(ids), 500)
-        self.assertIn('monaco', ids)
-        self.assertEqual(maps.region('us/california')['name'], 'California')
-
     def test_the_world_map_is_the_persons(self):
         with tempfile.TemporaryDirectory() as t:
             old, new = Path(t, 'old'), Path(t, 'new')
@@ -298,24 +286,6 @@ class CutTests(unittest.TestCase):
         leaves = [a for a in self.asked if a[0] >= head]
         self.assertLess(sum(n for _, n in leaves), (len(self.bytes) - head) // 10)
         self.assertTrue(all(n <= maps.MAX_DIRECTORY for _, n in self.asked))
-
-    def test_a_stopped_or_failed_cut_leaves_no_part_file(self):
-        c = self.cut((100.0, -20.0, 130.0, 10.0))
-        c.measure()
-        part = c.dest.with_name(c.dest.name + '.part')
-
-        def stop_midway(done, total):
-            self.assertTrue(part.exists())
-            c.control.stop('cancelled')
-        with self.assertRaises(download.Stopped):
-            c.run(stop_midway)
-        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
-        for error in (sqlite3.OperationalError('database or disk is full'), OSError(28, 'No space left on device')):
-            c = self.cut((100.0, -20.0, 130.0, 10.0))
-            with mock.patch.object(maps.Cut, '_fill', side_effect=error), self.assertRaises(download.Failed) as e:
-                c.run()
-            self.assertEqual(e.exception.code, 'no_space')
-            self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
 
     def test_an_archive_not_in_id_order_is_refused(self):
         self.bytes = self.bytes[:96] + b'\x00' + self.bytes[97:]

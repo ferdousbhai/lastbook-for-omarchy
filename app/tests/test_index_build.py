@@ -6,7 +6,7 @@
 A stand-in Recall on a Unix socket (it can stop answering, reject one document, change its vectors' width) and a made-up
 library in a temporary folder per test. The one invariant checked after every scenario: row i of vectors.f16 is the
 vector of passage id i+1, for every passage search may return. No model, no network. Never packaged."""
-import contextlib, fcntl, io, json, os, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, fcntl, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -54,6 +54,7 @@ class Case(unittest.TestCase):
 
     def tearDown(self):
         retrieval.IDX, retrieval.LIB, retrieval.BUSY_PAUSE = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def index(self):
         ix = retrieval.Index(lambda: self.cat, lambda r: ('Reference', 10 - self.order.get(r['id'], 9)), self.fts, retrieval.Recall(self.sock))
@@ -307,6 +308,8 @@ print(n)
         writer.build()
         self.assertEqual(len(reader.mat), 25)
         self.fake.source = 'fake-model@2'
+        reader._qcache.clear()
+        self.assertIsNone(reader.query_vector('boil the water'), 'vectors of two models are never compared')
         self.cat['by_id'].pop('big')
         writer.build()
         self.assertEqual(writer.status['reset']['why'], 'Recall model changed')

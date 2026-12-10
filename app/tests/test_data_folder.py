@@ -52,6 +52,8 @@ class Lookup(unittest.TestCase):
         self.assertEqual(main.data_folder(None), chosen)
         shutil.rmtree(chosen)
         self.assertEqual(main.data_folder(None), app_data)
+        shutil.rmtree(app_data)
+        self.assertIsNone(main.data_folder(None))
 
     def test_fresh_start_does_not_probe_personal_folders(self):
         for name in ('Downloads', 'Documents', 'Desktop'):
@@ -122,16 +124,6 @@ class Lookup(unittest.TestCase):
         self.assertIsNone(found)
         self.assertIn('is not a Lastbook library', why)
         self.assertNotIn(str(self.tmp.parent), why)   # the folder's name, not its whole path
-
-    def test_remembered_gone_searches_again(self):
-        gone = library(self.tmp / 'usb' / 'LastbookData')
-        main.remember(gone)
-        self.assertEqual(json.loads(self.settings().read_text())['library'], str(gone))
-        shutil.rmtree(gone)
-        found = library(main.app_folders()[1] / 'LastbookData')
-        self.assertEqual(main.data_folder(None), found)
-        shutil.rmtree(found)
-        self.assertIsNone(main.data_folder(None))
 
     def test_bad_settings_ignored(self):
         self.settings().parent.mkdir(parents=True)

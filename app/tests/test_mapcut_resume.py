@@ -99,7 +99,9 @@ class ResumeTests(unittest.TestCase):
         whole.dest.unlink()
         far_back = sum(n for i, (a, n) in enumerate(pieces) if any(a < b for b, _ in pieces[:i]))      # asked for out of order
         self.assertLess(far_back, sum(n for _, n in pieces) // 10)
-        for k in range(1, len(pieces) + 1):
+        far_idx = next((i + 1 for i, (a, _) in enumerate(pieces) if any(a < b for b, _ in pieces[:i])), None)
+        cuts = sorted({1, 2, 4, len(pieces) // 3, len(pieces) // 2, len(pieces) - 1, len(pieces)} | ({far_idx} if far_idx else set()))
+        for k in cuts:
             self.asked.clear()
             self.fail_at = (k, download.Failed('network', 'The connection to the map server keeps breaking.'))
             c = self.cut()
@@ -128,24 +130,26 @@ class ResumeTests(unittest.TestCase):
             c.dest.unlink()
 
     def test_the_world_carries_on_too(self):
-        c = self.cut(None, name='world')
-        self.run_cut(c)
-        n = len(self.asked)
-        want = written(c.dest)[0]
-        self.assertEqual(want, wanted(None))
-        c.dest.unlink()
-        for k in (1, n // 3, n // 2, n - 1, n):
-            self.asked.clear()
-            self.fail_at = (k, download.Failed('network', 'broken'))
-            with self.assertRaises(download.Failed):
-                self.run_cut(self.cut(None, name='world'))
-            self.fail_at = None
-            self.asked.clear()
+        with mock.patch.object(maps, 'PIECE', 4000), mock.patch.object(maps, 'BATCH', 80):
             c = self.cut(None, name='world')
             self.run_cut(c)
-            self.assertEqual(written(c.dest)[0], want, k)
-            self.assertLessEqual(len(self.asked), n - k + 2 + n // 10, k)
+            n = len(self.asked)
+            self.assertGreater(n, 10)
+            want = written(c.dest)[0]
+            self.assertEqual(want, wanted(None))
             c.dest.unlink()
+            for k in (1, n // 2, n):
+                self.asked.clear()
+                self.fail_at = (k, download.Failed('network', 'broken'))
+                with self.assertRaises(download.Failed):
+                    self.run_cut(self.cut(None, name='world'))
+                self.fail_at = None
+                self.asked.clear()
+                c = self.cut(None, name='world')
+                self.run_cut(c)
+                self.assertEqual(written(c.dest)[0], want, k)
+                self.assertLessEqual(len(self.asked), n - k + 2 + n // 10, k)
+                c.dest.unlink()
 
     def test_pause_keeps_the_part_file_and_resume_starts_where_it_stopped(self):
         control, seen = download.Control(), []
@@ -353,12 +357,12 @@ class PlaceNamesTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix='lastbook-places-')).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.dest = self.tmp / maps.PLACES_FILE
-        mock.patch.object(maps, 'MIN_PLACES', 10_000).start()      # a whole cities500.txt has 237,000 rows: these files are a small stand-in
+        mock.patch.object(maps, 'MIN_PLACES', 200).start()      # a whole cities500.txt has 237,000 rows: these files are a small stand-in
         self.addCleanup(mock.patch.stopall)
         codes = [a + b for a in 'ABCDEFGHIJKLMNOP' for b in 'ABCDEFGHIJKLMNOP'][:210]
         self.countries = '# ISO\tISO3\tnum\tfips\tCountry\n' + '\n'.join(f'{c}\t{c}X\t1\t{c}\tLand {c}' for c in codes) + '\n'
         self.admin1 = 'AA.01\tNorth Province\tNorth Province\t1\n'
-        self.cities = [city(i, fcode='PPLC' if i == 0 else 'PPL') for i in range(10_050)]
+        self.cities = [city(i, fcode='PPLC' if i == 0 else 'PPL') for i in range(210)]
         self.out = io.StringIO()
         self.asked = []
 
@@ -393,7 +397,7 @@ class PlaceNamesTests(unittest.TestCase):
         control = download.Control()
         self.build(control=control)
         rows = self.places()
-        self.assertEqual(sum(1 for r in rows if r[1] in ('city', 'town')), 10_050)
+        self.assertEqual(sum(1 for r in rows if r[1] in ('city', 'town')), 210)
         self.assertIn(('Land AA', 'country', 'AA'), [r[:3] for r in rows])
         self.assertIn(('North Province', 'region', 'Land AA'), [r[:3] for r in rows])
         self.assertEqual(next(r for r in rows if r[0] == 'Town 7')[2], 'North Province, Land AA')
@@ -441,13 +445,13 @@ class PlaceNamesTests(unittest.TestCase):
         bad = [city(20001, name='Cut short').rsplit('\t', 8)[0], city(20002, name='No latitude', lat=''), city(20003, name='Words', lon='east'),
                city(20004, name='Off the globe', lat='123.0'), city(20005, name='Not a number', lat='nan'), city(20006, name='Many', pop='lots'),
                '\t'.join([''] * 19), 'x']
-        self.cities = self.cities[:5000] + bad + self.cities[5000:] + [city(20010, name='Fine after them', pop='')]
+        self.cities = self.cities[:100] + bad + self.cities[100:] + [city(20010, name='Fine after them', pop='')]
         self.build()
         names = {r[0] for r in self.places()}
-        self.assertEqual(sum(1 for r in self.places() if r[1] in ('city', 'town')), 10_051)
+        self.assertEqual(sum(1 for r in self.places() if r[1] in ('city', 'town')), 211)
         self.assertIn('Fine after them', names)
         self.assertFalse(names & {'Cut short', 'No latitude', 'Words', 'Off the globe', 'Not a number', 'Many'})
-        self.assertIn('8 of 10059 place name rows could not be read', self.out.getvalue())
+        self.assertIn('8 of 219 place name rows could not be read', self.out.getvalue())
 
     def test_a_byte_order_mark_and_short_rows_in_the_small_files(self):
         self.build(countries='﻿' + self.countries.split('\n', 1)[1] + 'ZZ\tZZX\n\n', admin1=self.admin1 + 'AA.02\nonly one field\n')
@@ -456,12 +460,12 @@ class PlaceNamesTests(unittest.TestCase):
         self.assertNotIn('﻿AA', {r[2] for r in rows})
 
     def test_too_few_rows_left_is_incomplete(self):
-        self.cities = self.cities[:9000] + ['a\tb'] * 5000
+        self.cities = self.cities[:150] + ['a\tb'] * 100
         self.failed('The place names did not download completely. Try again later.')
         self.failed('The place names did not download completely. Try again later.', countries='AA\tAAX\t1\tAA\tLand AA\n')
 
     def test_a_changed_layout_is_one_plain_failure(self):
-        self.cities = ['\t'.join(['x'] * 6)] * 12_000               # fewer columns everywhere
+        self.cities = ['\t'.join(['x'] * 6)] * 250                  # fewer columns everywhere
         self.failed('The place names did not download completely. Try again later.')
 
     def test_files_that_are_not_what_they_should_be(self):

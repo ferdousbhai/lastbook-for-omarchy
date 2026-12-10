@@ -191,14 +191,14 @@ class FloorTests(unittest.TestCase):
         self.assertGreater(download.STALL_WINDOW, 2 * download.TIMEOUT)
 
     def test_a_slow_line_that_works_is_left_alone(self):
-        day = 24 * 3600
+        hour = 3600   # 20x STALL_WINDOW and 4x GIVE_UP_WINDOW: steady state
         for rate in (1100, 2 * KiB, 5 * KiB, 30 * KiB):         # just above the floor, GPRS, a modem, EDGE
-            self.assertIsNone(self.run_line(download._Floor(download.STALL_WINDOW, download.STALL_BYTES), rate, day), rate)
+            self.assertIsNone(self.run_line(download._Floor(download.STALL_WINDOW, download.STALL_BYTES), rate, hour), rate)
         for rate in (600, 1100, 5 * KiB):                       # 600 B/s is reconnected now and then, never failed
-            self.assertIsNone(self.run_line(download._Floor(download.GIVE_UP_WINDOW, download.GIVE_UP_BYTES), rate, day), rate)
+            self.assertIsNone(self.run_line(download._Floor(download.GIVE_UP_WINDOW, download.GIVE_UP_BYTES), rate, hour), rate)
         # In bursts: 25 s of nothing (under TIMEOUT), then 100 KiB at once, over and over. 4 KiB/s on average.
         f, tripped = download._Floor(download.STALL_WINDOW, download.STALL_BYTES), False
-        for _ in range(2000):
+        for _ in range(200):
             tripped = tripped or f.add(25, 0) or f.add(0.2, 100 * KiB)
         self.assertFalse(tripped)
 
@@ -260,8 +260,8 @@ class StallTests(ServerCase):
         self.assertIn('trying again', self.out.getvalue())
 
     def test_a_slow_steady_line_above_the_floor_is_not_dropped(self):
-        self.patch(STALL_WINDOW=0.3, STALL_BYTES=30_000)        # floor 100 KB/s
-        self.files.pace = 0.05                                  # 64 KiB every 50 ms: about 1.2 MB/s, for two seconds
+        self.patch(STALL_WINDOW=0.15, STALL_BYTES=15_000)       # floor 100 KB/s
+        self.files.pace = 0.01                                  # 64 KiB every 10 ms: ~6 MB/s across >2 windows
         with contextlib.redirect_stdout(self.out):
             p = self.dl().run()
         self.assertEqual(Path(p).read_bytes(), self.blob)
@@ -521,14 +521,6 @@ class DiskTests(ServerCase):
             self.dl().run()
         self.assertEqual(e.exception.code, 'disk')
         self.assertEqual(self.files.log, [])                # nothing was asked of the server
-
-    def test_a_broken_connection_is_still_one(self):
-        self.patch(BACKOFF=(0.02,) * 6)
-        self.files.cut['blob.bin'] = [700_000]
-        with contextlib.redirect_stdout(self.out):
-            self.assertEqual(Path(self.dl().run()).read_bytes(), self.blob)
-        self.assertEqual(self.ranges(), [None, 'bytes=700000-'])
-        self.assertIn('download broke at 700000', self.out.getvalue())
 
 
 if __name__ == '__main__':

@@ -4,7 +4,7 @@
   python3 -B app/tests/test_here.py [-v]
 
 Made-up home folders, time zone files and routing tables. Never packaged."""
-import json, os, sys, tempfile, unittest
+import json, os, shutil, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +17,7 @@ from engine.setup import here, maps  # noqa: E402
 class Here(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='lastbook-here-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.settings = self.tmp / 'config'
         self.home = self.tmp / 'home'
         self.env = mock.patch.dict(os.environ)

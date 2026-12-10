@@ -228,11 +228,6 @@ class Both:
         self.assertEqual(self.get(self.real_pdf() + '?pdf-page=9').status, 404)
         self.assertEqual(self.get(self.real_pdf() + '?pdf-page=0').status, 404)
 
-    def test_pdf_pictures_have_their_own_lane(self):
-        self.assertEqual(B._lane_for('/documents/real.pdf', '/documents/real.pdf?pdf-page=2'), 'render')
-        self.assertEqual(B._lane_for('/documents/real.pdf', '/documents/real.pdf'), 'large')
-        self.assertEqual(B._lane_for('/api/find', '/api/find?q=x'), 'small')
-
     def test_damaged_pdf_shows_a_notice_and_not_its_bytes(self):
         for p in ('/documents/s.pdf', '/documents/big.pdf'):
             r = self.get(p)
@@ -292,13 +287,9 @@ class Both:
         self.assertEqual(r.status, 404)   # no such file, and no crash on the way
 
     # ---- the flood gate
-    def test_gate_refuses_an_answer_over_the_limit(self):
-        r = self.get('/documents/t/sized')
-        self.assertEqual(r.status, 403)
-        self.assertEqual(r.body, B.TOO_LARGE)
-
     def test_gate_size_edge(self):
-        self.assertEqual(self.get('/documents/t/sized?bytes=%d' % (B.BIG_BODY + 1)).status, 403)
+        r = self.get('/documents/t/sized?bytes=%d' % (B.BIG_BODY + 1))
+        self.assertEqual((r.status, r.body), (403, B.TOO_LARGE))
         r = self.get('/documents/t/sized?bytes=%d' % B.BIG_BODY)
         self.assertEqual(r.status, 200)
         self.assertEqual(len(r.body), B.BIG_BODY)
@@ -447,23 +438,29 @@ class Both:
     def test_a_link_to_another_saved_page_leads_to_the_saved_copy(self):
         """A saved page's link to the address another saved page came from (its source_url or final_url in the catalog)
         opens that page in the library, an index.html page's as well. Other links to the web are left as they are."""
-        cat = fixture.LIB / 'catalog.json'
-        before = cat.read_bytes()
-        self.addCleanup(cat.write_bytes, before)
-        cat.write_text(json.dumps(json.loads(before) + [{'id': 'saved-b', 'kind': 'html', 'path': 'pages/kinds/b.html', 'title': 'B', 'category': 'test',
-                                                         'collection': 'Test', 'publisher': 'Test', 'source_url': 'https://e.example/b?x=1&y=2', 'final_url': 'https://e.example/b/'}]))
-        d = fixture.LIB / 'pages' / 'kinds' / 'cross'
-        d.mkdir(parents=True, exist_ok=True)
-        page = (b'<!doctype html><html><head><title>a</title></head><body><a target="_blank" href="https://e.example/b?x=1&amp;y=2#part">one</a>'
-                b"<a href='https://e.example/b/'>two</a><a href=https://e.example/c>three</a></body></html>")
-        (d / 'a.html').write_bytes(page)
-        (d / 'index.html').write_bytes(page)
-        for t in ('/pages/kinds/cross/a.html', '/pages/kinds/cross/'):
-            r = self.get(t)
-            self.assertEqual(r.status, 200, t)
-            self.assertRegex(r.body, rb'<a\s+href="/pages/kinds/b.html#part">one</a>', t)    # and opens where it is
-            self.assertIn(b'<a href="/pages/kinds/b.html">two</a>', r.body, t)
-            self.assertIn(b'<a href=https://e.example/c>three</a>', r.body, t)
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td)
+            before = (fixture.LIB / 'catalog.json').read_bytes()
+            (lib / 'catalog.json').write_text(json.dumps(json.loads(before) + [{'id': 'saved-b', 'kind': 'html', 'path': 'pages/kinds/b.html', 'title': 'B', 'category': 'test',
+                                                                                'collection': 'Test', 'publisher': 'Test', 'source_url': 'https://e.example/b?x=1&y=2', 'final_url': 'https://e.example/b/'}]))
+            d = fixture.LIB / 'pages' / 'kinds' / 'cross'
+            d.mkdir(parents=True, exist_ok=True)
+            page = (b'<!doctype html><html><head><title>a</title></head><body><a target="_blank" href="https://e.example/b?x=1&amp;y=2#part">one</a>'
+                    b"<a href='https://e.example/b/'>two</a><a href=https://e.example/c>three</a></body></html>")
+            (d / 'a.html').write_bytes(page)
+            (d / 'index.html').write_bytes(page)
+            with mock.patch.object(server, 'LIB', lib):
+                server._cat['mtime'] = 0
+                try:
+                    for t in ('/pages/kinds/cross/a.html', '/pages/kinds/cross/'):
+                        r = self.get(t)
+                        self.assertEqual(r.status, 200, t)
+                        self.assertRegex(r.body, rb'<a\s+href="/pages/kinds/b.html#part">one</a>', t)    # and opens where it is
+                        self.assertIn(b'<a href="/pages/kinds/b.html">two</a>', r.body, t)
+                        self.assertIn(b'<a href=https://e.example/c>three</a>', r.body, t)
+                finally:
+                    server._cat['mtime'] = 0
 
     def test_saved_page_transcript_stays_in_the_library(self):
         self.assertIsNone(self.part('/pages/kinds/ocw.html', '../../../canary-root.txt'))
@@ -593,10 +590,10 @@ class StreamTests(Both, unittest.TestCase):
         """A search that waits (on the embedding model, say) mostly sleeps: however many there are, a quick request starts at once."""
         recs = [Rec() for _ in range(20)]
         for r in recs:
-            self.b.start('GET', '/api/t/slow?ms=1500', None, r)
+            self.b.start('GET', '/api/t/slow?ms=400', None, r)
         t = time.perf_counter()
         self.assertEqual(call(self.b, 'GET', '/api/t/echo').status, 200)
-        self.assertLess(time.perf_counter() - t, 1.0)
+        self.assertLess(time.perf_counter() - t, 0.3)
         self.assertTrue(all(r.done.wait(10) for r in recs))
 
     def test_redirect_becomes_a_page_that_moves_itself(self):

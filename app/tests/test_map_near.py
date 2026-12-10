@@ -7,7 +7,7 @@ the order place search lists places in, when many share a name.
   PYTHONPATH=<deps> python3 -B app/tests/test_map_near.py [-v]
 
 Uses the made-up library of the bridge tests, with a made-up street map of its own. Never packaged."""
-import json, os, sqlite3, sys, tempfile, threading, unittest
+import json, os, shutil, sqlite3, sys, tempfile, threading, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -46,12 +46,14 @@ class NearTests(unittest.TestCase):
         fixture.region_file(geo / 'regions-testland.mbtiles', {15: [
             ('hospital', 'RS Mapton', LAT + 0.004, LON), ('clinic', None, LAT, LON - 0.003), ('pharmacy', 'Apotek Satu', LAT, LON + 0.002),
             ('toilets', None, LAT - 0.001, LON), ('restaurant', 'Warung', LAT, LON)]})
+        cls.tmp_geo = geo
         cls.geo, server.GEO = server.GEO, geo
         cls.bridge = B.Bridge(server)
 
     @classmethod
     def tearDownClass(cls):
         server.GEO = cls.geo
+        shutil.rmtree(cls.tmp_geo, ignore_errors=True)
 
     def get(self, path):
         sink = Sink()

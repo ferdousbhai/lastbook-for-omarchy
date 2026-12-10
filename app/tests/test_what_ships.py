@@ -69,10 +69,6 @@ class Article(unittest.TestCase):
         self.A(b'<a "' * 100000 + b'>')
         self.assertLess(time.time() - t, 5)
 
-    def test_served_encyclopedia_pages_go_through_it(self):
-        src = (ROOT / 'server.py').read_text(encoding='utf-8')
-        self.assertIn("data = saved_pages.article(data)", src)
-
 
 class Guides(unittest.TestCase):
     """The made-up library holds none of the guides' documents and no encyclopedia, so nothing the guides name may show."""

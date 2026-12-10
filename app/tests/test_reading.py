@@ -7,7 +7,7 @@ library and a stand-in Recall; no window, no port, no network.
 
 The engine reads its data folder when it is first imported, so the routes are asked in a process of their own, over a
 library made here, as test_search_keyword does."""
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -124,7 +124,7 @@ class Centroid(unittest.TestCase):
 
     def test_the_nearest_documents_to_one(self):
         from test_semantic import FakeRecall, make_library
-        cat, db = make_library()
+        cat, db = make_library(TMP / 'sem')
         sock = TMP / 'recall.sock'
         fake = FakeRecall(sock)
         ix = retrieval.Index(lambda: cat, lambda r: ('Reference', 1.0), db, retrieval.Recall(sock))
@@ -138,6 +138,10 @@ class Centroid(unittest.TestCase):
         self.assertTrue(near)
         self.assertNotIn('water', {h['doc_id'] for h in near})
         self.assertIsNone(ix.centroid('nothing'))
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
 
 
 if __name__ == '__main__':

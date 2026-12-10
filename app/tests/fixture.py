@@ -41,9 +41,12 @@ def link_out():
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.is_file():
         target.write_bytes(CANARY)      # the 'ready' branch below does not rebuild the fixture: a deleted canary would leave a link that resolves to nothing
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    os.symlink(target, link)
+    if link.is_symlink() and os.readlink(link) == str(target):
+        return
+    tmp = link.with_name(f'.{link.name}.{os.getpid()}.tmp')
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
 
 
 def ensure():

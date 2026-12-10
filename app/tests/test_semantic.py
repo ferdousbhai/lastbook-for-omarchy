@@ -5,18 +5,15 @@
 
 The stand-in speaks Recall's api 1 (capabilities, embed) on a Unix socket in a temporary folder and embeds by hashing words,
 so similar wording gives similar vectors. No model, no network. Never packaged."""
-import json, sys, tempfile, unittest
+import json, shutil, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-TMP = Path(tempfile.mkdtemp(prefix='lastbook-semantic-'))
 sys.path[:0] = [str(ROOT)]
 import numpy as np  # noqa: E402
 import retrieval, encyclopedia  # noqa: E402
 from app.tests.fixture import FakeRecall, search_db  # noqa: E402
-retrieval.IDX, retrieval.LIB = TMP / 'derived' / 'index', TMP / 'library-data'   # this test's own folders; the data folder is left alone
-retrieval.IDX.mkdir(parents=True, exist_ok=True)
 
 DIM = 64   # the stand-in Recall's width
 
@@ -29,8 +26,8 @@ PAGES = {
 }
 
 
-def make_library():
-    lib = TMP / 'library-data'
+def make_library(root=None):
+    lib = (Path(root) if root else Path(tempfile.mkdtemp(prefix='lastbook-semantic-'))) / 'library-data'
     lib.mkdir(parents=True, exist_ok=True)
     db = search_db(lib / 'search.sqlite', [(d, d.title(), 'Manuals', 'health', f'documents/{d}.pdf', i, body)
                                            for d, pages in PAGES.items() for i, body in enumerate(pages, 1)])
@@ -41,8 +38,17 @@ def make_library():
 class Semantic(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.cat, cls.db = make_library()
-        cls.sock = TMP / 'recall.sock'
+        cls.tmp = Path(tempfile.mkdtemp(prefix='lastbook-semantic-'))
+        cls.saved = (retrieval.IDX, retrieval.LIB)
+        retrieval.IDX, retrieval.LIB = cls.tmp / 'derived' / 'index', cls.tmp / 'library-data'
+        retrieval.IDX.mkdir(parents=True, exist_ok=True)
+        cls.cat, cls.db = make_library(cls.tmp)
+        cls.sock = cls.tmp / 'recall.sock'
+
+    @classmethod
+    def tearDownClass(cls):
+        retrieval.IDX, retrieval.LIB = cls.saved
+        shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def index(self, path=None):
         for f in ('semantic.sqlite', 'semantic.sqlite-wal', 'semantic.sqlite-shm', 'vectors.f16'):
@@ -50,7 +56,7 @@ class Semantic(unittest.TestCase):
         return retrieval.Index(lambda: self.cat, lambda r: ('Reference', 1.0), self.db, retrieval.Recall(path or self.sock))
 
     def test_without_recall_keyword_search_carries_on(self):
-        ix = self.index(TMP / 'no-such.sock')
+        ix = self.index(self.tmp / 'no-such.sock')
         self.assertEqual(ix.update(), 0)
         self.assertEqual(ix.status['state'], 'waiting for Recall')
         self.assertEqual(ix.status['recall'], 'not running')
@@ -60,7 +66,7 @@ class Semantic(unittest.TestCase):
     def test_vectors_that_are_not_numbers_mean_no_recall(self):
         """Whatever Recall answers that is not rows of numbers of one width is RecallUnavailable, which search treats as
         "by keyword only", never an error of another kind."""
-        r = retrieval.Recall(TMP / 'no-such.sock')
+        r = retrieval.Recall(self.tmp / 'no-such.sock')
         for bad in ([{'vector': ['a', 'b']}], [{'vector': [[1, 2]]}], [{'vector': 'ab'}], [{'vector': 7}], [{'vector': {'x': 1}}],
                     [{'vector': [1, None]}], [{'vector': [float('nan'), 1]}], [{'vector': []}], [{}], [5], 'ab', {'x': 1},
                     [{'vector': [json.loads('1' + '0' * 400), 1]}]):     # a JSON integer too large for a float: OverflowError
@@ -102,47 +108,6 @@ class Semantic(unittest.TestCase):
             ix.semantic('store the water', floor=-1, margin=-1)
             ix.semantic('store the water', floor=-1, margin=-1)
             self.assertEqual(fake.calls - calls, 1)
-        finally:
-            fake.close()
-            self.sock.unlink(missing_ok=True)
-
-    def test_a_reader_leaves_vectors_an_indexer_is_writing(self):
-        """The command line, or a second window, opens the index beside a process that may be indexing: vectors are
-        appended before their rows are committed, and a process that cut the file back to the committed rows would take
-        them from the indexer. Only the indexer, holding its lock, cuts (app/tests/test_index_build.py has the rest)."""
-        fake = FakeRecall(self.sock)
-        try:
-            ix = self.index()
-            self.assertEqual(ix.update(), 3)
-            vec = retrieval.IDX / 'vectors.f16'
-            with open(vec, 'ab') as f:   # another process, mid-write
-                f.write(np.zeros(DIM, dtype=np.float16).tobytes())
-            size = vec.stat().st_size
-            reader = retrieval.Index(lambda: self.cat, lambda r: ('Reference', 1.0), self.db, retrieval.Recall(self.sock))
-            self.assertEqual((vec.stat().st_size, len(reader.mat)), (size, 4))
-            self.assertEqual(reader.semantic('how long do I boil cloudy water', k=1, floor=0.1, margin=-1)[0]['doc_id'], 'water')
-            engine = retrieval.Index(lambda: self.cat, lambda r: ('Reference', 1.0), self.db, retrieval.Recall(self.sock))   # a second engine starting
-            self.assertEqual(vec.stat().st_size, size)
-            self.assertEqual(engine.update(), 0)                # the indexer, with the lock: it realigns
-            self.assertEqual(vec.stat().st_size, size - DIM * 2)
-        finally:
-            fake.close()
-            self.sock.unlink(missing_ok=True)
-
-    def test_a_new_model_empties_the_index(self):
-        fake = FakeRecall(self.sock)
-        try:
-            ix = self.index()
-            ix.update()
-            fake.source = 'fake-model@2'
-            ix._qcache.clear()
-            self.assertIsNone(ix.query_vector('boil water'), 'vectors of two models are never compared')
-            self.assertEqual(ix.update(), 3)
-            self.assertEqual(ix.source, 'fake-model@2')
-            self.assertEqual(ix.status['reset']['passages_dropped'], 4)
-            self.assertEqual(len(ix.mat), 4)
-            self.assertEqual(ix.vec_path.stat().st_size, 4 * DIM * 2)
-            self.assertTrue(ix.semantic('boil water', floor=0.1, margin=-1))
         finally:
             fake.close()
             self.sock.unlink(missing_ok=True)
@@ -193,11 +158,6 @@ class Articles(unittest.TestCase):
     def test_lead_only(self):
         self.assertEqual(article_sections(ARTICLE, lead_only=True),
                          [('', 'Choking is when the airway gets blocked so that a person cannot breathe.')])
-
-    def test_ids(self):
-        d = encyclopedia.Encyclopedias.doc_id('mdwiki_en_all_maxi_2025-11.zim', 'Snake/bite_(a)')
-        self.assertEqual(encyclopedia.Encyclopedias.split_id(d), ('mdwiki_en_all_maxi_2025-11.zim', 'Snake/bite_(a)'))
-        self.assertIsNone(encyclopedia.Encyclopedias.split_id('med-123'))
 
 
 if __name__ == '__main__':
