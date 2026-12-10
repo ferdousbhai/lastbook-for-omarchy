@@ -21,11 +21,10 @@ The screens are `native/src/setup.rs`; the engine side is `engine/setup/`:
 
 ## Rules this follows
 
-- **The one way out.** Setup's downloader is the only code in Lastbook that may reach the internet, as the README's
-  [Privacy and network use](../README.md#privacy-and-network-use) sets out. This route covers library packs and the map,
-  and nothing more.
-- **A working library is never broken.** New data is downloaded and unpacked beside the old one, checked, then switched
-  in one rename. A failure at any step leaves the old library as it was.
+- Setup's downloader is the only code in Lastbook that reaches the internet, and only for library packs and the map
+  ([Privacy and network use](../README.md#privacy-and-network-use)).
+- New data is downloaded and unpacked beside the old library, checked, and switched in one rename, so a failure at any
+  step leaves the old library intact.
 
 ## The manifest (`manifest-v1.json`)
 
@@ -40,8 +39,7 @@ Packs may be split into several files later; setup downloads all `files` of a pa
 manifest is ignored.
 
 `ALLOWED_HOSTS`: `downloads.lastbook.org` (packs, the manifest), `build-metadata.protomaps.dev` and
-`build.protomaps.com` (the map), and `download.geonames.org` (place names). R2 ignores If-Range, so the downloader compares
-the ETag itself. The exact list is a constant in
+`build.protomaps.com` (the map), and `download.geonames.org` (place names). The exact list is a constant in
 `engine/setup/download.py`, and the package scan checks that it is the only module that opens connections.
 
 ## Where things go
@@ -89,7 +87,7 @@ Also: `recommend.folder` (where it would go) and `recommend.need_bytes` (`{pack 
 409 for `busy`/`not_done`, 507 for `no_space`). An upgrade or a new library is switched to when the app restarts
 after `finish` (the job ends `done` with the switch staged), so nothing is renamed while it is open.
 
-**The map.** `world: true` asks for the world map and place search; `regions` is a list of ids from `map_regions`
+`world: true` asks for the world map and place search; `regions` is a list of ids from `map_regions`
 (`[{id, name, parent, bbox, offered}]`, Geofabrik's regions as bundled; `bbox` is [w, s, e, n], with w > e for a region across the
 antimeridian, which also has `bboxes`, its box each side of ±180; `offered`: whether setup offers its streets, false for
 continents and for countries whose street level runs to tens of GB, whose parts are offered instead). The Map screen

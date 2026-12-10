@@ -39,15 +39,15 @@ when the person asks for them.
   another window runs. Once it is done the map opens the new file and the panel lists the help around the place.
   Library and downloads stays as a quieter button for other choices. A point in no region (out at sea) is said to have
   nothing to download, and the person is asked to find a town.
-- **Which regions cover a place.** Only each region's box is known, and neighbours' boxes overlap (Paris lies in
-  Picardie's and Centre's too), so a region is offered where the point lies well inside its box (no nearer its edge than
-  15% of the way from the middle), or where the nearest town's region and country in place search name it; once a
-  country is named, regions of other countries are left out (Kathmandu: Nepal, not India or China).
-- **No place, no pin.** Asked for the help around the map centre while the map shows more than about 50 km across (below
-  zoom 11, `PLACE_ZOOM`), the panel pins nothing: it asks for a town, with the keyboard in the find field, and lists the
+- Only each region's bounding box is known, and neighbours' boxes overlap (Paris lies in Picardie's and Centre's too),
+  so a region is offered where the point lies well inside its box (no nearer its edge than 15% of the way from the
+  middle), or where the nearest town's region and country in place search name it; once a country is named, regions of
+  other countries are left out (Kathmandu: Nepal, not India or China).
+- When asked for help around the map centre while the map shows more than about 50 km across (below zoom 11,
+  `PLACE_ZOOM`), the panel pins nothing: it asks for a town, with the keyboard in the find field, and lists the
   street-level maps installed, each a row that shows its area.
-- **Where the map opens.** Shown for the first time with no place asked for, the map shows the street-level map made
-  last (its `bounds`), not the whole world. Asked to show a point (`Route::MapAt`, `map:LAT,LON`), it opens there.
+- Shown for the first time with no place requested, the map opens on the street-level map made last (its `bounds`), not
+  the whole world. Asked to show a point (`Route::MapAt`, `map:LAT,LON`), it opens there.
 - **Place search** asks the engine (`/api/places`, `places()` in `server.py`), which searches `world-places.sqlite`, or
   takes a point as `LAT,LON` in decimal degrees. Each place says how it `match`es the query: `exact` (its name, maybe
   with its region or country), `alternate name` (one of the other names GeoNames knows it by), `partial` (a word left
@@ -70,10 +70,11 @@ GeoNames' public files (`download.geonames.org`: `cities500.zip`, about 14 MB, w
   network failed, keeps its part file and carries on from it while the same daily map build is still the newest; Cancel
   removes it; what a killed process leaves behind is removed at the next map job. There is no published checksum for a cut of a
   daily build; every tile directory and the gazetteer are parsed before anything is kept.
-- The regions offered are Geofabrik's: countries, and parts of large countries, 554 in all, each with a bounding box.
-  The list ships with the app (`packaging/arch/map-regions.json`); `tools/make_region_list.py` makes it from Geofabrik's
-  index. Only names and boxes are taken from Geofabrik. A region across the antimeridian (Alaska, Fiji, New Zealand, the
-  Russian Far East) is two boxes, one each side of ±180, and its street map is cut from their union.
+- The region list ships with the app (`packaging/arch/map-regions.json`, built from Geofabrik's index by
+  `tools/make_region_list.py`): 554 entries with bounding boxes, of which 541 countries and parts of large countries are
+  offered at street level (continents and the largest countries are omitted in favour of their parts). Only names and
+  boxes are taken from Geofabrik. A region across the antimeridian (Alaska, Fiji, New Zealand, the Russian Far East) is
+  two boxes, one each side of ±180, and its street map is cut from their union.
 - The person picks the areas in setup (`native/src/setup.rs`; `POST /api/setup/start {world, regions}` in
   [SETUP-API.md](SETUP-API.md)). Lastbook measures no location; it reads the one Omarchy has (below).
 - These files belong to no pack. An upgrade to another pack keeps them (`maps.ours`).
@@ -90,7 +91,7 @@ Credits: map data © OpenStreetMap contributors (ODbL), tiles by Protomaps; plac
 When the computer is online, somewhere no installed street-level map covers, Lastbook offers one
 (`engine/setup/here.py`). It finds out without sending anything:
 
-- **Where.** In this order:
+- Location is checked in this order:
   - The weather location set in Omarchy (`~/.local/state/omarchy/settings/weather.json`, when it has coordinates).
   - The town the person gave Lastbook when it asked (`places` in the app's `setup.json`, one for each time zone).
     A new time zone is taken to mean they have travelled: the town given there is used, or asked for, and the
@@ -101,17 +102,19 @@ When the computer is online, somewhere no installed street-level map covers, Las
   town's region and country), and `pick` names the one to choose for the person when that is sure. A time zone is only
   an area: up to six regions around its city are offered to choose from, and nothing is offered once a street map
   within about 400 km of the city is installed, since a time zone cannot say it is the wrong one.
-- **Online.** A default route in the kernel's routing table (`/proc/net/route`, `/proc/net/ipv6_route`).
-- **Who is told.** First-run setup and Library and downloads list the regions under Map, one press each to pick. The
+- Online status comes from checking for a default route in the kernel's routing table (`/proc/net/route`,
+  `/proc/net/ipv6_route`).
+- First-run setup and *Library and downloads* list the suggested regions under Map, one press each to pick. The
   library's window asks in a dialog each time it opens: Not now, Don't ask again, or Download, which starts the
-  region's streets (as the Map screen's own button does) and shows Library and downloads for the progress. Several
+  region's streets (as the Map screen's own button does) and shows *Library and downloads* for the progress. Several
   regions are listed in the dialog, one chosen already. Where only the time zone is known and the library has place
-  search, the dialog also takes the person's town, found offline, which makes the offer exact. `lastbook place` and `lastbook status` carry the same as `map_offer`, a sentence for the agent to
-  pass on. Nothing is downloaded until the person presses Download.
-- **Not while downloading.** While a setup download runs or waits to be resumed, nothing is offered.
-- **The switch.** "Offer the street map of where this computer is", under Map in Library and downloads (and the
-  dialog's Don't ask again), is `map_offer` in the app's `setup.json`; off, neither the window nor the commands say
-  anything. `LASTBOOK_MAP_OFFER=0` does the same for one run.
+  search, the dialog also takes the person's town, found offline, which makes the offer exact. `lastbook place` and
+  `lastbook status` carry the same as `map_offer`, a sentence for the agent to pass on. Nothing is downloaded until the
+  person presses Download.
+- Nothing is offered while a setup download runs or waits to be resumed.
+- "Offer the street map of where this computer is", under Map in *Library and downloads* (and the dialog's *Don't ask
+  again*), maps to `map_offer` in the app's `setup.json`; when off, neither the window nor the commands offer a map.
+  `LASTBOOK_MAP_OFFER=0` disables it for one run.
 
 ## Nearby help from the command line
 
@@ -121,20 +124,20 @@ When the computer is online, somewhere no installed street-level map covers, Las
 unpacks the tiles around the place (gzip) and decodes that one layer by hand, as `mvt.rs` does for the window, so the
 engine needs no protocol buffer library.
 
-- **Only around a sure place, only where there is a map.** Help points are looked up only when the first place is an
-  `exact`, `alternate name` or `coordinates` match, and only when a street-level map covers it (`covered`). Otherwise
-  `nearby` is empty and `nearby_note` says why in a sentence; for a place no map covers, `regions_installed` lists the
-  regions there are. So an empty `nearby` with `covered: true` means the map has no such point within reach.
-- **How far it looks.** The search reaches out from about 2 km each way, twice as far each step, as far as about 140 km
-  (`NEAR_KM`), and stops once five points of a kind lie within the distance read, so none nearer is missed. Distances
-  are on the ground (great circle) and a box is as wide in km at 60 N as at the equator; it goes on across the
-  antimeridian. Out to about 35 km (`FULL_KM`) it reads zoom 15, which holds every point. Each doubling beyond that
-  reads one zoom coarser (14, then 13), where the map keeps the larger points: the main hospitals, but few or no
-  pharmacies, clinics or police stations. So a pharmacy more than about 35 km away is not found, and a far hospital may
-  not be the nearest one. A lookup takes well under a second.
-- **Kinds.** A kind is OpenStreetMap's tag value as the tiles carry it (`hospital`, `clinic`, `doctors`, `pharmacy`,
-  `police`, `fire_station`, `supermarket`, `fuel`…). Where `--nearby`'s word differs, `KINDS` in `map_pois.py` says
-  so: `drinking_water` also takes `water_point`, `toilet` is `toilets`, `town_hall` is `townhall`, `bicycle_shop` is
+- Help points are looked up only when the first place is an `exact`, `alternate name` or `coordinates` match, and only
+  when a street-level map covers it (`covered`). Otherwise `nearby` is empty and `nearby_note` says why in a sentence;
+  for a place no map covers, `regions_installed` lists the regions there are. So an empty `nearby` with `covered: true`
+  means the map has no such point within reach.
+- The search reaches out from about 2 km each way, doubling each step up to about 140 km (`NEAR_KM`), and stops once
+  five points of a kind lie within the distance read, so none nearer is missed. Distances are on the ground (great
+  circle) and a box is as wide in km at 60 N as at the equator; it goes on across the antimeridian. Out to about 35 km
+  (`FULL_KM`) it reads zoom 15, which holds every point. Each doubling beyond that reads one zoom coarser (14, then 13),
+  where the map keeps the larger points: the main hospitals, but few or no pharmacies, clinics or police stations. So a
+  pharmacy more than about 35 km away is not found, and a far hospital may not be the nearest one. A lookup takes well
+  under a second.
+- A kind is OpenStreetMap's tag value as the tiles carry it (`hospital`, `clinic`, `doctors`, `pharmacy`, `police`,
+  `fire_station`, `supermarket`, `fuel`…). Where `--nearby`'s word differs, `KINDS` in `map_pois.py` maps it:
+  `drinking_water` also takes `water_point`, `toilet` is `toilets`, `town_hall` is `townhall`, `bicycle_shop` is
   `bicycle`. The words `--nearby` accepts are `HELP` in `server.py`, and only kinds the street maps carry belong there.
   `shelter` is OpenStreetMap's `amenity=shelter`, a roofed structure (bus or rain shelter, hut, guard post), not an
   emergency or evacuation shelter, and its label says so; `chemist` is a drugstore that may sell no medicines.

@@ -39,21 +39,18 @@ To build the package from a checkout instead (needs Rust): `cd packaging/arch &&
 
 ## What you get
 
-- **Guides for urgent needs.** Fourteen short guides (someone is hurt, safe water, the power is out, …), each pointing
-  at real pages of the library's sources, with what the sources warn about and what the curators could not find.
-- **The library.** Manuals and saved web pages, videos with transcripts, and offline encyclopedias (ZIM files, such as
-  MDWiki and Appropedia; Wikipedia in the largest pack), in a reader with find, zoom and saved pages.
-- **Search across all of it.** One search over manuals, video moments and encyclopedia articles, by words and, with
-  Recall, by meaning. Each result opens at its page, moment or section.
-- **An offline map.** OpenStreetMap drawn in your theme's colours. Find any country, region, or town of 500 people or
-  more; where you have street-level detail, *Nearest help* lists the closest hospitals, clinics, pharmacies, police,
-  fire stations and drinking water. You pick the areas. When no street map covers where the computer is, Lastbook
-  offers one as it opens, one press to download (it reads Omarchy's weather location or time zone, or asks your
-  town, and sends nothing to find you).
-  [docs/MAPS.md](docs/MAPS.md) has the details.
-- **An Omarchy app.** One native GTK 4 window that follows your theme and language, driven from the keyboard
-  ([Keyboard](#keyboard)).
-- **Your agent can use it.** See below.
+- Fourteen short guides for urgent needs (someone is hurt, safe water, the power is out, …), each pointing at real pages
+  of the library's sources, with what the sources warn about and what the curators could not find.
+- Manuals and saved web pages, videos with transcripts, and offline encyclopedias (ZIM files, such as MDWiki and
+  Appropedia; Wikipedia in the largest pack), in a reader with find, zoom and saved pages.
+- One search over manuals, video moments and encyclopedia articles, by words and, with Recall, by meaning. Each result
+  opens at its page, moment or section.
+- An offline OpenStreetMap map drawn in your theme's colours ([docs/MAPS.md](docs/MAPS.md)). Find any country, region,
+  or town of 500 people or more; where you have street-level detail, *Nearest help* lists the closest hospitals, clinics,
+  pharmacies, police, fire stations and drinking water. When no street map covers where the computer is, Lastbook offers
+  one as it opens, one press to download (it reads Omarchy's weather location or time zone, or asks your town, and sends
+  nothing to find you).
+- One native GTK 4 window that follows your Omarchy theme and language, driven from the keyboard ([Keyboard](#keyboard)).
 
 ## Ask your own AI agent
 
@@ -63,7 +60,7 @@ local model too, through Omarchy's `omarchy-local-ai`, say) answers from the lib
 > My kid burned her hand on the stove. What do I do? Use Lastbook.
 
 The agent searches the library, reads the pages behind the best results, and answers with the document and page beside
-each claim, saying so when the library does not cover something. Two things make that work:
+each claim, saying so when the library does not cover something.
 
 **The skill** (`skills/lastbook/SKILL.md`) tells an agent when to reach for the library and how to search, read and
 cite. Lastbook installs it for you at `~/.agents/skills/lastbook`, linked from `~/.claude/skills` and `~/.codex/skills`,
@@ -91,14 +88,10 @@ installed, and says plainly when none covers a place; `place` and `status` also 
 covers where the computer is, for it to pass on (no command downloads anything). The library's files are also at one stable path,
 `~/.local/share/Lastbook/library`, for an agent's `grep` and `jq`.
 
-Every command starts the engine and loads the library's indexes, about a quarter of a second to a second on a large
-library. For many questions in a row, `lastbook search --serve` (with `--kind`, `--limit` and `--read` as for
-`search`) does that once: it prints one line saying it is ready (`{"serving": "search", …}`), then reads a question a
-line on standard input and answers each, in order, with one line of the JSON `lastbook search` prints for it. The
-whole line is the question; nothing in it is read as an option. A question that fails is answered
-`{"query": …, "error": …}` and the next is still read. It ends, with exit 0, when its input closes or when no
-question has come for `--idle SECONDS` (600 unless given), so one that is forgotten does not stay. It answers from
-the library as it is: a library changed while it runs is seen at the next question.
+Every command starts the engine and loads the library's indexes (about 0.25–1 s on a large library). For many questions
+in a row, `lastbook search --serve` (with `--kind`, `--limit` and `--read`) loads the library once, answers each line on
+standard input with one line of `search` JSON, and exits when input closes or after `--idle SECONDS` (default 600); see
+[docs/ENGINE.md](docs/ENGINE.md#the-command-line-and-the-agent-skill) for the protocol.
 
 Search by meaning needs an index of the library, which the `lastbook-index` user service builds in the background
 through Recall (an hour or more for a new library; `lastbook status` shows how far it is, and `lastbook index` builds it
@@ -119,7 +112,7 @@ omarchy plugin update ferdousbhai.lastbook                                      
 omarchy plugin remove ferdousbhai.lastbook                                           # remove it
 ```
 
-After an update the bar may keep running the previous version: the Omarchy shell (up to at least 4.6.0rc2) re-creates an updated plugin from code it loaded earlier ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
+After an update the bar may keep running the previous version ([omacom/omarchy#21053](https://github.com/omacom/omarchy/issues/21053)). If it looks or behaves unchanged, run `omarchy restart shell` once; turning the plugin off and on is not enough.
 
 It needs Lastbook itself, the `lastbook-for-omarchy` package ([Install](#install)), with a library set up; without
 them the panel says which is missing, and Enter opens Lastbook where a library is still to be set up or downloaded.
@@ -132,17 +125,12 @@ o.bind("SUPER + CTRL + L", "Lastbook search", { panel = "ferdousbhai.lastbook" }
 
 (any free key; from a script, `omarchy-shell shell toggle ferdousbhai.lastbook`).
 
-The plugin runs the `lastbook` command and nothing else: `lastbook status` once as the panel opens, then one
-`lastbook search --serve --limit 8` kept while the panel is open, which loads the library once and is given each
-question as a line on its standard input a quarter of a second after you stop typing (one at a time; of what you type
-while one is being answered, only the last is asked), and `lastbook open -- DOC_ID [PAGE]` for Enter. An answer then
-takes the search's own time, a few hundredths of a second to a fifth of a second on a large library, not the engine's
-start as well. Closing the panel stops that process. With Lastbook 1.5.1 or older, which has no `--serve`, and if that
-process dies or says anything that is not an answer, each question is its own `lastbook search --limit 8 -- QUESTION`
-instead, about a second each on a large library, until the panel is next opened. The plugin makes no network request,
-downloads nothing, and runs nothing while the panel is closed: the bar icon has no timer behind it. Titles and
-passages are other people's text: they are shown as plain text, cut to length, and never become part of a command;
-what you type is one argument or one line, never part of a command line either.
+The plugin runs `lastbook` and nothing else: `lastbook status` when the panel opens, one `lastbook search --serve --limit 8`
+kept alive while the panel is open (stopping when it closes, and falling back to per-query `lastbook search --limit 8 -- QUESTION`
+if `--serve` is unavailable or fails), and `lastbook open -- DOC_ID [PAGE]` on Enter. It makes no network request,
+downloads nothing, and runs nothing while the panel is closed (the bar icon has no timer). Titles and passages are
+rendered as bounded plain text and never become part of a command; the typed query is passed as one argument or one
+stdin line.
 
 ## How it differs from Lastbook
 
@@ -152,7 +140,7 @@ what you type is one argument or one line, never part of a command line either.
 | Questions | A built-in assistant on a local model | Your own agent, through the `lastbook` command line and skill |
 | Search by meaning | Its own embedding model | Recall for Omarchy's, if installed; nothing bundled |
 | Search | Manuals and videos | Encyclopedia articles too |
-| Map | US map files shipped in the packs | The world, cut on your computer from OpenStreetMap, any of 554 regions at street level |
+| Map | US map files shipped in the packs | The world, cut on your computer from OpenStreetMap, any of 541 regions at street level |
 | Install and updates | Installers and an update checker | A signed pacman repository; `omarchy update` |
 
 The library packs are upstream's own, pre-built, from `downloads.lastbook.org`. Upstream's websites and pack-building
@@ -161,26 +149,27 @@ setup (below).
 
 ## Privacy and network use
 
-- **No listening port.** The desktop app opens no network port. The window (`native/`) and the engine talk in JSON lines over
-  the engine's standard input and output (`app/engine_pipe.py`, through the in-memory bridge `app/bridge.py`). Meaning-based search asks Recall for Omarchy's
-  EmbeddingGemma over a local Unix socket in the user's runtime folder; nothing of it leaves the computer.
-- **One use of the network, started by the person.** Setup's downloader (`engine/setup/`), when the person starts or
-  resumes a download, or presses *Check for newer libraries* (one request for the published list). Opening setup reaches nothing. It goes through `engine/setup/download.py`, the only module that opens a connection: HTTPS on port
-  443 only, to allow-listed hosts only (`downloads.lastbook.org` for upstream's packs and the manifest; Protomaps' build hosts for the map; `download.geonames.org` for place names), no proxy
-  from the system, and a redirect is followed only to another allowed host.
-- **Pinned trust.** The downloader trusts only the root certificates in `engine/setup/roots.pem` (6 roots from Mozilla's
-  bundle), never the system's trust store. `python3 -I -B packaging/check_tls_roots.py` checks that those roots
-  still cover the allowed hosts; it needs the network, so `bin/release` runs it and `bin/check` does not.
-- **Checked files.** Every download is checked against the SHA-256 in the manifest before it is used. Zips are checked
-  for unsafe paths, links and sizes before anything is written.
-- **Where you are, without asking anyone.** To offer a street map you lack, Lastbook reads the weather location you
-  set in Omarchy, or else the town you gave it or the system's time zone, and the kernel's routing table to see whether you are online
-  (`engine/setup/here.py`). Nothing is sent, nothing is downloaded until you start it, and the switch under Map in
-  Library and downloads turns the offer off.
-- **Nothing else.** The window blocks all web loads, there is no telemetry, no account, and nothing runs on a timer or at
-  startup that reaches the network.
-- **A working library is never broken.** New data is unpacked beside the old one, checked, and then switched in with a
-  single rename. A failure at any step leaves the old library as it was.
+- The desktop app opens no listening port. The window (`native/`) and engine talk in JSON lines over standard input and
+  output (`app/engine_pipe.py`, through the in-memory bridge `app/bridge.py`). Meaning-based search talks to Recall for
+  Omarchy's EmbeddingGemma over a local Unix socket in the user's runtime folder; nothing leaves the computer.
+- Only setup's downloader (`engine/setup/download.py`) makes network connections, and only when the person starts or
+  resumes a download or presses *Check for newer libraries* (one request for the published list). Opening setup makes no
+  request. Connections use HTTPS on port 443 only, to allow-listed hosts only (`downloads.lastbook.org` for upstream's
+  packs and manifest; Protomaps' build hosts for the map; `download.geonames.org` for place names), ignore system proxy
+  settings, and follow redirects only to allowed hosts.
+- The downloader trusts only the 6 root certificates pinned in `engine/setup/roots.pem` (from Mozilla's bundle), never
+  the system's trust store. `python3 -I -B packaging/check_tls_roots.py` checks those roots against the allowed hosts;
+  it needs the network, so `bin/release` runs it and `bin/check` does not.
+- Every pack download is verified against its manifest SHA-256 before use, and zips are checked for unsafe paths, links
+  and sizes before anything is written.
+- To offer a missing street map, Lastbook reads the weather location set in Omarchy, the town the person gave it, or the
+  system's time zone, and checks the kernel's routing table to see whether the computer is online (`engine/setup/here.py`).
+  Nothing is sent, nothing is downloaded until the person starts it, and the switch under Map in *Library and downloads*
+  turns the offer off.
+- The window blocks all web loads, there is no telemetry or account, and nothing contacts the network at startup or on a
+  timer.
+- New data is unpacked beside the working library, checked, and switched in with a single rename, so a failure at any
+  step leaves the old library intact.
 
 The setup contract, with what each file of `engine/setup/` does, is in [docs/SETUP-API.md](docs/SETUP-API.md).
 
@@ -280,14 +269,13 @@ architectures.
 
 ## What is not in this repository, and why
 
-- **The library** (`library-data/`): hundreds of gigabytes of third-party manuals, videos and encyclopedias, each under
-  its own terms. It is distributed as packs, with a Sources and permissions page in each pack.
-- **Maps**: large, and built from public data. Setup makes the map on the person's computer.
-- **Generated data** (`derived/`, builds): indexes, caches and logs the engine makes as it runs, and build output.
-- **Release and signing material**: signing keys, deploy settings and the release folders.
-- **Private data**: a household's own home area, machine and user names, keys and internal security-audit notes. The
-  guides here are in general wording and ship as they are. Contributors must not commit personal details; the package
-  scan checks for home-folder paths.
+- The library (`library-data/`): hundreds of gigabytes of third-party manuals, videos and encyclopedias, each under its
+  own terms, distributed as packs with a Sources and permissions page in each pack.
+- Maps: large, and built from public data on the person's computer during setup.
+- Generated data (`derived/`, build output): indexes, caches, logs and compiled artifacts created locally.
+- Release and signing material: signing keys, deploy settings and release folders.
+- Private data: a household's home area, machine and user names, keys and internal security-audit notes. Guides here use
+  general wording; contributors must not commit personal details, and the package scan rejects home-folder paths.
 
 ## Tests
 

@@ -12,7 +12,7 @@ stays correct, and never sends anything anywhere.
 3. Get a data folder: run the window (README, "Run from source") and let setup download the Small pack, or unzip a pack
    from lastbook.org. Point the app at it with `--data` or `LASTBOOK_DATA`.
 
-The README explains the layout.
+The [README](README.md#whats-where) explains the layout.
 
 ## Test
 
@@ -39,20 +39,24 @@ PYTHONPATH=$(bin/test-deps) python3 tools/validate_topics.py --data /path/to/Las
 encyclopedias that only the larger packs hold, and the app leaves those out of a smaller pack; `--allow-absent` lists
 them under "NOT IN THIS LIBRARY" without counting them, so on Small the run ends `ERRORS 0` and a new error is yours. A
 mistyped id is listed there too, so read that list for anything you added. Leave out `--allow-absent` on the All pack.
-It reads the library's files directly and needs no server. `lastbook search` takes the same `--data` and finds the page
+It reads the library's files directly. `lastbook search` takes the same `--data` and finds the page
 you mean to cite, and `lastbook read --pages` reads it: `lastbook --data /path/to/LastbookData search "boil water"`.
 
 ## Rules that keep Lastbook what it is
 
-**No network.** The app opens no port and makes no connection but setup's downloads, as the README's
-[Privacy and network use](README.md#privacy-and-network-use) sets out. Keep it so:
+### No network
+
+The app opens no port and makes no connection other than setup's downloads, as the README's
+[Privacy and network use](README.md#privacy-and-network-use) sets out:
 
 - No telemetry, analytics, crash reporting, fonts or scripts from the web, update checks, or "phone home" of any kind.
 - A new dependency must work fully offline, and must not open a socket or start a server. Say in the pull request what
   it is, its licence, and why it is needed, and add it to `THIRD_PARTY_NOTICES.md`.
 
-**General wording, no household.** Lastbook began as one household's library. The shipped guides use general wording, and
-nothing shared may name a real person's home, street, coordinates, machines or accounts.
+### General wording, no personal details
+
+The shipped guides use general wording, and nothing in the repository may name a real person's home, street,
+coordinates, machines or accounts:
 
 - Write guides for any reader in any place. Name a region only when the source is about that region.
 - Never commit real coordinates of a home, user or machine names, LAN
@@ -60,20 +64,28 @@ nothing shared may name a real person's home, street, coordinates, machines or a
 - The package is built from the committed source, so what you commit is what ships. The package scan
   (`packaging/arch/scan_package.py`) refuses home-folder paths; it cannot know your other personal details.
 
-**Sources first.** A guide card points at a real page of a real source in the library, with its page number. If the
+### Sources first
+
+A guide card points at a real page of a real source in the library, with its page number. If the
 library does not cover something, record that in `content/gaps.json` instead of writing advice from memory.
 
-**The skill says what the commands do.** An agent knows the command line only through `skills/lastbook/SKILL.md`. A
+### Keep the agent skill in sync
+
+An agent knows the command line only through `skills/lastbook/SKILL.md`. A
 change to a command's arguments, output or errors changes the skill in the same pull request, and the skill stays short:
 what an agent needs to answer well, nothing about how the engine works, and nothing a command's own output or error
 already says.
 
-**A command says what it showed, where asked.** Where `GHOST_SOURCES` names a file, a command that shows pages,
+### Report shown sources
+
+Where `GHOST_SOURCES` names a file, a command that shows pages,
 articles, videos, places or guides adds a line to it for each (`app/cli.py`, `shown`): `listed` among results, `read`
 when it prints the one item, with an `id` that `lastbook open` takes. Nothing is written where the variable is not set,
 and a line that cannot be written changes nothing. A new command that shows items says them too.
 
-**Plain words.** Interface text is short, concrete and calm. Many readers will be stressed, tired, or reading in a second
+### Plain words
+
+Interface text is short, concrete and calm. Many readers will be stressed, tired, or reading in a second
 language.
 
 ## Pull requests

@@ -2,15 +2,15 @@
 
 Each file is one "need" in the app. The app shows, in order:
 1. the title and a one-sentence intro,
-2. **choices** ("What's happening?") — the person taps one situation and sees 1–4 recommended readings for it,
-3. **limits** — when the source itself says to stop, get help, or that a professional/trained person is needed,
-4. **prepare** — readings for getting ready before it happens,
-5. **learn** — full manuals, videos, encyclopedia articles for deeper study,
-6. for learning tracks, an ordered **route** of beginner-to-advanced steps,
-7. **what this guide does not cover** — from `content/gaps.json` (below).
+2. `choices` ("What's happening?"): the person taps one situation and sees 1–4 recommended readings for it,
+3. `limits`: when the source itself says to stop, get help, or that a professional/trained person is needed,
+4. `prepare`: readings for getting ready before it happens,
+5. `learn`: full manuals, videos, encyclopedia articles for deeper study,
+6. for learning tracks, an ordered `route` of beginner-to-advanced steps,
+7. what this guide does not cover, from `content/gaps.json` (below).
 
 Source facts (publisher, edition, date, file type, page count, video length, transcript) are filled in
-automatically from `catalog.json` — do not copy them into the topic file.
+automatically from `catalog.json`; do not copy them into the topic file.
 
 ```json
 {

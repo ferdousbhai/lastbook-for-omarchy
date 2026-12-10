@@ -1,4 +1,4 @@
-## What this changes
+## Changes
 
 <!-- One or two sentences. Link the issue if there is one. -->
 

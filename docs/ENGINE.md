@@ -56,15 +56,15 @@ JavaScript off and every address but `lastbook:` blocked (`native/src/web.rs`).
 The window's Search and `lastbook search` both go through `server.hybrid()`, which fuses three ranked lists with
 reciprocal-rank fusion and gives the best passages with their provenance (document, PDF page, video moment or article section):
 
-1. **Keyword search**: the library's own SQLite FTS5 index of every page, `library-data/search.sqlite` (read only; it
+1. Keyword search reads the library's own SQLite FTS5 index of every page, `library-data/search.sqlite` (read only; it
    comes with the pack), BM25-ranked, with everyday words mapped to the words manuals use (`server.SYN`).
-2. **Meaning-based search** (`retrieval.py`): the library cut into about 1,100-character passages, embedded by Recall for
-   Omarchy's EmbeddingGemma over its local socket and kept in `derived/index/` (`semantic.sqlite` for the passages,
-   `vectors.f16`, append-only, for the vectors). A question is embedded and scored against every passage. The index
-   updates incrementally: the engine re-checks the catalog every 5 minutes and embeds only new or changed documents and
-   transcripts (one writer at a time, by file lock). It records which model made it; another model empties and rebuilds
-   it. Without Recall this list is empty, and search is keyword search.
-3. **Encyclopedias** (`encyclopedia.py`): each ZIM file's own full-text and title indexes find candidate articles; with
+2. Meaning-based search (`retrieval.py`) cuts the library into about 1,100-character passages, embeds them through
+   Recall for Omarchy's EmbeddingGemma over its local socket, and stores them in `derived/index/` (`semantic.sqlite` for
+   the passages, append-only `vectors.f16` for the vectors). A question is embedded and scored against every passage. The
+   index updates incrementally: the engine re-checks the catalog every 5 minutes and embeds only new or changed documents
+   and transcripts (one writer at a time, by file lock). It records which model made it; another model empties and
+   rebuilds it. Without Recall this list is empty, and search is keyword search.
+3. Encyclopedias (`encyclopedia.py`) use each ZIM file's own full-text and title indexes to find candidate articles; with
    Recall, their openings and a few passages are ranked by meaning and weak ones dropped. Nothing is embedded ahead of
    time. The best article that clears the bar keeps the last place of a list of six or more, since library pages usually
    win on both other lists.
@@ -74,25 +74,24 @@ reciprocal-rank fusion and gives the best passages with their provenance (docume
 Lastbook runs no model of its own and has no assistant. An AI agent on the computer answers questions from the library
 through the command line and the agent skill.
 
-- **Commands.** `native/src/cli.rs` decides whether the arguments open the window or are a command, and for a command
-  becomes `app/cli.py` (no GTK, no window). That file starts the same engine (`server.init`, without its indexer thread)
-  and prints one JSON value; `lastbook --help` lists the commands. A failure is one line on standard error and exit 1.
-- **`search --serve`.** The one command that stays (`app/cli.py` `serve`): the engine is started once, then a question
-  is read a line from standard input and answered with one line, the JSON `search` prints for it, in order. Its
-  first line says it is ready (`{"serving": "search", "version", "limit", "kind", "idle"}`): a caller that does not
-  get that line (a Lastbook from before 1.5.2 refuses the option and exits 1 at once) asks a command a question
-  instead. A line is the question whole, of at most 65,536 bytes (a longer one, like any search that fails, is
-  answered `{"query", "error"}`); an empty line has no results. It ends when its input closes, after `--idle`
-  seconds without a question (600), or when nobody reads its answers. It is as read-only as `search`, and sees a
-  changed library at the next question, as the window's engine does. The shell plugin's panel keeps one while it is
+- `native/src/cli.rs` decides whether the arguments open the window or run a command, and for a command execs
+  `app/cli.py` (no GTK, no window). That file starts the same engine (`server.init`, without its indexer thread) and
+  prints one JSON value; `lastbook --help` lists the commands. A failure prints one line on standard error and exits 1.
+- `search --serve` (`app/cli.py` `serve`) keeps the engine running across queries: it prints one ready line
+  (`{"serving": "search", "version", "limit", "kind", "idle"}`), then reads one question per line from standard input
+  (up to 65,536 bytes; longer lines and failed searches return `{"query", "error"}`; empty lines return no results) and
+  prints one line of `search` JSON per question, in order. A caller that does not get the ready line (Lastbook before
+  1.5.2 refuses `--serve` and exits 1 at once) falls back to one command per question. It ends when input closes, after
+  `--idle` seconds without a question (default 600), or when nobody reads its answers. It is as read-only as `search`,
+  and sees a changed library on the next question, as the window's engine does. The shell plugin's panel keeps one while
   open (`plugin/Backend.qml`).
-- **The skill** (`skills/lastbook/SKILL.md`) tells an agent when to use the library and how to search, read and cite.
-  It is compiled into the program: `lastbook skill` prints it, and the window and every command but `index` write it to
-  `~/.agents/skills/lastbook` (linked from `~/.claude/skills` and `~/.codex/skills`) if it is missing or older, leaving
+- The skill (`skills/lastbook/SKILL.md`) tells an agent when to use the library and how to search, read and cite. It is
+  compiled into the program: `lastbook skill` prints it, and the window and every command except `index` write it to
+  `~/.agents/skills/lastbook` (linked from `~/.claude/skills` and `~/.codex/skills`) if missing or outdated, leaving
   alone a skill of that name that is not Lastbook's and a person's `lastbook skill uninstall`.
-- **One path to the files.** The window and the commands keep `~/.local/share/Lastbook/library` a link to the open
-  library's `library-data/`, which is the path the skill gives an agent for `grep` and `jq` (`app/main.py`,
-  `link_library`). A library named for one run (`--data`, `LASTBOOK_DATA`) is not linked.
+- The window and commands keep `~/.local/share/Lastbook/library` symlinked to the open library's `library-data/`
+  (`app/main.py`, `link_library`) so agents have a stable path for `grep` and `jq`. A library named for one run
+  (`--data`, `LASTBOOK_DATA`) is not linked.
 
 The skill and the commands change together: `app/tests/test_cli.py` and `cli.rs`'s tests check that the skill names
 every command an agent runs and only real ones, but not that what it says of their output is true.
