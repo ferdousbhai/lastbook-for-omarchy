@@ -202,7 +202,7 @@ class Exchange:
             self._answer_pdf()
             raise BrokenPipeError   # stops the Handler before it sends any of the file
         length = self._header('content-length')
-        self.announced = int(length) if length and length.isdigit() else None
+        self.announced = int(length) if length and length.isascii() and length.isdigit() else None
         refusal = self._flood_gate()
         if refusal:
             self._replace(*refusal, 'text/html; charset=utf-8', TOO_LARGE)   # as plain text, a frame showed it blank

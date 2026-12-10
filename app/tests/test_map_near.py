@@ -87,6 +87,9 @@ class NearTests(unittest.TestCase):
 
     def test_how_far_a_point_is(self):
         self.assertEqual(self.get(f'/api/near?lat={LAT}&lon={LON}&to={LAT},{LON + 0.002}'), (200, {'km': 0.22, 'dir': 'east'}))
+        # Antipodal points must not hit math domain error from floating-point rounding above 1.0.
+        km, _ = server.haversine(37.7749, -122.4194, -37.7749, 57.5806)
+        self.assertAlmostEqual(km, 20015.0, delta=2.0)
 
     def test_refusals(self):
         for q in ('', 'lat=91&lon=0', 'lat=x&lon=1', f'lat={LAT}&lon={LON}&to=somewhere', f'lat={LAT}&lon={LON}&to=1,200'):

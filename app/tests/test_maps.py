@@ -322,6 +322,24 @@ class CutTests(unittest.TestCase):
         with self.assertRaises(download.Failed):
             self.cut(None).measure()
 
+    def test_build_places_unlinks_stale_part_journal(self):
+        import io, zipfile
+        dest = Path(self.tmp.name) / maps.PLACES_FILE
+        part = Path(str(dest) + '.part')
+        journal = Path(str(part) + '-journal')
+        part.write_bytes(b'stale')
+        journal.write_bytes(b'stale journal')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr(maps.PLACES_TXT, '\n'.join(f'{i}\tCity{i}\tCity{i}\t\t1.0\t2.0\tP\tPPL\tUS\t\t01\t\t\t\t1000' for i in range(3)))
+        countries = '\n'.join(f'C{i:03d}\t\t\t\tCountry{i}' for i in range(205)) + '\nUS\t\t\t\tUnited States\n'
+        bodies = {maps.GEONAMES + 'countryInfo.txt': countries.encode(), maps.GEONAMES + 'admin1CodesASCII.txt': b'US.01\tState\n',
+                  maps.GEONAMES + maps.PLACES_ZIP: buf.getvalue()}
+        with mock.patch.object(maps, 'MIN_PLACES', 2), mock.patch.object(download, 'fetch_small', lambda url, *a, **k: bodies[url]):
+            maps.build_places(dest, download.Control())
+        self.assertTrue(dest.is_file())
+        self.assertFalse(journal.exists())
+
 
 
 class HelpPointTests(unittest.TestCase):

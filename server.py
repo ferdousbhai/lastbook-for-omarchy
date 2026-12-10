@@ -51,8 +51,8 @@ _cat_lock = threading.Lock()
 _excl = {'mtime': None, 'ids': set()}
 
 
-def excluded_videos():
-    """Ids of the videos the library owner rejected (library-data/video-exclusions.json), and of their details and transcript records."""
+def _excluded_locked():
+    """Ids of the videos the library owner rejected (library-data/video-exclusions.json), and of their details and transcript records. Caller holds _cat_lock."""
     p = LIB / 'video-exclusions.json'
     try:
         m = p.stat().st_mtime
@@ -71,39 +71,42 @@ def excluded_videos():
     return _excl['ids']
 
 
+def excluded_videos():
+    with _cat_lock:
+        return _excluded_locked()
+
+
 class LibraryError(Exception):
     """The library itself cannot be read (catalog or keyword index damaged): said as it is, never as "no results"."""
 
 
 def catalog():
-    excluded_videos()
-    p = LIB / 'catalog.json'
-    m = p.stat().st_mtime
-    if m != _cat['mtime']:
-        with _cat_lock:
-            if m != _cat['mtime']:
-                try:
-                    recs = json.loads(p.read_text(encoding='utf-8'))
-                    if not isinstance(recs, list) or not all(isinstance(r, dict) for r in recs):
-                        raise ValueError('not a list of records')
-                except ValueError:  # being rewritten right now: keep the old copy
-                    if not _cat.get('loaded'):  # there is none (a process that just started): an empty library would be a lie
-                        raise LibraryError('The library catalog (library-data/catalog.json) cannot be read: it is damaged or incomplete.') from None
-                    return _cat
-                excl = excluded_videos()
-                if excl:  # rejected videos never appear, even if a catalog rebuild brings them back
-                    bad_paths = {r['path'] for r in recs if r['id'] in excl}
-                    recs = [r for r in recs if r['id'] not in excl and r.get('video_id') not in excl
-                            and not (r.get('video_path') and r['video_path'] in bad_paths)]
-                by_id = {r['id']: r for r in recs}
-                tx, thumbs = {}, {}
-                for r in recs:
-                    if r['kind'] == 'transcript' and r.get('video_path'):
-                        tx[r['video_path']] = r
-                    if r['kind'] == 'metadata' and r.get('video_path') and r.get('thumbnail_path'):
-                        thumbs[r['video_path']] = r['thumbnail_path']
-                links = {r[k]: r['path'] for r in recs for k in ('source_url', 'final_url') if r.get(k) and isinstance(r[k], str)}   # saved_pages.rewrite
-                _cat.update(loaded=True, mtime=m, by_id=by_id, by_path={r['path']: r for r in recs}, video_tx=tx, thumbs=thumbs, links=links)
+    with _cat_lock:
+        excl = _excluded_locked()
+        p = LIB / 'catalog.json'
+        m = p.stat().st_mtime
+        if m != _cat['mtime']:
+            try:
+                recs = json.loads(p.read_text(encoding='utf-8'))
+                if not isinstance(recs, list) or not all(isinstance(r, dict) for r in recs):
+                    raise ValueError('not a list of records')
+            except ValueError:  # being rewritten right now: keep the old copy
+                if not _cat.get('loaded'):  # there is none (a process that just started): an empty library would be a lie
+                    raise LibraryError('The library catalog (library-data/catalog.json) cannot be read: it is damaged or incomplete.') from None
+                return _cat
+            if excl:  # rejected videos never appear, even if a catalog rebuild brings them back
+                bad_paths = {r['path'] for r in recs if r['id'] in excl}
+                recs = [r for r in recs if r['id'] not in excl and r.get('video_id') not in excl
+                        and not (r.get('video_path') and r['video_path'] in bad_paths)]
+            by_id = {r['id']: r for r in recs}
+            tx, thumbs = {}, {}
+            for r in recs:
+                if r['kind'] == 'transcript' and r.get('video_path'):
+                    tx[r['video_path']] = r
+                if r['kind'] == 'metadata' and r.get('video_path') and r.get('thumbnail_path'):
+                    thumbs[r['video_path']] = r['thumbnail_path']
+            links = {r[k]: r['path'] for r in recs for k in ('source_url', 'final_url') if r.get(k) and isinstance(r[k], str)}   # saved_pages.rewrite
+            _cat.update(loaded=True, mtime=m, by_id=by_id, by_path={r['path']: r for r in recs}, video_tx=tx, thumbs=thumbs, links=links)
     return _cat
 
 
@@ -502,8 +505,8 @@ def hybrid(q, k=8, kind='any'):
     content, groups = query_groups(q)
     only_articles = kind == 'encyclopedia'
     enc = ENC.search(content, groups, qv, k if only_articles else encyclopedia.DEEP) if ENC and kind in ('any', 'encyclopedia') else []
-    recs = {e['doc_id']: e['record'] for e in enc}
-    rec = lambda d: cat['by_id'].get(d) or recs[d]
+    recs = {e['doc_id']: e['record'] for e in enc if e.get('record')}
+    rec = lambda d: cat['by_id'].get(d) or recs.get(d)
     key = lambda d, p, t: (d, p, None if t is None else int(t // 45))
     qwords = [w for w in re.findall(r'[a-z0-9-]{3,}', q.lower()) if w not in STOP]
     models = [w for w in re.findall(r'[a-z0-9-]+', q.lower()) if re.search(r'\d', w) and re.search(r'[a-z]', w) and len(w) >= 3]
@@ -522,6 +525,8 @@ def hybrid(q, k=8, kind='any'):
     for kkey, e in fused.items():
         d, p, _ = kkey
         r = rec(d)
+        if not r:
+            continue
         _, weight = trust(r)
         score = e['score'] * (0.75 + 0.25 * weight)
         if for_clinicians(r) and not CLINICAL.search(q):
@@ -867,7 +872,7 @@ def haversine(la1, lo1, la2, lo2):
     p1, p2 = math.radians(la1), math.radians(la2)
     dp, dl = p2 - p1, math.radians(lo2 - lo1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    d = 2 * R * math.asin(math.sqrt(a))
+    d = 2 * R * math.asin(math.sqrt(min(1.0, max(0.0, a))))
     b = (math.degrees(math.atan2(math.sin(dl) * math.cos(p2), math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl))) + 360) % 360
     return d, ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][int((b + 22.5) // 45) % 8]
 
@@ -1107,7 +1112,11 @@ class Handler(library.Handler):
                 t = transcript(path[16:])
                 return self.send_json(t if t is not None else {'error': 'unknown video'}, 200 if t is not None else 404)
             if path == '/api/retrieve':
-                return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', '')[:200], min(20, int(qs.get('k', 8))), qs.get('kind', 'any'))})
+                try:
+                    k = max(1, min(20, int(qs.get('k', 8))))
+                except ValueError:
+                    return self.send_json({'error': 'k must be a whole number'}, 400)
+                return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', '')[:200], k, qs.get('kind', 'any'))})
             if path == '/api/related':
                 return self.send_json({'results': related(qs.get('doc', ''), qs.get('path', ''))})
             if path.startswith('/api/text/'):

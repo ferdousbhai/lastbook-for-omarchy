@@ -592,7 +592,7 @@ class Download:
                 if start:
                     raise _Restart(new_etag, whole=True)    # the server sent the whole file again: its copy changed, or it ignores Range
                 length = r.getheader('Content-Length')
-                if length is not None and length.isdigit() and int(length) != self.size:
+                if length is not None and length.isascii() and length.isdigit() and int(length) != self.size:
                     raise BadChecksum(f'The file on the server is {int(length):,} bytes, not the {self.size:,} Lastbook expects.')
             else:
                 raise OSError(f'HTTP {r.status}')

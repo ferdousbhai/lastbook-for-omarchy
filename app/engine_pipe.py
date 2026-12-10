@@ -90,7 +90,8 @@ def answer(bridge, line):
         req = json.loads(line)
     except ValueError:      # UnicodeDecodeError too: the line's bytes are not UTF-8
         return
-    if not isinstance(req, dict) or not isinstance(req.get('id'), (int, str)):
+    rid = req.get('id') if isinstance(req, dict) else None
+    if not isinstance(rid, (int, str)) or isinstance(rid, bool):
         return
     body = req.get('body')
     bridge.start(req.get('method', 'GET'), req.get('path', '/'), json.dumps(body).encode() if body is not None else None, PipeSink(req['id']))

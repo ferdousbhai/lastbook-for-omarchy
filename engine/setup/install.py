@@ -124,13 +124,14 @@ def check_zip(path, installed_bytes=None):
     except (OSError, zipfile.BadZipFile) as e:
         raise Refused('unpack', f'The pack could not be opened as a zip file ({type(e).__name__}).')
     with z:
-        members, total, kept, seen = [], 0, 0, set()
+        members, total, kept, seen = [], 0, 0, {}
         for info in z.infolist():
             parts = _member_parts(info)
             key = '/'.join(parts).lower()      # two names that differ only in case would overwrite each other on a case-insensitive disk (a FAT or exFAT drive)
-            if key in seen and not info.is_dir():
+            is_dir = info.is_dir()
+            if key in seen and not (is_dir and seen[key]):
                 raise Refused('unpack', f'The pack holds the same file twice ({info.filename[:80]!r}).')
-            seen.add(key)
+            seen[key] = is_dir
             if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise Refused('unpack', f'The pack uses a kind of compression Lastbook does not accept ({info.filename[:80]!r}).')
             if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
@@ -193,8 +194,11 @@ def unpack(zip_path, into, installed_bytes, control, progress):
             if part.stat().st_size != info.file_size:
                 raise Refused('unpack', f'A file in the pack came out the wrong size ({info.filename[:80]!r}).')
             os.replace(part, dest)
-            t = time.mktime(info.date_time + (0, 0, -1))
-            os.utime(dest, (t, t))
+            try:
+                t = time.mktime(info.date_time + (0, 0, -1))
+                os.utime(dest, (t, t))
+            except (OverflowError, ValueError, OSError):
+                pass
     lib = root / DATA_NAME
     if not is_library(lib):
         raise Refused('unpack', 'The unpacked pack has no library catalog in it.')

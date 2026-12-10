@@ -479,6 +479,21 @@ class Unpacking(Base):
                 install.unpack(p, self.tmp / 'out', 10 * MiB, Control(), lambda d, t: None)
         self.assertFalse((self.tmp / 'escape.txt').exists())
         self.assertFalse((self.tmp / 'out' / 'LastbookData' / 'library-data').exists())   # nothing written: every member is checked first
+        # A directory colliding case-insensitively with an earlier file is refused too.
+        clash = self.tmp / 'clash.zip'
+        with zipfile.ZipFile(clash, 'w') as z:
+            z.writestr('LastbookData/library-data/catalog.json', b'{}')
+            z.writestr('LastbookData/library-data/Foo', b'x')
+            z.writestr('LastbookData/library-data/foo/', b'')
+        with self.assertRaises(install.Refused):
+            install.check_zip(clash)
+        # An out-of-range zip timestamp is tolerated instead of crashing mktime.
+        bad_date = self.tmp / 'bad-date.zip'
+        info = zipfile.ZipInfo('LastbookData/library-data/catalog.json', date_time=(1980, 1, 1, 0, 0, 0))
+        with zipfile.ZipFile(bad_date, 'w') as z:
+            z.writestr(info, b'{}')
+        with mock.patch.object(install.time, 'mktime', side_effect=OverflowError):
+            install.unpack(bad_date, self.tmp / 'out-date', MiB, Control(), lambda d, t: None)
 
     def test_compression_and_overlap(self):
         p = self.tmp / 'bz.zip'
@@ -1349,6 +1364,16 @@ class ContentRevisions(Base):
         setup.start('small')
         self.assertEqual(self.wait(setup)['error']['code'], 'unpack')
         self.assertEqual((library / 'derived/geo/map.sqlite').read_bytes(), b'my detailed state map')
+        # Missing/corrupt pack.json reports 'unpack' refusal too.
+        corrupt = self.tmp / 'corrupt-pack.zip'
+        installed = make_pack(corrupt, {'library-data/catalog.json': b'{}', 'pack.json': b'{bad json'})
+        data = corrupt.read_bytes()
+        self.files.data['Lastbook-Small.zip'] = data
+        mf.current['packs'][0].update(installed_bytes=installed, download_bytes=len(data))
+        mf.current['packs'][0]['files'][0].update(size=len(data), sha256=sha(data))
+        setup2 = self.setup('manage', current=library, manifest=mf)
+        setup2.start('small')
+        self.assertEqual(self.wait(setup2)['error']['code'], 'unpack')
 
     def test_legacy_manifest_does_not_refresh_same_pack(self):
         library = self.old_library()
@@ -1445,6 +1470,16 @@ class Through(Base):
             self.assertEqual(r.status, 404)
             r = ask('GET', '/documents/x.pdf')
             self.assertEqual(r.status, 404)
+            # Non-list regions string must not iterate characters as region ids.
+            r = ask('POST', '/api/setup/start', b'{"regions": "sudan"}')
+            self.assertEqual(json.loads(r.body).get('code'), 'nothing')
+            # Invalid place inputs and non-dict setup.json are rejected/tolerated cleanly.
+            self.settings.mkdir(parents=True, exist_ok=True)
+            (self.settings / 'setup.json').write_text('[]')
+            self.assertEqual(api.startup(self.settings), (None, None))
+            self.assertEqual(s._settings(), {})
+            for bad in ((None, 0, 0), ('   ', 0, 0), ('X', 91, 0), ('X', float('nan'), 0), ('X', 0, 181)):
+                self.assertEqual(s.set_place(*bad)['code'], 'bad_place', bad)
 
 
 def child(cfg):

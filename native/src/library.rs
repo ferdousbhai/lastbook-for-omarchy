@@ -73,6 +73,9 @@ pub struct Browse {
     about: gtk::Box,
     /// The shelves did not load: what the Library shows is the reason, and the next visit asks again.
     library_failed: Cell<bool>,
+    /// Counters that discard stale async responses after rapid screen or shelf switches.
+    library_req: Cell<u64>,
+    shelf_req: Cell<u64>,
 }
 
 impl Browse {
@@ -92,6 +95,8 @@ impl Browse {
             saved,
             about,
             library_failed: Cell::new(false),
+            library_req: Cell::new(0),
+            shelf_req: Cell::new(0),
         })
     }
 
@@ -108,10 +113,15 @@ impl Browse {
         clear(&self.library);
         self.library.append(&label(&tr("Library"), "page-title"));
         let Some(app) = self.app.upgrade() else { return };
+        let req = self.library_req.get().wrapping_add(1);
+        self.library_req.set(req);
         let (engine, me) = (app.engine.clone(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
             let shelves = engine.get("/api/shelves").await;
             let Some(me) = me.upgrade() else { return };
+            if me.library_req.get() != req {
+                return;
+            }
             let shelves = match shelves {
                 Ok(shelves) => shelves,
                 Err(e) => {
@@ -144,6 +154,8 @@ impl Browse {
         clear(&self.shelf);
         self.shelf.append(&label(name, "page-title"));
         let Some(app) = self.app.upgrade() else { return };
+        let req = self.shelf_req.get().wrapping_add(1);
+        self.shelf_req.set(req);
         let (engine, me, id, shown) = (app.engine.clone(), Rc::downgrade(self), id.to_owned(), name.to_owned());
         glib::spawn_future_local(async move {
             // The shelf's answer has no title: the list of shelves does.
@@ -152,6 +164,9 @@ impl Browse {
             });
             let shelf = engine.get(&format!("/api/shelf/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
+            if me.shelf_req.get() != req {
+                return;
+            }
             let s = match shelf {
                 Ok(s) => s,
                 Err(e) => {

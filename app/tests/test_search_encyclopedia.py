@@ -94,6 +94,26 @@ class Articles(unittest.TestCase):
         self.assertIn('earliest medical writing', whole)
         self.assertIsNone(self.enc.read(encyclopedia.Encyclopedias.doc_id(ZIM, 'No_such_article'), 'x'))
 
+    def test_damaged_cache_and_missing_record_are_handled(self):
+        import retrieval
+        old_idx = retrieval.IDX
+        idx = self.tmp / 'cache-idx'
+        idx.mkdir()
+        cache = idx / 'encyclopedia-cache.sqlite'
+        cache.write_bytes(b'not sqlite')
+        cache.with_name(cache.name + '-wal').write_bytes(b'stale wal')
+        cache.with_name(cache.name + '-shm').write_bytes(b'stale shm')
+        retrieval.IDX = idx
+        try:
+            enc = encyclopedia.Encyclopedias(self.tmp, lambda: {'by_id': {}}, lambda name: None, None)
+            db = enc._cache()
+            self.assertEqual(db.execute('SELECT count(*) FROM sqlite_master').fetchone()[0] >= 2, True)
+            self.assertFalse(cache.with_name(cache.name + '-wal').exists() and cache.with_name(cache.name + '-wal').read_bytes() == b'stale wal')
+            self.assertIsNone(enc._hit('gone.zim', {'path': 'A', 'passages': [('H', 'T')]}, 0, None))
+            db.close()
+        finally:
+            retrieval.IDX = old_idx
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--zim']:

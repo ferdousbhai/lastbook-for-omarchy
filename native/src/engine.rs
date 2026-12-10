@@ -166,14 +166,31 @@ pub struct Ready {
 type Waiters = Arc<Mutex<HashMap<u64, chan::Sender<Piece>>>>;
 
 pub struct Engine {
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<ChildStdin>>,
     waiters: Waiters,
     next: AtomicU64,
     pub ready: Ready,
     /// Messages the engine sends on its own (not answers): {"restart": folder} when setup has finished, and
     /// {"job": state} whenever a setup job's state changes (setup.rs, `follow`).
     pub notices: chan::Receiver<Value>,
-    _child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Close stdin first so the engine leaves on its own, then reap it without hanging forever.
+        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            for _ in 0..50 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -235,9 +252,11 @@ pub fn store_json<T: serde::Serialize + ?Sized>(path: &std::path::Path, value: &
     write_atomic(path, &serde_json::to_vec(value)?)
 }
 
-/// Writes `bytes` to `path` whole or not at all: to a file beside it, sent to the disk, then renamed over it.
+/// Writes `bytes` to `path` whole or not at all: to a unique file beside it, sent to the disk, then renamed over it.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let written = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -264,14 +283,24 @@ impl Engine {
 
     /// Runs `cmd` as the engine, named `what` in an error, and waits for its ready line.
     fn connect(mut cmd: Command, what: &str) -> Result<Arc<Self>, EngineError> {
-        let mut child = cmd
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| EngineError(format!("could not start the engine ({what}): {e}")))?;
-        let stdin = child.stdin.take().expect("piped");
-        let mut out = BufReader::new(child.stdout.take().expect("piped"));
+        let mut guard = ChildGuard(Some(child));
+        let stdin = guard.0.as_mut().unwrap().stdin.take().expect("piped");
+        let mut out = BufReader::new(guard.0.as_mut().unwrap().stdout.take().expect("piped"));
         let mut first = String::new();
         out.read_line(&mut first).map_err(|e| EngineError(format!("the engine did not start: {e}")))?;
         let head: Value = serde_json::from_str(&first).map_err(|_| EngineError("the engine did not start".into()))?;
@@ -315,7 +344,8 @@ impl Engine {
                 }
             })
             .expect("thread");
-        Ok(Arc::new(Self { stdin: Mutex::new(stdin), waiters, next: AtomicU64::new(1), ready, notices, _child: Mutex::new(child) }))
+        let child = guard.0.take().unwrap();
+        Ok(Arc::new(Self { stdin: Mutex::new(Some(stdin)), waiters, next: AtomicU64::new(1), ready, notices, child: Mutex::new(Some(child)) }))
     }
 
     /// Sends a request; its answer arrives on the returned channel, piece by piece.
@@ -328,7 +358,8 @@ impl Engine {
             req["body"] = b.clone();
         }
         let line = req.to_string() + "\n";
-        if self.stdin.lock().unwrap().write_all(line.as_bytes()).is_err()
+        let wrote = self.stdin.lock().unwrap().as_mut().is_some_and(|s| s.write_all(line.as_bytes()).is_ok());
+        if !wrote
             && let Some(tx) = self.waiters.lock().unwrap().remove(&id)
         {
             let _ = tx.send(Piece::End(false));
@@ -514,7 +545,8 @@ mod tests {
         assert_eq!(load_json::<Vec<String>>(&file), ["a", "b"]);
         store_json(&file, &vec!["c"]).unwrap();
         assert_eq!(load_json::<Vec<String>>(&file), ["c"]);
-        assert!(!file.with_extension("tmp").exists(), "the file written beside it is gone once renamed");
+        let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [std::ffi::OsStr::new("saved.json")], "no temporary file is left beside it");
         // A folder that cannot be made (a file is in its way): the error comes back, and nothing is written.
         let blocked = file.join("under-a-file").join("saved.json");
         assert!(store_json(&blocked, &vec!["d"]).is_err());

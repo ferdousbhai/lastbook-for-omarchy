@@ -21,7 +21,7 @@ set -Eeuo pipefail
 script=$(realpath -e -- "$1")
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(realpath -e -- "$here/../..")
-binary=$(realpath -m -- "${LASTBOOK_QA_BINARY:-$repo/native/target/debug/lastbook}")
+binary=$(realpath -m -- "${LASTBOOK_QA_BINARY:-${CARGO_TARGET_DIR:-$repo/native/target}/debug/lastbook}")
 [[ -x $binary ]] || { echo "qa: build the window first (cargo build --features qa --manifest-path native/Cargo.toml)" >&2; exit 1; }
 command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
 omui=$(cargo metadata --locked --format-version 1 --manifest-path "$repo/native/Cargo.toml" | python3 -c \
@@ -38,7 +38,7 @@ bwrap --unshare-user --ro-bind / / true 2>/dev/null || sandbox=(WEBKIT_DISABLE_S
 deps=$("$repo/bin/test-deps")
 
 # The runner's root (OMUI_QA_ROOT): the window's home and XDG directories, which it leaves for this script to remove.
-root=$(mktemp -d /tmp/lastbook-qa.XXXXXX)
+root=$(mktemp -d "${TMPDIR:-/tmp}/lastbook-qa.XXXXXX")
 shots=$(realpath -m -- "${2:-$root/shots}")
 mkdir -p "$shots"
 runner_pid=""

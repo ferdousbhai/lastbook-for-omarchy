@@ -246,11 +246,18 @@ impl Pdfium {
     }
 
     fn draw(&mut self, file: &Path, index: i32, width: i32) -> Option<Drawn> {
-        let (pw, ph) = self.size(file, index).filter(|_| width > 0)?;
-        let height = (ph * f64::from(width) / pw).round().max(1.0) as i32;
-        let stride = width as usize * 4;
+        const MAX_DIM: i32 = 16384;
+        const MAX_BYTES: usize = 256 * 1024 * 1024;
+        let (pw, ph) = self.size(file, index).filter(|_| width > 0 && width <= MAX_DIM)?;
+        let h = (ph * f64::from(width) / pw).round().max(1.0);
+        if !h.is_finite() || h > f64::from(MAX_DIM) {
+            return None;
+        }
+        let height = h as i32;
+        let stride = (width as usize).checked_mul(4)?;
+        let total = stride.checked_mul(height as usize).filter(|&n| n <= MAX_BYTES)?;
         // White paper, which the page is drawn over.
-        let mut data = vec![0xff_u8; stride * height as usize];
+        let mut data = vec![0xff_u8; total];
         self.page(file, index, |api, doc, page| {
             // SAFETY: the bitmap is `data`, of this size, and is let go of before `data` is moved.
             unsafe {
@@ -513,10 +520,14 @@ mod tests {
         assert!(ink.len() > 500, "{} dark pixels", ink.len());
         assert!(ink.iter().all(|&at| within((120.0, 100.0, 560.0, 220.0), at, 0.0)), "ink outside the two lines");
         assert!(ink.iter().any(|&(_, y)| y < 144.0) && ink.iter().any(|&(_, y)| y > 180.0));
-        // No such page, and no width to draw at.
+        // No such page, no width, and extreme aspect ratio that would overflow bitmap limits.
         assert!(with(|p| p.draw(&file, 1, 600)).is_none());
         assert!(with(|p| p.draw(&file, 0, 0)).is_none());
+        assert!(with(|p| p.draw(&file, 0, 100_000)).is_none());
         std::fs::remove_file(&file).unwrap();
+        let tall = pdf("tall", &[("/MediaBox [0 0 1 100000]", "")]);
+        assert!(with(|p| p.draw(&tall, 0, 1000)).is_none());
+        std::fs::remove_file(&tall).unwrap();
     }
 
     #[test]

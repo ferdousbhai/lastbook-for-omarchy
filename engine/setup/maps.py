@@ -140,6 +140,14 @@ def _part_files(part):
     return [part] + [part.with_name(part.name + s) for s in ('-journal', '-wal', '-shm')]
 
 
+def _unlink_part(part):
+    for p in _part_files(part):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def sweep(geo, keep=None):
     """Removes the half-made map files in a library's derived/geo: <our file>.part and SQLite's files beside it, but
     not those of `keep` (a map file's final path). One setup job runs at a time and makes one map file at a time, so
@@ -552,8 +560,7 @@ class Cut:
         sweep(self.dest.parent, keep=self.dest)
         state = self._kept(part)
         if state is None:
-            for p in sides:
-                p.unlink(missing_ok=True)
+            _unlink_part(part)
         else:
             print(f'setup: carrying on with {self.dest.name} from {state["done"]} of {self.total} bytes', flush=True)
         try:
@@ -740,15 +747,11 @@ def build_places(dest, control, allowed=None, context=None):
     control.check()
     sweep(Path(dest).parent, keep=dest)
     part = Path(str(dest) + '.part')
-    part.unlink(missing_ok=True)
+    _unlink_part(part)
     try:
         _write_places(part, countries, admin1, cities)
     except BaseException as e:      # nothing half made is left in the library
-        for p in (part, Path(str(part) + '-journal')):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _unlink_part(part)
         if _full(e):
             raise download.Failed('no_space', 'The disk filled up while the place names were being saved. Free some space, then try again.') from None
         raise

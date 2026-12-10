@@ -152,13 +152,18 @@ class Encyclopedias:
         if self._disk is None:
             retrieval.IDX.mkdir(parents=True, exist_ok=True)
             path = retrieval.IDX / 'encyclopedia-cache.sqlite'
+            db = None
             try:
                 db = sqlite3.connect(path, check_same_thread=False)
                 db.execute('PRAGMA journal_mode=WAL')
                 db.execute('SELECT count(*) FROM sqlite_master')
             except sqlite3.DatabaseError:       # a damaged cache is only a cache: set aside, made again
-                db.close()
-                os.replace(path, path.with_name(path.name + '.damaged'))
+                if db is not None:
+                    db.close()
+                for suffix in ('-wal', '-shm'):
+                    path.with_name(path.name + suffix).unlink(missing_ok=True)
+                if path.exists():
+                    os.replace(path, path.with_name(path.name + '.damaged'))
                 db = sqlite3.connect(path, check_same_thread=False)
                 db.execute('PRAGMA journal_mode=WAL')
             db.executescript(f'''CREATE TABLE IF NOT EXISTS lead{CACHE}(zim TEXT, path TEXT, real TEXT, title TEXT, text TEXT, PRIMARY KEY(zim, path));
@@ -331,15 +336,23 @@ class Encyclopedias:
 
     def _embed(self, keys_texts):
         """Vectors for (key, title, text) triples, reusing cached ones. None if Recall cannot answer now."""
+        if not keys_texts:
+            return np.zeros((0, 0))
         src = self.index.source
-        need = [(k, t, x) for k, t, x in keys_texts if (src, k) not in self._vecs]
-        if need:                   # what an earlier run embedded
-            with self._lock:
-                for k, _, _ in need:
+        found = {}
+        with self._lock:
+            need = []
+            for k, t, x in keys_texts:
+                vec = self._vecs.get((src, k))
+                if vec is None:
                     row = self._cache().execute(f'SELECT v FROM vec{CACHE} WHERE src=? AND zim=? AND path=? AND part=?', (src, k[0], k[1], str(k[2]))).fetchone()
                     if row:
-                        self._vecs[(src, k)] = np.frombuffer(row[0], dtype=np.float16).astype(np.float32)
-            need = [(k, t, x) for k, t, x in need if (src, k) not in self._vecs]
+                        vec = np.frombuffer(row[0], dtype=np.float16).astype(np.float32)
+                        self._vecs[(src, k)] = vec
+                if vec is not None:
+                    found[k] = vec
+                else:
+                    need.append((k, t, x))
         if need:
             try:
                 v = self.index.recall.embed([retrieval.DOCUMENT.format(t, x) for _, t, x in need], timeout=20)
@@ -350,12 +363,13 @@ class Encyclopedias:
             with self._lock:
                 for (k, _, _), row in zip(need, v):
                     self._vecs[(src, k)] = row
+                    found[k] = row
                 self._cache().executemany(f'INSERT OR REPLACE INTO vec{CACHE} VALUES (?,?,?,?,?)',
                                           [(src, k[0], k[1], str(k[2]), np.asarray(row, dtype=np.float16).tobytes()) for (k, _, _), row in zip(need, v)])
                 self._cache().commit()
                 while len(self._vecs) > 20000:
                     self._vecs.popitem(last=False)
-        return np.stack([self._vecs[(src, k)] for k, _, _ in keys_texts]) if keys_texts else np.zeros((0, 0))
+        return np.stack([found[k] for k, _, _ in keys_texts])
 
     def search(self, words, groups, qv=None, k=DEEP):
         """Best article passages for a question's words: [{'doc_id', 'record', 'heading', 'text', 'sem'}], best first, one per article."""
@@ -399,7 +413,7 @@ class Encyclopedias:
                             took.add((n, a['path']))
                             hits.append((float(lead_scores[i]), n, a, 0))
                 hits.sort(key=lambda h: -h[0])
-                return [self._hit(n, a, j, sem) for sem, n, a, j in hits[:k]]
+                return [h for sem, n, a, j in hits[:k] if (h := self._hit(n, a, j, sem))]
         return self._by_words(words, groups, k)
 
     def _by_words(self, words, groups, k):
@@ -456,12 +470,15 @@ class Encyclopedias:
         finally:
             db.close()
         hits.sort(key=lambda h: (-h[0], -h[1], -h[2]))   # stable: ties stay in the encyclopedias' own order
-        return [self._hit(name, a, j, None) for _, _, _, name, a, j in hits[:k]]
+        return [h for _, _, _, name, a, j in hits[:k] if (h := self._hit(name, a, j, None))]
 
     def _hit(self, name, art, j, sem):
         doc_id = self.doc_id(name, art['path'])
+        rec = self.record(doc_id)
+        if not rec:
+            return None
         heading, text = art['passages'][j]
-        return {'doc_id': doc_id, 'record': self.record(doc_id), 'heading': heading, 'text': text, 'sem': sem}
+        return {'doc_id': doc_id, 'record': rec, 'heading': heading, 'text': text, 'sem': sem}
 
     def headings(self, doc_id):
         """The headings of an article's sections, in order, sub-sections included; None if the article is unknown."""

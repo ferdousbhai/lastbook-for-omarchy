@@ -489,6 +489,24 @@ class Both:
         r = json.loads(self.get('/api/find?q=boil').body)
         self.assertTrue(r)
         self.assertEqual(json.loads(self.get('/api/doc/pdfsmall').body)['id'], 'pdfsmall')
+        self.assertEqual(self.get('/api/retrieve?q=boil&k=notanint').status, 400)
+        self.assertEqual(self.get('/api/retrieve?q=boil&k=0').status, 200)
+
+    def test_video_range_stops_if_file_shrinks(self):
+        import io
+        from unittest import mock
+        h = server.Handler.__new__(server.Handler)
+        h.path = '/videos/a.mp4'
+        h.directory = str(fixture.LIB)
+        h.headers = {'Range': 'bytes=0-100'}
+        h.wfile = io.BytesIO()
+        h.send_response = lambda *a: None
+        h.send_header = lambda *a: None
+        h.end_headers = lambda: None
+        short = io.BytesIO(b'short')
+        with mock.patch.object(Path, 'open', lambda self, mode='r', *a, **k: short):
+            server.library.Handler.do_GET(h)
+        self.assertEqual(h.wfile.getvalue(), b'short')
 
     def test_short_answer(self):
         r = self.get('/documents/t/short')
@@ -637,6 +655,7 @@ class Pipe(unittest.TestCase):
 
     def test_a_line_that_is_not_a_request_is_passed_over(self):
         bad = [b'5\n', b'null\n', b'[1]\n', b'"cancel"\n', b'{"cancel": 8}\n', b'{"id": [1], "path": "/api/t/echo"}\n', b'{"id": {"a": 1}}\n',
+               b'{"id": true, "path": "/api/t/echo"}\n', b'{"id": false, "path": "/api/t/echo"}\n',
                b'{"id": null}\n', b'\xff\xfe{"id": 9}\n', b'{"id": 9, "path": "/api/\xff"}\n', b'\n', b'{not json\n']
         for line in bad:
             self.P.answer(self.b, line)

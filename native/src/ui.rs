@@ -82,7 +82,10 @@ impl Route {
             "manage" => Route::Section("manage"),
             "map" => {
                 let mut it = rest.splitn(3, ',');
-                let (lat, lon) = (it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?);
+                let (lat, lon): (f64, f64) = (it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?);
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return None;
+                }
                 Route::MapAt { lat, lon, label: it.next().map(str::to_owned).unwrap_or_else(|| tr("Here")) }
             }
             "section" => Route::Section(SECTIONS.iter().find(|s| s.0 == rest).map(|s| s.0)?),
@@ -750,6 +753,10 @@ mod tests {
         assert_eq!(Route::from_key("section:map"), Some(Route::Section("map")));
         assert_eq!(Route::from_key("section:manage"), Some(Route::Section("manage")));
         assert_eq!(Route::from_key("manage:"), Some(Route::Section("manage")), "app/cli.py's `lastbook open manage`");
+        for bad in ["map:91,0", "map:-91,0", "map:0,181", "map:NaN,0", "map:inf,0"] {
+            assert_eq!(Route::from_key(bad), None, "{bad}");
+        }
+        assert_eq!(Route::from_key("map:-8.5,115.25,Mapton"), Some(Route::MapAt { lat: -8.5, lon: 115.25, label: "Mapton".into() }));
         assert_eq!(Route::from_key("nonsense"), None);
     }
 }

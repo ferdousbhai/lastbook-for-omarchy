@@ -196,7 +196,13 @@ fn layer(b: &[u8]) -> Option<Layer> {
             (2, 2) => raw_features.push(r.bytes()?),
             (3, 2) => keys.push(String::from_utf8_lossy(r.bytes()?).into_owned()),
             (4, 2) => vals.push(value(r.bytes()?).unwrap_or(Val::Bool(false))),
-            (5, 0) => extent = r.varint()? as f32,
+            (5, 0) => {
+                let e = r.varint()?;
+                if e == 0 {
+                    return None;
+                }
+                extent = e as f32;
+            }
             _ => r.skip(w)?,
         }
     }
@@ -354,5 +360,13 @@ mod tests {
         assert_eq!(decode(&gz).len(), 1);
         assert!(decode(b"\x1f\x8bnot-gzip").is_empty());
         assert!(gunzip(&gz, 4).is_none());
+        // A layer declaring extent=0 must be dropped instead of producing NaN/Inf on draw.
+        let mut zero_lay = Vec::new();
+        field(1, b"bad", &mut zero_lay);
+        varint(5 << 3, &mut zero_lay);
+        varint(0, &mut zero_lay);
+        let mut zero_tile = Vec::new();
+        field(3, &zero_lay, &mut zero_tile);
+        assert!(decode(&zero_tile).is_empty());
     }
 }

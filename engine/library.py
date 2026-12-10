@@ -120,7 +120,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     with path.open('rb') as f:
      f.seek(start);left=end-start+1
      while left:
-      b=f.read(min(left,1024**2));self.wfile.write(b);left-=len(b)
+      b=f.read(min(left,1024**2))
+      if not b:break
+      self.wfile.write(b);left-=len(b)
    except CLIENT_GONE:pass
    except Exception:self.send_error(416)
    return

@@ -635,6 +635,9 @@ impl Reader {
         glib::spawn_future_local(async move {
             let rec = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
+            if *me.opening.borrow() != id {
+                return;   // another document was opened while this one was being looked up
+            }
             let Some(app) = me.app.upgrade() else { return };
             let rec = match rec {
                 Ok(r) => r,
@@ -926,7 +929,8 @@ impl Reader {
         let page = self.page.get();
         self.with_text(move |me, text| {
             let Some(app) = me.app.upgrade() else { return };
-            match text.pages.get(page as usize - 1).map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            let idx = usize::try_from(page).ok().and_then(|p| p.checked_sub(1));
+            match idx.and_then(|i| text.pages.get(i)).map(|t| t.trim()).filter(|t| !t.is_empty()) {
                 Some(t) => {
                     me.root.clipboard().set_text(t);
                     app.shell.toast(&tr!("Copied the text of page {}.", omui::i18n::format_int(page.into())));

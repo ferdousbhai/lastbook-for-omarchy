@@ -110,6 +110,19 @@ class Here(unittest.TestCase):
         (geo / f"regions-{maps.file_id('japan')}.mbtiles").write_bytes(b'')
         self.assertIsNone(here.offer(self.settings, geo, self.home, True, zone=self.zone()))
 
+    def test_km_wraps_antimeridian_and_address_escapes_path(self):
+        import sqlite3
+        # Across ±180: 0.2 degrees apart at -16.85 lat (~21 km), not 359.8 degrees around the globe.
+        self.assertLess(here._km(-16.85, 179.9, {'bbox': [-179.9, -17.0, -179.0, -16.0]}), 50)
+        geo = self.tmp / 'lib#1?test'
+        geo.mkdir()
+        db = sqlite3.connect(geo / maps.PLACES_FILE)
+        db.executescript('CREATE TABLE place(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, detail TEXT, lat REAL, lon REAL, rank INTEGER, source TEXT);'
+                         "INSERT INTO place VALUES (1, 'Suva', 'town', 'Central, Fiji', -18.14, 178.44, 1, 'test');")
+        db.commit()
+        db.close()
+        self.assertEqual(here._address(geo, -18.14, 178.44), 'Central, Fiji')
+
 
 if __name__ == '__main__':
     unittest.main()

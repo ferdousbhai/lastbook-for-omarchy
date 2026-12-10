@@ -111,7 +111,7 @@ class Setup:
 
     # ------------------------------------------------------------------------------------------------- saved state --
     def _settings(self):
-        return download.read_json(self.settings_dir / 'setup.json', {})
+        return _read_settings(self.settings_dir)
 
     def _save_settings(self, d):
         try:
@@ -334,10 +334,14 @@ class Setup:
     def set_place(self, name, lat, lon, detail=''):
         """The town the person says they are in, kept for the time zone the computer has now (here.own_place)."""
         zone = (here.zone_place() or {}).get('zone')
-        try:
-            place = {'name': str(name)[:80], 'detail': str(detail or '')[:120], 'lat': float(lat), 'lon': float(lon)}
-        except (TypeError, ValueError):
-            place = None
+        place = None
+        if isinstance(name, str) and name.strip():
+            try:
+                la, lo = float(lat), float(lon)
+                if -90 <= la <= 90 and -180 <= lo <= 180:
+                    place = {'name': name.strip()[:80], 'detail': str(detail or '')[:120], 'lat': la, 'lon': lo}
+            except (TypeError, ValueError):
+                pass
         if not place or not zone:
             return {'error': 'That is not a place.', 'code': 'bad_place'}
         with _SETTINGS:
@@ -417,8 +421,8 @@ class Setup:
         return self.current.parent if self.current else self.default_parent
 
     def start(self, pack_id=None, folder=None, sources=None, explicit=False, repair=False, world=False, regions=()):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         if repair:
             return self._start_repair()
         with self.lock:
@@ -583,8 +587,8 @@ class Setup:
             pass
 
     def pause(self):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         with self.lock:
             if self.job and self.job['state'] in ACTIVE and self.control:
                 self.control.stop('paused')
@@ -592,8 +596,8 @@ class Setup:
         return self.public_job()
 
     def resume(self):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         with self.lock:
             if self.job and self.job['state'] == 'paused':
                 self.job['state'] = 'waiting'
@@ -604,8 +608,8 @@ class Setup:
         return self.public_job()
 
     def retry(self):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         with self.lock:
             if self.job and self.job['state'] == 'failed':
                 self.job['state'], self.job['error'] = 'waiting', None
@@ -618,8 +622,8 @@ class Setup:
         return self.public_job()
 
     def cancel(self):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         with self.lock:
             job = self.job
             if not job:
@@ -660,8 +664,8 @@ class Setup:
                 print('setup: a half-made map was not removed:', e, flush=True)
 
     def use(self, path):
-        if self._busy_elsewhere():
-            return self._busy_elsewhere()
+        if err := self._busy_elsewhere():
+            return err
         p = Path(path or '').expanduser()
         if not str(path or '').strip() or not p.exists():
             return {'error': 'Lastbook cannot find that file or folder.', 'code': 'missing'}
@@ -867,8 +871,11 @@ class Setup:
         for path, _ in got:
             lib = install.unpack(path, staged, pack['installed_bytes'], control, lambda d, t: tracker.progress(d, t, 'unpacking'))
         if pack.get('revision'):
-            metadata = json.loads((lib / 'pack.json').read_text(encoding='utf-8'))
-            if metadata.get('content_revision') != pack['revision']:
+            try:
+                metadata = json.loads((lib / 'pack.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                metadata = None
+            if not isinstance(metadata, dict) or metadata.get('content_revision') != pack['revision']:
                 raise install.Refused('unpack', 'The library content version does not match this download.')
         download.write_json(lib / 'setup-pack.json', {'pack': pack['id'], 'installed': _now(), 'files': [f['name'] for f in pack['files']]})
         for path, ours in got:
@@ -953,10 +960,7 @@ def startup(settings_dir, only=None):
     """app/engine_pipe.py calls this first: a staged switch is made now, before the engine opens anything. Returns the library to open
     (or None to look as usual) and a note: {target, old, error}."""
     settings_dir = Path(settings_dir)
-    s = download.read_json(settings_dir / 'setup.json')
-    if s is None:
-        return None, None
-    work = s.get('work')
+    work = _read_settings(settings_dir).get('work')
     if not work or not isinstance(work, str):
         return None, None
     if only is not None and install._real(work) != install._real(_work_for(only)):
@@ -1100,7 +1104,7 @@ ROUTES = {
     ('GET', 'job'): lambda s, b: s.public_job(),
     ('GET', 'here'): lambda s, b: {'here': s.here(), 'map_offer': here.asking(s.settings_dir), 'towns': s.towns()},
     ('POST', 'check'): lambda s, b: s.check(),
-    ('POST', 'start'): lambda s, b: s.start(b.get('pack'), b.get('folder'), repair=bool(b.get('repair')), world=bool(b.get('world')), regions=[x for x in (b.get('regions') or []) if isinstance(x, str)][:50]),
+    ('POST', 'start'): lambda s, b: s.start(b.get('pack'), b.get('folder'), repair=bool(b.get('repair')), world=bool(b.get('world')), regions=[x for x in (b.get('regions') if isinstance(b.get('regions'), list) else []) if isinstance(x, str)][:50]),
     ('POST', 'pause'): lambda s, b: s.pause(),
     ('POST', 'resume'): lambda s, b: s.resume(),
     ('POST', 'cancel'): lambda s, b: s.cancel(),

@@ -235,7 +235,11 @@ def serve(S, a, out, fd=0):
                 held = b''
     except BrokenPipeError:
         try:   # the interpreter would flush standard output once more as it ends, and complain
-            os.dup2(os.open(os.devnull, os.O_WRONLY), out.fileno())
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(null, out.fileno())
+            finally:
+                os.close(null)
         except OSError:
             pass
         return 0
@@ -584,7 +588,7 @@ def open_route(S, a):
         return target if a.at is None else f'{target}:{a.at}'
     r = document(S, target)
     at = a.at or ''
-    if at and not at.isdigit():
+    if at and not (at.isascii() and at.isdigit()):
         print('lastbook: open DOC_ID takes a page number (a video: seconds)', file=sys.stderr)
         sys.exit(1)
     if r['kind'] == 'article':

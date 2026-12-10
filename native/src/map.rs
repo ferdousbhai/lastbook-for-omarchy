@@ -226,7 +226,7 @@ pub struct MapPage {
     tiles: RefCell<HashMap<(u32, u32, u32), Cached>>,
     order: RefCell<VecDeque<(u32, u32, u32)>>,
     decoded: RefCell<HashMap<(u32, u32, u32), Layers>>,
-    pin: RefCell<Option<(f64, f64, String)>>,
+    pin: RefCell<Option<(f64, f64, Option<String>)>>,
     drag_from: Cell<(f64, f64)>,
     status: gtk::Label,
     search: gtk::SearchEntry,
@@ -266,6 +266,8 @@ pub struct MapPage {
     placed: Cell<bool>,
     /// A box [w, s, e, n] to show whole at the next frame, when the map's size is known.
     frame_to: Cell<Option<[f64; 4]>>,
+    /// Counter that discards stale /api/places responses when the person searches again.
+    find_req: Cell<u64>,
 }
 
 impl MapPage {
@@ -416,6 +418,7 @@ impl MapPage {
             loaded: RefCell::new(String::new()),
             placed: Cell::new(false),
             frame_to: Cell::new(None),
+            find_req: Cell::new(0),
         });
         let me = Rc::downgrade(&page);
         page.area.set_draw_func(move |_, cr, w, h| {
@@ -529,11 +532,11 @@ impl MapPage {
         self.area.add_controller(click);
     }
 
-    /// Where distances are measured from: the pin (the place found), else the map centre.
-    fn anchor(&self) -> (f64, f64, String) {
+    /// Where distances are measured from: the pin (Some(name) for a found place, None for the map centre).
+    fn anchor(&self) -> (f64, f64, Option<String>) {
         self.pin.borrow().clone().unwrap_or_else(|| {
             let (x, y) = self.seen_centre();
-            (x, y, omui::tr("Map centre"))
+            (x, y, None)
         })
     }
 
@@ -577,7 +580,10 @@ impl MapPage {
             {
                 let (far, dir) = (distance(km), direction(v["dir"].as_str().unwrap_or_default()));
                 // The centre is no name: a sentence of its own, as a translator needs it.
-                me.info_text.2.set_text(&if from == omui::tr("Map centre") { omui::tr!("{} {} of the map centre", far, dir) } else { omui::tr!("{} {} of {}", far, dir, from) });
+                me.info_text.2.set_text(&match &from {
+                    None => omui::tr!("{} {} of the map centre", far, dir),
+                    Some(name) => omui::tr!("{} {} of {}", far, dir, name),
+                });
             }
         });
     }
@@ -594,12 +600,13 @@ impl MapPage {
             }
             self.panel.set_visible(true);
             let (x, y) = self.seen_centre();
-            self.pin.replace(Some((x, y, omui::tr("Map centre"))));
+            self.pin.replace(Some((x, y, None)));
             self.area.queue_draw();
         }
         let (ax, ay, label) = self.anchor();
         let (lon, lat) = world_to_lonlat(ax, ay);
-        self.panel_around.set_text(&omui::tr!("Around {}", label));
+        let around = label.unwrap_or_else(|| omui::tr("Map centre"));
+        self.panel_around.set_text(&omui::tr!("Around {}", around));
         self.panel.set_visible(true);
         let (engine, me, a, b) = (app.engine.clone(), Rc::downgrade(self), format!("{lat:.6}"), format!("{lon:.6}"));
         let asked = self.asked.get();
@@ -1016,7 +1023,7 @@ impl MapPage {
         self.cx.set((x + self.shift()).rem_euclid(1.0));
         self.cy.set(y);
         if let Some(p) = pin {
-            self.pin.replace(Some((x, y, p)));
+            self.pin.replace(Some((x, y, Some(p))));
             self.chosen.set(None);
         }
         self.info.popdown();
@@ -1062,10 +1069,15 @@ impl MapPage {
         if q.trim().is_empty() {
             return;
         }
+        let req = self.find_req.get().wrapping_add(1);
+        self.find_req.set(req);
         let (engine, me, q) = (app.engine.clone(), Rc::downgrade(self), q.to_owned());
         glib::spawn_future_local(async move {
             let r = engine.get(&query("/api/places", &[("q", &q)])).await;
             let Some(me) = me.upgrade() else { return };
+            if me.find_req.get() != req {
+                return;
+            }
             let list: Vec<Value> = r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
             omui::clear(&me.results);
             for p in &list {
@@ -1219,7 +1231,15 @@ impl MapPage {
             cr.line_to(sx, sy);
             cr.line_to(sx + 6.0, sy - 11.0);
             let _ = cr.fill();
-            text(cr, &layout, label, sx + 10.0, sy - 22.0, &st.text, &st.halo, false);
+            let centre;
+            let text_label = match label.as_deref() {
+                Some(name) => name,
+                None => {
+                    centre = omui::tr("Map centre");
+                    &centre
+                }
+            };
+            text(cr, &layout, text_label, sx + 10.0, sy - 22.0, &st.text, &st.halo, false);
         }
         drop(tiles);
         if missing {

@@ -338,7 +338,7 @@ class ExitCodes(unittest.TestCase):
                      ['read'], ['read', 'manual', '--pages', 'two'], ['read', 'manual', '--pages', '1-11'], ['read', 'manual', '--pages', '0'],
                      ['page', 'manual'], ['page', 'manual', 'x'], ['page', 'manual', '1', '--width', '9000'], ['transcript'],
                      ['place', 'testville', '--nearby', 'castle'], ['place', 'mapton', '--nearby', 'dam'], ['place', 'mapton', '--nearby', 'embassy'],
-                     ['place', '91,10'], ['place', '-8.5,181', '--nearby', 'hospital'], ['place', '-8.5,115.25,3'], ['place', '12'], ['guide'], ['frobnicate'], [], ['status', 'extra'], ['open', 'manual', 'two']):
+                     ['place', '91,10'], ['place', '-8.5,181', '--nearby', 'hospital'], ['place', '-8.5,115.25,3'], ['place', '12'], ['guide'], ['frobnicate'], [], ['status', 'extra'], ['open', 'manual', 'two'], ['open', 'manual', '²']):
             self.fails(1, *args, data=SMALL)
 
     def test_runtime_errors_are_1(self):

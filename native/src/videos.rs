@@ -36,6 +36,8 @@ pub struct Videos {
     loaded: Cell<bool>,
     /// The video on show could not be played: what its line said before, and GStreamer's reason.
     unplayable: RefCell<Option<(String, String)>>,
+    /// Counter that discards stale rail/search responses when the query changes rapidly.
+    list_req: Cell<u64>,
 }
 
 /// A thumbnail from the library folder as a 16:9 tile, or None if it can't be read. The grid lays cards out by the
@@ -130,6 +132,7 @@ impl Videos {
             seek_to: Cell::new(0.0),
             loaded: Cell::new(false),
             unplayable: RefCell::new(None),
+            list_req: Cell::new(0),
         });
         let me = Rc::downgrade(&v);
         v.entry.connect_activate(move |e| {
@@ -171,11 +174,16 @@ impl Videos {
             return;
         }
         let Some(app) = self.app.upgrade() else { return };
+        let req = self.list_req.get().wrapping_add(1);
+        self.list_req.set(req);
         let engine = app.engine.clone();
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let rails = engine.get("/api/videos").await;
             let Some(me) = me.upgrade() else { return };
+            if me.list_req.get() != req {
+                return;
+            }
             clear(&me.rails);
             let rails = match rails {
                 Ok(rails) => rails,
@@ -204,11 +212,16 @@ impl Videos {
             self.show_list();
             return;
         }
+        let req = self.list_req.get().wrapping_add(1);
+        self.list_req.set(req);
         let (engine, q) = (app.engine.clone(), q.to_owned());
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let found = engine.get(&query("/api/videos/all", &[("q", &q)])).await;
             let Some(me) = me.upgrade() else { return };
+            if me.list_req.get() != req {
+                return;
+            }
             clear(&me.rails);
             let r = match found {
                 Ok(r) => r,
@@ -312,6 +325,9 @@ impl Videos {
         glib::spawn_future_local(async move {
             let rec = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
+            if me.current.borrow().as_deref() != Some(id.as_str()) {
+                return;   // another video was opened while this one was being looked up
+            }
             let rec = match rec {
                 Ok(rec) => rec,
                 Err(e) => return me.no_video(&tr("This video is not in the library."), &e.to_string()),

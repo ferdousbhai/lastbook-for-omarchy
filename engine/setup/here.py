@@ -103,7 +103,11 @@ def _km(lat, lon, r):
     def one(box):
         w, s, e, n = box
         dy = max(s - lat, 0, lat - n)
-        dx = max(w - lon, 0, lon - e) * math.cos(math.radians(lat))
+        if w <= lon <= e:
+            dlon = 0.0
+        else:
+            dlon = min((w - lon) % 360, (lon - e) % 360)
+        dx = dlon * math.cos(math.radians(lat))
         return math.hypot(dy, dx) * 111
     return min(one(b) for b in maps.region_boxes(r))
 
@@ -117,8 +121,9 @@ def _candidates(zone):
 
 def _address(geo, lat, lon):
     """The "region, country" of the nearest town (maps.nearest_town); '' without a gazetteer or a town near."""
+    from engine import map_pois
     try:
-        with contextlib.closing(sqlite3.connect(f"file:{Path(geo) / maps.PLACES_FILE}?mode=ro", uri=True)) as db:
+        with contextlib.closing(sqlite3.connect(map_pois.ro_uri(Path(geo) / maps.PLACES_FILE), uri=True)) as db:
             town = maps.nearest_town(db, lat, lon)
     except sqlite3.Error:
         return ''
