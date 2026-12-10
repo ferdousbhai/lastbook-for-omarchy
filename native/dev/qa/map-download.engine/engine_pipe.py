@@ -48,7 +48,7 @@ def start(s, body):
 
 def resume(s, body):
     lost = {'code': 'network', 'message': 'Lastbook could not reach the map server to find the newest map. Try again later.'}
-    threading.Timer(1.5, become, [s, 'failed', 40_000_000, lost]).start()
+    threading.Timer(0.15, become, [s, 'failed', 40_000_000, lost]).start()
     return become(s, 'downloading')
 
 
@@ -59,7 +59,7 @@ def retry(s, body):
         seed.street_map(part, 'Sudan', lat, lon, [('hospital', 'RS Testville', lat + 0.003, lon), ('pharmacy', 'Apotek Testville', lat, lon + 0.002)])
         part.rename(GEO / 'regions-sudan.mbtiles')
         become(s, 'done', 120_000_000)
-    threading.Timer(2, done).start()
+    threading.Timer(0.15, done).start()
     return become(s, 'downloading')
 
 

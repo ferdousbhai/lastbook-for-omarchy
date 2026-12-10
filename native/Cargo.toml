@@ -23,6 +23,12 @@ pangocairo = "0.22"
 # off.
 qa = ["omui/qa"]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

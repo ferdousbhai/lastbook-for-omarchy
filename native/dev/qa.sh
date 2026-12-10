@@ -23,19 +23,27 @@ here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo=$(realpath -e -- "$here/../..")
 binary=$(realpath -m -- "${LASTBOOK_QA_BINARY:-${CARGO_TARGET_DIR:-$repo/native/target}/debug/lastbook}")
 [[ -x $binary ]] || { echo "qa: build the window first (cargo build --features qa --manifest-path native/Cargo.toml)" >&2; exit 1; }
-command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
-omui=$(cargo metadata --locked --format-version 1 --manifest-path "$repo/native/Cargo.toml" | python3 -c \
-  'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "omui"))')
-runner=${omui%/*}/dev/qa.sh
+if [[ -n ${LASTBOOK_QA_RUNNER:-} ]]; then
+  runner=$LASTBOOK_QA_RUNNER
+else
+  command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
+  omui=$(cargo metadata --locked --format-version 1 --manifest-path "$repo/native/Cargo.toml" | python3 -c \
+    'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "omui"))')
+  runner=${omui%/*}/dev/qa.sh
+fi
 [[ -x $runner ]] || { echo "qa: omui's runner is not at $runner" >&2; exit 1; }
 engine=()
 [[ ! -f ${script%.jsonl}.engine/engine_pipe.py ]] || engine=(LASTBOOK_ENGINE="${script%.jsonl}.engine/engine_pipe.py")
 # WebKit puts its page processes in a bubblewrap sandbox, which a container without user namespaces (CI's) cannot make:
 # the window would abort at its first web page. There, and only there, the test runs them unsandboxed.
 sandbox=()
-bwrap --unshare-user --ro-bind / / true 2>/dev/null || sandbox=(WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1)
+if [[ -n ${LASTBOOK_QA_SANDBOX:-} ]]; then
+  [[ $LASTBOOK_QA_SANDBOX == 0 ]] && sandbox=(WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1)
+else
+  bwrap --unshare-user --ro-bind / / true 2>/dev/null || sandbox=(WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1)
+fi
 # The two wheels Arch does not carry, from the cache bin/test uses: found before HOME is replaced.
-deps=$("$repo/bin/test-deps")
+deps=${LASTBOOK_QA_DEPS:-$("$repo/bin/test-deps")}
 
 # The runner's root (OMUI_QA_ROOT): the window's home and XDG directories, which it leaves for this script to remove.
 root=$(mktemp -d "${TMPDIR:-/tmp}/lastbook-qa.XXXXXX")
@@ -59,8 +67,12 @@ trap 'exit 143' TERM
 mkdir -p "$root/config/gtk-4.0"
 printf '[Settings]\ngtk-enable-animations=false\n' > "$root/config/gtk-4.0/settings.ini"
 
-PYTHONPATH=$deps python3 -B "$here/seed.py" "$root/library" > "$root/seed.log" 2>&1 \
-  || { echo "qa: could not make the library" >&2; sed -n '1,40p' "$root/seed.log" >&2; exit 1; }
+if [[ -n ${LASTBOOK_QA_SEED:-} && -d $LASTBOOK_QA_SEED ]]; then
+  cp -a --reflink=auto "$LASTBOOK_QA_SEED" "$root/library"
+else
+  PYTHONPATH=$deps python3 -B "$here/seed.py" "$root/library" > "$root/seed.log" 2>&1 \
+    || { echo "qa: could not make the library" >&2; sed -n '1,40p' "$root/seed.log" >&2; exit 1; }
+fi
 
 # In the background, waited for: bash runs a trap only once the foreground command ends. The window runs in the
 # shots folder, where its `shot` paths are written.

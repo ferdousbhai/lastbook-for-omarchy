@@ -13,6 +13,9 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '23 4 * * *'
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
   actions: read # whether the run for the commit before a push passed
@@ -22,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
     # GitHub sets CI=true, so a test that needs a tool this job lacks (lsof, libzim) fails here where it would skip on a
     # contributor's computer: a skipped check proves nothing, and a green run would hide it (app/tests, tests/install_test.sh).
     steps:
@@ -84,10 +89,17 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
             native/target
-          key: cargo-${{ hashFiles('native/Cargo.lock') }}
+          key: cargo-v2-${{ hashFiles('native/Cargo.lock') }}
           restore-keys: |
-            cargo-
+            cargo-v2-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.scope.outputs.groups != 'none'
+        with:
+          path: ~/.cache/lastbook-for-omarchy/test-deps
+          key: test-deps-${{ hashFiles('packaging/arch/PKGBUILD') }}
       # What the tests need beyond the packages above: libzim and pypdfium2, from the PKGBUILD's pinned wheels. Fetched
       # here, so that a wheel that cannot be had fails this step by name and not a test that then has no libzim.
       - name: Fetch the pinned wheels (libzim, pypdfium2)
@@ -109,6 +121,8 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
             native/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
   # The Omarchy shell plugin (manifest.json, plugin/): the real panel in a Quickshell of its own, offscreen, against a

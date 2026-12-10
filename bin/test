@@ -21,24 +21,67 @@ fi
 version=$(cat VERSION)
 [[ $(sed -n '0,/^version = /s/^version = "\(.*\)"/\1/p' native/Cargo.toml) == "$version" ]] \
   || { echo "native/Cargo.toml's version is not $version (VERSION)" >&2; exit 1; }
-if (( window )); then
+
+work=$(mktemp -d)
+stop_jobs() {
+  local p
+  for p in $(jobs -rp); do kill -TERM "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+cleanup() {
+  stop_jobs
+  rm -rf "${work:?}"
+}
+trap cleanup EXIT
+trap 'stop_jobs; exit 130' INT
+trap 'stop_jobs; exit 143' TERM
+deps=$(bin/test-deps)
+cpus=$(nproc)
+
+run_window() {
   command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
-  cargo test --locked --manifest-path native/Cargo.toml
-  # Feature `qa` only here: release builds leave it off.
+  # Test and build with feature `qa` so omui and dependencies compile once; release builds (PKGBUILD) leave `qa` off.
+  cargo test --locked --features qa --manifest-path native/Cargo.toml
   cargo build --locked --features qa --manifest-path native/Cargo.toml
-  # Side by side, half as many as there are processors: each has a library, home folder, display and port of its own,
-  # and most of a script's time is the window's. Not more at once: each waits on a window that must get a processor in
-  # time. Reported in order once all have ended; each command and its answer only for a script that failed.
-  qa=$(mktemp -d)
-  trap 'rm -rf "${qa:?}"' EXIT
-  for script in native/dev/qa/*.jsonl; do
-    while (( $(jobs -rp | wc -l) >= ($(nproc) + 1) / 2 )); do wait -n || true; done
-    { native/dev/qa.sh "$script" > "$qa/${script##*/}" 2>&1 || touch "$qa/${script##*/}.failed"; } &
+  local omui runner sandbox=1
+  omui=$(cargo metadata --locked --format-version 1 --manifest-path native/Cargo.toml | python3 -c \
+    'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "omui"))')
+  runner=${omui%/*}/dev/qa.sh
+  bwrap --unshare-user --ro-bind / / true 2>/dev/null || sandbox=0
+  local qa=$work/qa
+  mkdir -p "$qa"
+  PYTHONPATH=$deps python3 -B native/dev/seed.py "$qa/seed" > "$qa/seed.log" 2>&1 \
+    || { echo "qa: could not make the seed library" >&2; sed -n '1,40p' "$qa/seed.log" >&2; return 1; }
+  # Longest scripts first so tail latency stays small, then any remaining *.jsonl so new scripts are always included.
+  local -a ordered=()
+  local -A seen=()
+  local name script
+  for name in find map browse narrow map-download search related download offer-town language encyclopedias failures start-failure offer no-encyclopedias undo; do
+    script=native/dev/qa/$name.jsonl
+    if [[ -f $script ]]; then
+      ordered+=("$script")
+      seen[$script]=1
+    fi
   done
-  wait
+  for script in native/dev/qa/*.jsonl; do
+    [[ -n ${seen[$script]:-} ]] || ordered+=("$script")
+  done
+  # Side by side: each script gets its own copy of the seed library, home folder, broadway display and port.
+  local jobs=${LASTBOOK_QA_JOBS:-$(( (cpus + 1) / 2 ))}
+  (( jobs >= 1 )) || jobs=1
+  local -a pids=()
+  for script in "${ordered[@]}"; do
+    while (( $(jobs -rp | wc -l) >= jobs )); do wait -n || true; done
+    {
+      LASTBOOK_QA_RUNNER=$runner LASTBOOK_QA_DEPS=$deps LASTBOOK_QA_SEED=$qa/seed LASTBOOK_QA_SANDBOX=$sandbox \
+        native/dev/qa.sh "$script" > "$qa/${script##*/}" 2>&1 || touch "$qa/${script##*/}.failed"
+    } &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  local failed=0 out
   for script in native/dev/qa/*.jsonl; do
     out=$(< "$qa/${script##*/}")
-    # omui's runner ends its output with `qa: passed` or `qa: failed with status <n>`, naming no script: named here.
     if [[ -e $qa/${script##*/}.failed ]]; then
       printf '%s\nqa: %s failed\n' "$out" "${script##*/}" >&2
       failed=1
@@ -46,11 +89,85 @@ if (( window )); then
       printf 'qa: %s passed\n' "${script##*/}"
     fi
   done
-  [[ -z ${failed:-} ]] || exit 1
-fi
-if (( engine )); then
-  # Every app/tests/test_*.py, as the module app.tests.<name>.
-  tests=(app/tests/test_*.py)
-  tests=("${tests[@]%.py}")
-  PYTHONPATH=$(bin/test-deps) python3 -B -m unittest "${tests[@]//\//.}"
+  (( failed == 0 ))
+}
+
+run_engine() {
+  local eng=$work/engine
+  mkdir -p "$eng"
+  # Build the shared testdata fixture once before fanning out module workers.
+  PYTHONPATH=$deps python3 -B app/tests/fixture.py >/dev/null
+  # Longest modules first, then every remaining app/tests/test_*.py so new test files always run.
+  local -a ordered=()
+  local -A seen=()
+  local name f mod
+  for name in test_mapcut_resume test_index_build test_cli test_setup test_download_stall test_bridge test_maps; do
+    f=app/tests/$name.py
+    if [[ -f $f ]]; then
+      ordered+=("$f")
+      seen[$f]=1
+    fi
+  done
+  for f in app/tests/test_*.py; do
+    [[ -n ${seen[$f]:-} ]] || ordered+=("$f")
+  done
+  local jobs=${LASTBOOK_ENGINE_JOBS:-$cpus}
+  if (( window && engine )) && [[ -z ${LASTBOOK_ENGINE_JOBS:-} ]]; then
+    local qa_jobs=$(( (cpus + 1) / 2 ))
+    jobs=$(( cpus - qa_jobs + 1 ))
+  fi
+  (( jobs >= 1 )) || jobs=1
+  local -a pids=()
+  for f in "${ordered[@]}"; do
+    while (( $(jobs -rp | wc -l) >= jobs )); do wait -n || true; done
+    mod=${f%.py}
+    mod=${mod//\//.}
+    {
+      PYTHONPATH=$deps python3 -B -m unittest "$mod" > "$eng/$mod.out" 2>&1 || touch "$eng/$mod.failed"
+    } &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  local failed=0 total_tests=0 total_skipped=0 line n s
+  for f in app/tests/test_*.py; do
+    mod=${f%.py}
+    mod=${mod//\//.}
+    if [[ -e $eng/$mod.failed ]]; then
+      printf '=== FAILED %s ===\n' "$mod" >&2
+      cat "$eng/$mod.out" >&2
+      failed=1
+    else
+      line=$(grep -E '^Ran [0-9]+ tests? in ' "$eng/$mod.out" | tail -n 1 || true)
+      n=$(sed -n 's/^Ran \([0-9]\+\) tests\? in .*/\1/p' <<< "$line")
+      s=$(sed -n 's/^OK (.*skipped=\([0-9]\+\).*/\1/p' "$eng/$mod.out" | tail -n 1)
+      total_tests=$((total_tests + ${n:-0}))
+      total_skipped=$((total_skipped + ${s:-0}))
+    fi
+  done
+  if (( failed )); then
+    return 1
+  fi
+  if (( total_skipped )); then
+    printf 'engine: Ran %d tests across %d modules (OK, skipped=%d)\n' "$total_tests" "${#ordered[@]}" "$total_skipped"
+  else
+    printf 'engine: Ran %d tests across %d modules (OK)\n' "$total_tests" "${#ordered[@]}"
+  fi
+}
+
+if (( window && engine )); then
+  # Run window and engine groups side by side, each writing to its own log, then emit both in order.
+  run_window > "$work/window.log" 2>&1 &
+  w_pid=$!
+  run_engine > "$work/engine.log" 2>&1 &
+  e_pid=$!
+  w_rc=0; e_rc=0
+  wait "$w_pid" || w_rc=$?
+  wait "$e_pid" || e_rc=$?
+  (( w_rc == 0 )) && cat "$work/window.log" || cat "$work/window.log" >&2
+  (( e_rc == 0 )) && cat "$work/engine.log" || cat "$work/engine.log" >&2
+  (( w_rc == 0 && e_rc == 0 ))
+elif (( window )); then
+  run_window
+elif (( engine )); then
+  run_engine
 fi
