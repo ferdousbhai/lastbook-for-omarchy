@@ -633,7 +633,7 @@ impl Reader {
         let engine = app.engine.clone();
         let (id, me) = (doc_id.to_owned(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
-            let rec = engine.get(&format!("/api/doc/{}", urlencoding::encode(&id))).await;
+            let rec = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
             let Some(app) = me.app.upgrade() else { return };
             let rec = match rec {
@@ -790,7 +790,7 @@ impl Reader {
         let Some(app) = self.app.upgrade() else { return };
         let (engine, me) = (app.engine.clone(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
-            let answer = engine.get(&format!("/api/text/{}", urlencoding::encode(&id))).await;
+            let answer = engine.get(&format!("/api/text/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
             if me.doc.borrow().as_ref().map(|open| open.id.as_str()) != Some(id.as_str()) {
                 return;   // another document since

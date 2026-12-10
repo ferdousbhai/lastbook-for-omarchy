@@ -150,7 +150,7 @@ impl Browse {
             let name = engine.get("/api/shelves").await.ok().and_then(|v| {
                 v.as_array()?.iter().find(|s| s["id"] == id.as_str()).and_then(|s| s["title"].as_str().map(str::to_owned))
             });
-            let shelf = engine.get(&format!("/api/shelf/{}", urlencoding::encode(&id))).await;
+            let shelf = engine.get(&format!("/api/shelf/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
             let s = match shelf {
                 Ok(s) => s,

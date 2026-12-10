@@ -218,10 +218,9 @@ class CutTests(unittest.TestCase):
             control.check()
             self.asked.append((start, length))
             return self.bytes[start:start + length]
-        for name, value in (('fetch_range', fetch),):
-            p = mock.patch.object(download, name, value)
-            p.start()
-            self.addCleanup(p.stop)
+        p = mock.patch.object(download, 'fetch_range', fetch)
+        p.start()
+        self.addCleanup(p.stop)
         p = mock.patch.object(maps, 'newest_build', lambda *a: 'https://example.invalid/20260101.pmtiles')
         p.start()
         self.addCleanup(p.stop)

@@ -74,7 +74,7 @@ const PAGE_FILES: &[&str] = &["/reader.css"];
 /// whatever bytes they make.
 fn decoded_path(target: &str) -> Vec<u8> {
     let path = target.split(['?', '#']).next().unwrap_or_default();
-    urlencoding::decode_binary(path.as_bytes()).into_owned()
+    crate::engine::percent_decode_bytes(path.as_bytes())
 }
 
 /// Whether a page may load `target`. A page is given the library's files, never the engine's own routes: those are

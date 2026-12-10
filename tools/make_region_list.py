@@ -74,9 +74,11 @@ def main(out, index=None):
         name = p['name']
         if name == p['id'] and '/' in name:       # Geofabrik names the US states by id: us/new-york -> New York
             name = name.split('/')[-1].replace('-', ' ').title().replace(' Of ', ' of ')
-        row = {'id': p['id'], 'name': name, 'parent': p.get('parent', ''), 'bbox': bbox(f['geometry'])}
-        if len(boxes(f['geometry'])) > 1:
-            row['bboxes'] = boxes(f['geometry'])
+        bs = boxes(f['geometry'])
+        ext = bs[0] if len(bs) == 1 else [bs[0][0], min(bs[0][1], bs[1][1]), bs[1][2], max(bs[0][3], bs[1][3])]
+        row = {'id': p['id'], 'name': name, 'parent': p.get('parent', ''), 'bbox': ext}
+        if len(bs) > 1:
+            row['bboxes'] = bs
         rows.append(row)
     rows.sort(key=lambda r: (r['parent'], r['name']))
     Path(out).write_text(json.dumps(rows, ensure_ascii=False, separators=(',', ':')).replace('},{', '},\n{') + '\n', encoding='utf-8')

@@ -231,15 +231,34 @@ fn layer(b: &[u8]) -> Option<Layer> {
     Some(Layer { name, extent, features })
 }
 
+/// Largest uncompressed vector tile decoded (matches engine/map_pois.py's MAX_TILE).
+const MAX_TILE: usize = 64 * 1024 * 1024;
+
+fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    use gtk::gio::{self, prelude::InputStreamExtManual};
+    let mem = gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from(data));
+    let stream = gio::ConverterInputStream::new(&mem, &gio::ZlibDecompressor::new(gio::ZlibCompressorFormat::Gzip));
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = stream.read(&mut buf, gio::Cancellable::NONE).ok()?;
+        if n == 0 {
+            return Some(out);
+        }
+        if out.len().saturating_add(n) > limit {
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
 /// Decodes a tile (gzip-compressed or not).
 pub fn decode(data: &[u8]) -> Vec<Layer> {
     let raw;
     let data = if data.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        use std::io::Read;
-        if flate2::read::GzDecoder::new(data).read_to_end(&mut out).is_err() {
+        let Some(out) = gunzip(data, MAX_TILE) else {
             return Vec::new();
-        }
+        };
         raw = out;
         &raw[..]
     } else {
@@ -319,5 +338,21 @@ mod tests {
         assert_eq!(f.geom, Geom::Polygon);
         assert_eq!(f.str("kind"), Some("ocean"));
         assert_eq!(f.parts, vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)]]);
+        // Gzipped tile decodes identically; corrupt or oversized gzipped tiles are refused.
+        use gtk::gio::{self, prelude::InputStreamExtManual};
+        let mem = gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from(&tile));
+        let comp = gio::ConverterInputStream::new(&mem, &gio::ZlibCompressor::new(gio::ZlibCompressorFormat::Gzip, 6));
+        let mut gz = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = comp.read(&mut buf, gio::Cancellable::NONE) {
+            if n == 0 {
+                break;
+            }
+            gz.extend_from_slice(&buf[..n]);
+        }
+        assert!(gz.starts_with(&[0x1f, 0x8b]));
+        assert_eq!(decode(&gz).len(), 1);
+        assert!(decode(b"\x1f\x8bnot-gzip").is_empty());
+        assert!(gunzip(&gz, 4).is_none());
     }
 }

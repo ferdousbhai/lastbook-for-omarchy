@@ -377,7 +377,7 @@ struct Job {
     file: PathBuf,
     index: i32,
     width: i32,
-    answer: async_channel::Sender<Option<Drawn>>,
+    answer: crate::engine::chan::Sender<Option<Drawn>>,
 }
 
 /// A thread that draws pages, started when first asked, and the one page it is to draw next.
@@ -394,14 +394,14 @@ impl Drawer {
         Self { name, jobs: Latest::new(), started: Once::new(), failed: OnceLock::new() }
     }
 
-    fn ask(&'static self, file: &Path, index: i32, width: i32) -> async_channel::Receiver<Option<Drawn>> {
-        let (answer, rx) = async_channel::bounded(1);
+    fn ask(&'static self, file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
+        let (answer, rx) = crate::engine::chan::unbounded();
         self.started.call_once(|| {
             let spawned = std::thread::Builder::new().name(self.name.into()).spawn(|| {
                 loop {
                     let job = self.jobs.take();
                     let drawn = with(|pdfium| pdfium.draw(&job.file, job.index, job.width));
-                    let _ = job.answer.send_blocking(drawn);
+                    let _ = job.answer.send(drawn);
                 }
             });
             if let Err(e) = spawned {
@@ -427,20 +427,20 @@ pub fn drawer_error() -> Option<&'static str> {
 
 /// Answers a job nothing will draw, so the reader says so instead of waiting for a page that never comes.
 fn refuse(job: Job) {
-    let _ = job.answer.try_send(None);
+    let _ = job.answer.send(None);
 }
 
 /// Has page `index` (0-based) of the PDF at `file` drawn `width` device pixels wide off the main thread. The answer
 /// comes on the channel: the page, or None if it cannot be drawn. The channel closes with no answer when a later call
 /// came before this page's turn: the reader shows one page, so only the newest asked for is drawn. A page already
 /// being drawn is finished first (PDFium cannot be stopped), and its answer is still sent.
-pub fn draw_later(file: &Path, index: i32, width: i32) -> async_channel::Receiver<Option<Drawn>> {
+pub fn draw_later(file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
     PAGES.ask(file, index, width)
 }
 
 /// The same for a thumbnail, on a thread of its own, answered as `draw_later` answers. Search asks for the next
 /// thumbnail once the one before has come, so none is dropped unless the results it was for are gone.
-pub fn thumb_later(file: &Path, index: i32, width: i32) -> async_channel::Receiver<Option<Drawn>> {
+pub fn thumb_later(file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
     THUMBS.ask(file, index, width)
 }
 
@@ -587,10 +587,10 @@ mod tests {
 
     #[test]
     fn a_job_dropped_unanswered_closes_its_channel() {
-        let (answer, rx) = async_channel::bounded::<Option<Drawn>>(1);
+        let (answer, rx) = crate::engine::chan::unbounded::<Option<Drawn>>();
         let jobs = Latest::new();
         jobs.put(Job { file: PathBuf::from("a.pdf"), index: 0, width: 100, answer });
-        let (answer, newer) = async_channel::bounded::<Option<Drawn>>(1);
+        let (answer, newer) = crate::engine::chan::unbounded::<Option<Drawn>>();
         jobs.put(Job { file: PathBuf::from("a.pdf"), index: 1, width: 100, answer });
         assert!(rx.recv_blocking().is_err());   // replaced before its turn
         assert_eq!(jobs.take().index, 1);
@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_job_nothing_will_draw_is_answered_at_once() {
-        let (answer, rx) = async_channel::bounded::<Option<Drawn>>(1);
+        let (answer, rx) = crate::engine::chan::unbounded::<Option<Drawn>>();
         refuse(Job { file: PathBuf::from("a.pdf"), index: 0, width: 100, answer });
         assert!(matches!(rx.recv_blocking(), Ok(None)));   // the reader says the page could not be drawn
     }

@@ -624,7 +624,7 @@ impl App {
                 let enc = encyclopedia_name(path.split('/').next().unwrap_or_default());
                 self.web.open(&format!("/zim/{path}"), &tr!("{} · community-written: check safety-critical steps against a manual", enc), true);
                 let article = path.rsplit('/').next().unwrap_or_default().replace('_', " ");
-                ("web", "encyclopedias", urlencoding::decode(&article).map(|s| s.into_owned()).unwrap_or(article))
+                ("web", "encyclopedias", crate::engine::percent_decode(&article))
             }
             Route::Web { path, meta } => {
                 self.web.open(path, meta, false);
@@ -663,7 +663,7 @@ impl App {
         let title = match route {
             Route::Web { path, .. } if title.is_empty() => {
                 let file = path.split(['?', '#']).next().unwrap_or(path).rsplit('/').next().unwrap_or_default();
-                urlencoding::decode(file).map(|f| f.into_owned()).unwrap_or_else(|_| file.to_owned())
+                crate::engine::percent_decode(file)
             }
             _ => title,
         };

@@ -361,7 +361,7 @@ impl SearchPage {
         let engine = app.engine.clone();
         let (card, doc, page_ref) = (card.clone(), doc.to_owned(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
-            if let Ok(d) = engine.get(&format!("/api/doc/{}", urlencoding::encode(&doc))).await
+            if let Ok(d) = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&doc))).await
                 && let Some(p) = page_ref.upgrade()
             {
                 let path = d["path"].as_str().unwrap_or_default().to_owned();

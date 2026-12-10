@@ -1018,10 +1018,6 @@ def _listed(s, key):
     return [o for o in v if isinstance(o, str) and os.path.lexists(o)] if isinstance(v, list) else []
 
 
-def _old_listed(s):
-    return _listed(s, 'old')
-
-
 def _deletable(data, olds, failed):
     """Each folder checked just before it goes: only one setup itself set aside, beside the open library."""
     return [o for o in olds if install.is_old_of(o, data)] + [f for f in failed if install.is_failed_of(f, data)]
@@ -1081,7 +1077,7 @@ def _opened(settings_dir, note):
                 _job_file(settings_dir).unlink()
             except OSError:
                 pass
-    s['old'] = _old_listed({'old': olds})
+    s['old'] = _listed({'old': olds}, 'old')
     try:
         settings_dir.mkdir(parents=True, exist_ok=True)
         download.write_json(settings_dir / 'setup.json', s)

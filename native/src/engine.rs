@@ -19,6 +19,129 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Minimal async MPSC/MPMC unbounded channel built on std so worker threads can wake the GLib main loop without
+/// pulling an external async channel stack.
+pub mod chan {
+    use std::{
+        collections::VecDeque,
+        future::poll_fn,
+        sync::{Arc, Condvar, Mutex},
+        task::{Poll, Waker},
+    };
+
+    struct State<T> {
+        queue: VecDeque<T>,
+        senders: usize,
+        receivers: usize,
+        wakers: Vec<Waker>,
+    }
+
+    struct Inner<T> {
+        state: Mutex<State<T>>,
+        wake: Condvar,
+    }
+
+    pub struct Sender<T>(Arc<Inner<T>>);
+    pub struct Receiver<T>(Arc<Inner<T>>);
+
+    pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State { queue: VecDeque::new(), senders: 1, receivers: 1, wakers: Vec::new() }),
+            wake: Condvar::new(),
+        });
+        (Sender(inner.clone()), Receiver(inner))
+    }
+
+    impl<T> Clone for Sender<T> {
+        fn clone(&self) -> Self {
+            self.0.state.lock().unwrap_or_else(|e| e.into_inner()).senders += 1;
+            Self(self.0.clone())
+        }
+    }
+
+    impl<T> Drop for Sender<T> {
+        fn drop(&mut self) {
+            let wakers = {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.senders -= 1;
+                if s.senders == 0 {
+                    self.0.wake.notify_all();
+                    std::mem::take(&mut s.wakers)
+                } else {
+                    Vec::new()
+                }
+            };
+            for w in wakers {
+                w.wake();
+            }
+        }
+    }
+
+    impl<T> Sender<T> {
+        pub fn send(&self, value: T) -> Result<(), T> {
+            let wakers = {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                if s.receivers == 0 {
+                    return Err(value);
+                }
+                s.queue.push_back(value);
+                self.0.wake.notify_one();
+                std::mem::take(&mut s.wakers)
+            };
+            for w in wakers {
+                w.wake();
+            }
+            Ok(())
+        }
+    }
+
+    impl<T> Clone for Receiver<T> {
+        fn clone(&self) -> Self {
+            self.0.state.lock().unwrap_or_else(|e| e.into_inner()).receivers += 1;
+            Self(self.0.clone())
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        fn drop(&mut self) {
+            self.0.state.lock().unwrap_or_else(|e| e.into_inner()).receivers -= 1;
+        }
+    }
+
+    impl<T> Receiver<T> {
+        pub async fn recv(&self) -> Result<T, ()> {
+            poll_fn(|cx| {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(v) = s.queue.pop_front() {
+                    Poll::Ready(Ok(v))
+                } else if s.senders == 0 {
+                    Poll::Ready(Err(()))
+                } else {
+                    if !s.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                        s.wakers.push(cx.waker().clone());
+                    }
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+
+        #[cfg(test)]
+        pub fn recv_blocking(&self) -> Result<T, ()> {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(v) = s.queue.pop_front() {
+                    return Ok(v);
+                }
+                if s.senders == 0 {
+                    return Err(());
+                }
+                s = self.0.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Piece {
     Head(u16, String),
@@ -40,7 +163,7 @@ pub struct Ready {
     pub notice: Option<String>,
 }
 
-type Waiters = Arc<Mutex<HashMap<u64, async_channel::Sender<Piece>>>>;
+type Waiters = Arc<Mutex<HashMap<u64, chan::Sender<Piece>>>>;
 
 pub struct Engine {
     stdin: Mutex<ChildStdin>,
@@ -49,7 +172,7 @@ pub struct Engine {
     pub ready: Ready,
     /// Messages the engine sends on its own (not answers): {"restart": folder} when setup has finished, and
     /// {"job": state} whenever a setup job's state changes (setup.rs, `follow`).
-    pub notices: async_channel::Receiver<Value>,
+    pub notices: chan::Receiver<Value>,
     _child: Mutex<Child>,
 }
 
@@ -158,7 +281,7 @@ impl Engine {
         };
         let waiters: Waiters = Arc::default();
         let w = waiters.clone();
-        let (notice_tx, notices) = async_channel::unbounded();
+        let (notice_tx, notices) = chan::unbounded();
         std::thread::Builder::new()
             .name("engine-read".into())
             .spawn(move || {
@@ -166,7 +289,7 @@ impl Engine {
                     let Ok(line) = line else { break };
                     let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
                     let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-                        let _ = notice_tx.send_blocking(msg);
+                        let _ = notice_tx.send(msg);
                         continue;
                     };
                     let piece = if let Some(s) = msg.get("head").and_then(Value::as_u64) {
@@ -174,8 +297,7 @@ impl Engine {
                     } else if let Some(c) = msg.get("chunk").and_then(Value::as_str) {
                         Piece::Bytes(c.as_bytes().to_vec())
                     } else if let Some(b) = msg.get("b64").and_then(Value::as_str) {
-                        use base64::Engine as _;
-                        Piece::Bytes(base64::engine::general_purpose::STANDARD.decode(b).unwrap_or_default())
+                        Piece::Bytes(gtk::glib::base64_decode(b))
                     } else if let Some(ok) = msg.get("end") {
                         Piece::End(ok.as_bool() == Some(true))
                     } else {
@@ -184,12 +306,12 @@ impl Engine {
                     let end = matches!(piece, Piece::End(_));
                     let tx = if end { w.lock().unwrap().remove(&id) } else { w.lock().unwrap().get(&id).cloned() };
                     if let Some(tx) = tx {
-                        let _ = tx.send_blocking(piece);
+                        let _ = tx.send(piece);
                     }
                 }
                 // The engine ended: every request still waiting gets an end, so nothing hangs.
                 for (_, tx) in w.lock().unwrap().drain() {
-                    let _ = tx.send_blocking(Piece::End(false));
+                    let _ = tx.send(Piece::End(false));
                 }
             })
             .expect("thread");
@@ -197,9 +319,9 @@ impl Engine {
     }
 
     /// Sends a request; its answer arrives on the returned channel, piece by piece.
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> async_channel::Receiver<Piece> {
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> chan::Receiver<Piece> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = chan::unbounded();
         self.waiters.lock().unwrap().insert(id, tx);
         let mut req = json!({"id": id, "method": method, "path": path});
         if let Some(b) = body {
@@ -209,7 +331,7 @@ impl Engine {
         if self.stdin.lock().unwrap().write_all(line.as_bytes()).is_err()
             && let Some(tx) = self.waiters.lock().unwrap().remove(&id)
         {
-            let _ = tx.send_blocking(Piece::End(false));
+            let _ = tx.send(Piece::End(false));
         }
         rx
     }
@@ -228,9 +350,12 @@ impl Engine {
         let (status, _, text) = self.collect(method, path, body).await;
         match serde_json::from_slice::<Value>(&text) {
             Ok(v) if status == 200 || (method == "POST" && v.get("error").is_some()) => Ok(v),
-            Ok(v) if v.get("error").is_some() => Err(EngineError(v["error"].as_str().unwrap_or("error").to_owned())),
-            _ if status != 200 => Err(EngineError(format!("{path}: {status}"))),
-            Ok(v) => Ok(v),
+            Ok(v) => Err(EngineError(
+                v.get("error")
+                    .map(|e| e.as_str().unwrap_or("error").to_owned())
+                    .unwrap_or_else(|| format!("{path}: {status}")),
+            )),
+            Err(_) if status != 200 => Err(EngineError(format!("{path}: {status}"))),
             Err(e) => Err(EngineError(format!("{path}: {e}"))),
         }
     }
@@ -261,9 +386,55 @@ impl Engine {
     }
 }
 
+/// Percent-encodes `s` for a URL path segment or query value (RFC 3986 unreserved bytes stay untouched).
+pub fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes once, leaving any incomplete or non-hex `%` untouched.
+pub fn percent_decode_bytes(bytes: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes once into UTF-8, falling back to `s` if the decoded bytes are not valid UTF-8.
+pub fn percent_decode(s: &str) -> String {
+    String::from_utf8(percent_decode_bytes(s.as_bytes())).unwrap_or_else(|_| s.to_owned())
+}
+
 /// `path?key=value&...`, with every value encoded.
 pub fn query(path: &str, params: &[(&str, &str)]) -> String {
-    let q: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", urlencoding::encode(v))).collect();
+    let q: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", percent_encode(v))).collect();
     if q.is_empty() { path.to_owned() } else { format!("{path}?{}", q.join("&")) }
 }
 
@@ -322,6 +493,16 @@ mod tests {
             panic!("started a program that is not there");
         };
         assert!(e.to_string().contains("the stand-in"), "{e}");
+    }
+
+    #[test]
+    fn percent_encoding_round_trips_and_leaves_invalid_escapes() {
+        assert_eq!(percent_encode("a-z_0.9~"), "a-z_0.9~");
+        assert_eq!(percent_encode("boil water/100% + é"), "boil%20water%2F100%25%20%2B%20%C3%A9");
+        assert_eq!(percent_decode(&percent_encode("boil water/100% + é")), "boil water/100% + é");
+        assert_eq!(percent_decode("bad%2g%2"), "bad%2g%2");
+        assert_eq!(percent_decode("%ff"), "%ff");
+        assert_eq!(percent_decode_bytes(b"/%61pi/%ff"), b"/api/\xff");
     }
 
     #[test]

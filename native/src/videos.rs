@@ -310,7 +310,7 @@ impl Videos {
         let (engine, id) = (app.engine.clone(), id.to_owned());
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let rec = engine.get(&format!("/api/doc/{}", urlencoding::encode(&id))).await;
+            let rec = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&id))).await;
             let Some(me) = me.upgrade() else { return };
             let rec = match rec {
                 Ok(rec) => rec,
@@ -368,7 +368,7 @@ impl Videos {
             me.meta.remove_css_class("error");
             me.unplayable.replace(None);
             me.video.set_media_stream(Some(&stream));
-            let tx = engine.get(&format!("/api/transcript/{}", urlencoding::encode(&id))).await;
+            let tx = engine.get(&format!("/api/transcript/{}", crate::engine::percent_encode(&id))).await;
             if me.current.borrow().as_deref() != Some(id.as_str()) {
                 return;   // another video was opened while this one's transcript was read
             }
