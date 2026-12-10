@@ -387,8 +387,10 @@ class Encyclopedias:
                     break
             vecs = self._embed([((n, real, 'lead'), title, text) for n, (real, title, text) in leads]) if leads else None
             if vecs is not None:
+                lead_scores = vecs @ qv
+                lead_order = np.argsort(-lead_scores)
                 deep = []      # the best articles' passages, embedded in one request to Recall
-                for i in np.argsort(-(vecs @ qv))[:DEEP]:
+                for i in lead_order[:DEEP]:
                     n, a = leads[i][0], self.article(leads[i][0], leads[i][1][0])
                     if a and a['passages']:
                         picks = [0] + sorted(range(1, len(a['passages'])), key=lambda j: -overlap(a['passages'][j][1]))[:PASSAGES]
@@ -404,8 +406,7 @@ class Encyclopedias:
                         hits.append((float(s[best]), n, a, picks[best]))
                 if k > len(hits):  # asked for more (a search of the encyclopedias alone): the next articles whose opening
                     took = {(n, a['path']) for _, n, a, _ in hits}   # clears the same bar, at no further embedding
-                    lead_scores = vecs @ qv
-                    for i in np.argsort(-lead_scores)[DEEP:]:
+                    for i in lead_order[DEEP:]:
                         if lead_scores[i] < FLOOR:
                             break
                         n, a = leads[i][0], self.article(leads[i][0], leads[i][1][0])

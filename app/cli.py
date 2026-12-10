@@ -165,7 +165,7 @@ def document(S, doc_id):
 
 
 # -------------------------------------------------------------------------------------------------------------- commands --
-def search(S, a):
+def search(S, a, served=False):
     out = {'query': a.query, 'results': S.hybrid(a.query[:200], a.limit, a.kind)}
     if a.read:
         # The whole page behind each of the best few, so one command is often enough to answer from: what the built-in
@@ -182,9 +182,17 @@ def search(S, a):
     out['results'] = [{k: v for k, v in hit.items() if k not in ('found_by', 'score', 'wiki', 'pages') and v not in (None, '')}
                       for hit in out['results']]
     import retrieval
-    if not (retrieval.recall_socket().exists() and S.INDEX.coverage()['passages']):
+    has_recall = retrieval.recall_socket().exists()
+    # Reuse coverage once when needed; in --serve mode avoid rescanning the whole catalog & VTTs on every keystroke.
+    cov = None
+    has_passages = bool(has_recall and S.INDEX.status.get('chunks'))
+    if has_recall and not has_passages:
+        cov = S.INDEX.coverage()
+        has_passages = bool(cov['passages'])
+    if not has_passages:
         out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
-    nudge(S)
+    if has_recall and not served:
+        nudge(S, cov)
     return out
 
 
@@ -207,10 +215,11 @@ def serve(S, a, out, fd=0):
         if not query.strip():
             return {'query': query, 'results': []}
         try:
-            return search(S, argparse.Namespace(**{**vars(a), 'query': query}))
+            return search(S, argparse.Namespace(**{**vars(a), 'query': query}), served=True)
         except Exception as e:   # this question's failure, not the end of the others
             return {'query': query, 'error': str(e) if isinstance(e, Failed) else f'search failed ({type(e).__name__}: {e})'}
     try:
+        nudge(S)
         say({'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle})
         held, long = b'', None   # the line being read; where it has outgrown SERVE_LINE, how it began (the rest is dropped)
         while True:

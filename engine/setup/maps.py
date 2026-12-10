@@ -57,21 +57,29 @@ def regions_file():
 
 
 _regions = None
+_regions_by_id = None
 
 
 def regions():
     """[{id, name, parent, bbox: [w, s, e, n], offered}] as bundled; [] if the list is missing. A region across the
     antimeridian has w > e and also `bboxes`, its real box each side of ±180 (region_boxes). `offered`: whether setup
     offers its streets (_offered)."""
-    global _regions
+    global _regions, _regions_by_id
     if _regions is None:
         try:
             _regions = json.loads(regions_file().read_text(encoding='utf-8'))
         except (OSError, ValueError):
             _regions = []
-        parents = {r['parent'] for r in _regions if r.get('parent')}
+        has_parts = {r['parent'] for r in _regions if r.get('parent')}
         for r in _regions:
-            r['offered'] = _offered(r, parents)
+            rid = r['id']
+            pos = rid.find('/')
+            while pos != -1:
+                has_parts.add(rid[:pos])
+                pos = rid.find('/', pos + 1)
+        for r in _regions:
+            r['offered'] = bool(r.get('parent')) and not (r['id'] in has_parts and street_tiles(r) > 40e6)
+        _regions_by_id = {r['id']: r for r in _regions}
     return _regions
 
 
@@ -79,13 +87,6 @@ def street_tiles(r):
     """About how many street-level (zoom 15) map tiles a region's boxes hold: its size on the map, before it is cut."""
     row = lambda lat: (1 - math.asinh(math.tan(math.radians(max(-85.05, min(85.05, lat))))) / math.pi) / 2
     return sum((e - w) / 360 * (row(s) - row(n)) * 4 ** 15 for w, s, e, n in region_boxes(r))
-
-
-def _offered(r, parents):
-    """Offered are countries and their parts. Continents, and countries so large that street level runs to tens of GB
-    (Russia, the US, Canada, Australia), are left out: their parts are offered instead."""
-    has_parts = r['id'] in parents or any(o['id'].startswith(r['id'] + '/') for o in _regions)
-    return bool(r.get('parent')) and not (has_parts and street_tiles(r) > 40e6)
 
 
 def _words(t):
@@ -107,19 +108,25 @@ def _depth(r, lat, lon):
                for w, s, e, n in region_boxes(r))
 
 
+def _contains(r, lat, lon):
+    return any(w <= lon <= e and s <= lat <= n for w, s, e, n in region_boxes(r))
+
+
 def covering(lat, lon, address=''):
     """The offered regions whose streets would put the point on the map, smallest first. Only boxes are known, and
     neighbours' boxes overlap, so a region `address` (the nearest town's "region, country") does not name is left out
     where the point lies near its box's edge, or in another country than the one named: Paris is in Picardie's box too."""
-    inside = [r for r in regions() if r['offered'] and _depth(r, lat, lon) <= 1]
-    named = {r['id'] for r in inside if _words(r['name'].split(' (')[0]) in _words(address)}
+    inside = [r for r in regions() if r['offered'] and _contains(r, lat, lon)]
+    addr_words = _words(address) if address else ' '
+    named = {r['id'] for r in inside if _words(r['name'].split(' (')[0]) in addr_words} if address else set()
     countries = {_country(r) for r in inside if r['id'] in named}
     keep = [r for r in inside if r['id'] in named or (_depth(r, lat, lon) <= 0.85 and (not countries or _country(r) in countries))]
     return sorted(keep, key=street_tiles)
 
 
 def region(rid):
-    return next((r for r in regions() if r['id'] == rid), None)
+    regions()
+    return _regions_by_id.get(rid)
 
 
 def region_boxes(r):
@@ -566,6 +573,7 @@ class Cut:
         try:
             db = sqlite3.connect(part)
             try:
+                db.execute('PRAGMA synchronous = NORMAL')
                 if state is None:
                     db.executescript('''CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT);
                         CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
@@ -580,6 +588,7 @@ class Cut:
                 if self.boxes:
                     meta['bounds'] = ','.join(f'{v:.4f}' for v in (min(b[0] for b in self.boxes), min(b[1] for b in self.boxes),
                                                                     max(b[2] for b in self.boxes), max(b[3] for b in self.boxes)))
+                db.execute('PRAGMA synchronous = FULL')
                 db.execute('DELETE FROM metadata WHERE name = ?', (MARK,))
                 db.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)', meta.items())
                 db.commit()
@@ -645,7 +654,8 @@ class Cut:
                 batch.append(entry)
                 end = offset + length
             elif not batch or offset >= end:
-                flush()
+                if batch:
+                    flush()
                 batch.append(entry)
                 start, end = offset, offset + length
             elif offset >= start and offset + length <= end:      # the same bytes as a tile already in this piece
@@ -761,40 +771,57 @@ def build_places(dest, control, allowed=None, context=None):
 
 def _write_places(part, countries, admin1, cities):
     db = sqlite3.connect(part)
-    db.executescript(f'''PRAGMA user_version = {PLACES_VERSION};
-        CREATE TABLE place(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, detail TEXT, lat REAL, lon REAL, rank INTEGER, source TEXT);
-        CREATE VIRTUAL TABLE place_fts USING fts5(name, detail, content='place', content_rowid='id', tokenize='unicode61 remove_diacritics 2');''')
-    src = 'GeoNames (CC BY 4.0)'
-    capital, largest = {}, {}
+    try:
+        # Throwaway .part file (removed on error, fsynced and atomically renamed on success): skip per-statement journal I/O.
+        db.executescript(f'''PRAGMA synchronous = OFF;
+            PRAGMA journal_mode = MEMORY;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA user_version = {PLACES_VERSION};
+            CREATE TABLE place(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, detail TEXT, lat REAL, lon REAL, rank INTEGER, source TEXT);
+            CREATE VIRTUAL TABLE place_fts USING fts5(name, detail, content='place', content_rowid='id', tokenize='unicode61 remove_diacritics 2');''')
+        src = 'GeoNames (CC BY 4.0)'
+        capital, largest, largest_cc = {}, {}, {}
+        places_rows, fts_rows = [], []
+        pid = 0
 
-    def add(name, kind, detail, lat, lon, rank, search_detail=None):
-        cur = db.execute('INSERT INTO place(name,kind,detail,lat,lon,rank,source) VALUES (?,?,?,?,?,?,?)', (name, kind, detail, lat, lon, rank, src))
-        db.execute('INSERT INTO place_fts(rowid,name,detail) VALUES (?,?,?)', (cur.lastrowid, name, search_detail or detail))
-    # Largest first, so among places of one rank the id says which is larger (server.py sorts by it last).
-    for name, ascii_, alts, lat, lon, fcode, cc, a1, pop in sorted(cities, key=lambda c: -c[8]):        # as _city gives them
-        if fcode in GONE:
-            continue
-        detail = ', '.join(x for x in (admin1.get(f'{cc}.{a1}', ''), countries.get(cc, cc)) if x)
-        # A smaller place's other names are mostly the same name in other scripts, and each more name is another way
-        # for a query to land on the wrong village as an "alternate name": only larger places keep them, up to 30 (the
-        # Latin ones come first, so old names such as Madras for Chennai are among them).
-        others = [a for a in dict.fromkeys(alts.split(',')) if a and a not in (name, ascii_) and len(a) < 40][:30] if pop >= ALTERNATES_FROM else []
-        kind = 'city' if pop >= 100_000 or fcode in ('PPLC', 'PPLA') else 'town'
-        add(name, kind, detail, lat, lon, _rank(pop, fcode), detail + ' · ' + ' '.join([ascii_] + others))
-        if fcode == 'PPLC':
-            capital[cc] = (lat, lon)
-        if pop > largest.get(f'{cc}.{a1}', (-1,))[0]:
-            largest[f'{cc}.{a1}'] = (pop, lat, lon)
-    for cc, name in countries.items():
-        at = capital.get(cc) or max(((p, la, lo) for k, (p, la, lo) in largest.items() if k.startswith(cc + '.')), default=None)
-        if at:
-            add(name, 'country', cc, at[-2], at[-1], 0)
-    for key, name in admin1.items():
-        if key in largest:
-            _, lat, lon = largest[key]
-            add(name, 'region', countries.get(key.split('.')[0], ''), lat, lon, 1)
-    db.commit()
-    db.execute("INSERT INTO place_fts(place_fts) VALUES('optimize')")
-    db.commit()
-    db.execute('VACUUM')        # the merge leaves the index's earlier pieces as free pages: about a tenth of the file
-    db.close()
+        def add(name, kind, detail, lat, lon, rank, search_detail=None):
+            nonlocal pid
+            pid += 1
+            places_rows.append((pid, name, kind, detail, lat, lon, rank, src))
+            fts_rows.append((pid, name, search_detail or detail))
+        # Largest first, so among places of one rank the id says which is larger (server.py sorts by it last).
+        for name, ascii_, alts, lat, lon, fcode, cc, a1, pop in sorted(cities, key=lambda c: -c[8]):        # as _city gives them
+            if fcode in GONE:
+                continue
+            key = f'{cc}.{a1}'
+            detail = ', '.join(x for x in (admin1.get(key, ''), countries.get(cc, cc)) if x)
+            # A smaller place's other names are mostly the same name in other scripts, and each more name is another way
+            # for a query to land on the wrong village as an "alternate name": only larger places keep them, up to 30 (the
+            # Latin ones come first, so old names such as Madras for Chennai are among them).
+            others = [a for a in dict.fromkeys(alts.split(',')) if a and a not in (name, ascii_) and len(a) < 40][:30] if pop >= ALTERNATES_FROM else []
+            kind = 'city' if pop >= 100_000 or fcode in ('PPLC', 'PPLA') else 'town'
+            add(name, kind, detail, lat, lon, _rank(pop, fcode), detail + ' · ' + ' '.join([ascii_] + others))
+            if fcode == 'PPLC':
+                capital[cc] = (lat, lon)
+            if pop > largest.get(key, (-1,))[0]:
+                largest[key] = (pop, lat, lon)
+            if pop > largest_cc.get(cc, (-1,))[0]:
+                largest_cc[cc] = (pop, lat, lon)
+        for cc, name in countries.items():
+            at = capital.get(cc) or largest_cc.get(cc)
+            if at:
+                add(name, 'country', cc, at[-2], at[-1], 0)
+        for key, name in admin1.items():
+            if key in largest:
+                _, lat, lon = largest[key]
+                add(name, 'region', countries.get(key.split('.')[0], ''), lat, lon, 1)
+        db.executemany('INSERT INTO place(id,name,kind,detail,lat,lon,rank,source) VALUES (?,?,?,?,?,?,?,?)', places_rows)
+        db.executemany('INSERT INTO place_fts(rowid,name,detail) VALUES (?,?,?)', fts_rows)
+        db.commit()
+        db.execute("INSERT INTO place_fts(place_fts) VALUES('optimize')")
+        db.commit()
+        db.execute('VACUUM')        # the merge leaves the index's earlier pieces as free pages: about a tenth of the file
+    finally:
+        db.close()
+    with open(part, 'rb') as f:
+        os.fsync(f.fileno())

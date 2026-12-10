@@ -111,20 +111,20 @@ def catalog():
 
 
 TRUST = [  # (pattern on publisher+collection, label shown to people, ranking weight)
-    (r'World Health|WHO\b|ICRC|IFRC|Red Cross|Red Crescent|Médecins|Medecins|MSF|UNICEF|UNHCR|United Nations|FAO\b|PAHO|Sphere|St John Ambulance|CAWST', 'International health & humanitarian guidance', 1.5),
-    (r'Hesperian|Where There Is No|Where Women|Book for Midwives|Community Guide to Environmental|Health Actions|Workers\' Guide', 'Hesperian community health guide', 1.45),
-    (r'FEMA|Ready\.gov|CDC|Centers for Disease|EPA|Environmental Protection|NOAA|National Weather|USDA|Food Safety|National Park|USGS|Department|Agency|U\.S\.|US Army|Army|Navy|Census|NIOSH|OSHA|NASA|FAA|Cal OES|County of|City of|Government|Ministry|Minist[eè]r|Directorate|Bureau of|Civil Protection|Public Health|Health Service|NHS\b|Federal', 'Government guidance', 1.4),
-    (r'National Center for Home Food Preservation|Extension|University|UC |College|Agricultural|Food Hero|UWyo', 'University / extension service', 1.35),
-    (r'MIT|OpenStax|OpenCourseWare|NIST', 'Course or textbook', 1.1),
-    (r'Kiwix|Wikipedia|Wikibooks|Appropedia|MDWiki', 'Community-written encyclopedia', 1.0),
-    (r'Coalcracker|Corporals Corner|Canterbury|Primitive Technology|creator-', 'Hobbyist demonstration video', 0.8),
+    (re.compile(r'World Health|WHO\b|ICRC|IFRC|Red Cross|Red Crescent|Médecins|Medecins|MSF|UNICEF|UNHCR|United Nations|FAO\b|PAHO|Sphere|St John Ambulance|CAWST'), 'International health & humanitarian guidance', 1.5),
+    (re.compile(r'Hesperian|Where There Is No|Where Women|Book for Midwives|Community Guide to Environmental|Health Actions|Workers\' Guide'), 'Hesperian community health guide', 1.45),
+    (re.compile(r'FEMA|Ready\.gov|CDC|Centers for Disease|EPA|Environmental Protection|NOAA|National Weather|USDA|Food Safety|National Park|USGS|Department|Agency|U\.S\.|US Army|Army|Navy|Census|NIOSH|OSHA|NASA|FAA|Cal OES|County of|City of|Government|Ministry|Minist[eè]r|Directorate|Bureau of|Civil Protection|Public Health|Health Service|NHS\b|Federal'), 'Government guidance', 1.4),
+    (re.compile(r'National Center for Home Food Preservation|Extension|University|UC |College|Agricultural|Food Hero|UWyo'), 'University / extension service', 1.35),
+    (re.compile(r'MIT|OpenStax|OpenCourseWare|NIST'), 'Course or textbook', 1.1),
+    (re.compile(r'Kiwix|Wikipedia|Wikibooks|Appropedia|MDWiki'), 'Community-written encyclopedia', 1.0),
+    (re.compile(r'Coalcracker|Corporals Corner|Canterbury|Primitive Technology|creator-'), 'Hobbyist demonstration video', 0.8),
 ]
 
 
 def trust(r):
     s = f"{r.get('publisher', '')} {r.get('collection', '')} {r.get('category', '')}"
     for rx, label, w in TRUST:
-        if re.search(rx, s):
+        if rx.search(s):
             return label, w
     if r.get('equipment_class') or r.get('model'):
         return 'Manufacturer manual (model-specific)', 1.05
@@ -137,17 +137,24 @@ def kind_label(r):
             'zim': 'Encyclopedia', 'metadata': 'Video details'}.get(k, k)
 
 
+_YEAR_ANY = re.compile(r'(19|20)\d\d')
+_YEAR_TITLE = re.compile(r'\b(19[5-9]\d|20[0-2]\d)\b')
+_CLEAN_NUM = re.compile(r'^(\d{3}(\s\d+)?)\s+')
+_CLEAN_PDF = re.compile(r'\.pdf$', re.I)
+_CLEAN_IDENT = re.compile(r'[\w\-]+')
+
+
 def year_of(r):
     for k in ('edition', 'publication_date', 'upload_date'):
         v = str(r.get(k) or '')
-        m = re.search(r'(19|20)\d\d', v)
+        m = _YEAR_ANY.search(v)
         if m:
             return m.group(0)
-    m = re.search(r'\b(19[5-9]\d|20[0-2]\d)\b', r.get('title', ''))
+    m = _YEAR_TITLE.search(r.get('title', ''))
     return m.group(0) if m else None
 
 
-def public(r):
+def public(r, cat=None):
     """The fields the window needs, with friendly labels. Never includes local auth or worker state."""
     if not r:
         return None
@@ -156,16 +163,14 @@ def public(r):
            'publisher': r.get('publisher'), 'path': r['path'],
            'pages': r.get('pages') or r.get('slides'), 'duration': r.get('duration'), 'year': year_of(r), 'trust': t}
     if r['kind'] == 'video':
-        th = catalog()['thumbs'].get(r['path'])
+        th = (cat or catalog())['thumbs'].get(r['path'])
         out['thumb'] = th if th and (LIB / th).is_file() else None
     return out
 
 
 def clean_title(r):
-    t = r['title']
-    t = re.sub(r'^(\d{3}(\s\d+)?)\s+', '', t)          # Hesperian chapter file numbers
-    t = re.sub(r'\.pdf$', '', t, flags=re.I)
-    if re.fullmatch(r'[\w\-]+', t) and '_' in t:
+    t = _CLEAN_PDF.sub('', _CLEAN_NUM.sub('', r['title']))
+    if '_' in t and _CLEAN_IDENT.fullmatch(t):
         t = t.replace('_', ' ')
     return t
 
@@ -193,19 +198,20 @@ def zim_names():
     return encyclopedia.zim_names(LIB)
 
 
-def item_here(i, zims):
+def item_here(i, zims, cat=None):
     """Is what this guide item opens in this library? An item that opens nothing is hidden, not sent Home with no message."""
     if i.get('zim'):
         parts = i['zim'].split('/')
         return len(parts) > 1 and parts[1] in zims
-    return not i.get('doc') or i['doc'] in catalog()['by_id']
+    return not i.get('doc') or i['doc'] in (cat or catalog())['by_id']
 
 
-def resolve_item(i):
+def resolve_item(i, cat=None):
     i = dict(i)
     if i.get('doc'):
-        r = catalog()['by_id'].get(i['doc'])
-        i['src'] = public(r)
+        cat = cat or catalog()
+        r = cat['by_id'].get(i['doc'])
+        i['src'] = public(r, cat)
     return i
 
 
@@ -215,10 +221,11 @@ def topics_resolved():
         gaps = json.loads((APP / 'content' / 'gaps.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         gaps = {}
-    zims = zim_names()
+    cat = catalog()
+    zims = set(zim_names())
 
     def here(items):
-        return [resolve_item(i) for i in items if item_here(i, zims)]
+        return [resolve_item(i, cat) for i in items if item_here(i, zims, cat)]
 
     def still_useful(step):  # one that had things to open and has none left
         return step.get('goto') or step['read'] or not step['had']
@@ -229,7 +236,7 @@ def topics_resolved():
         for k in ('prepare', 'learn'):
             t[k] = here(t.get(k, []))
         # A warning stands without its source. It only loses the citation that would open nothing.
-        t['limits'] = [resolve_item(i) if item_here(i, zims) else {'text': i.get('text')} for i in t.get('limits', [])]
+        t['limits'] = [resolve_item(i, cat) if item_here(i, zims, cat) else {'text': i.get('text')} for i in t.get('limits', [])]
         for k in ('choices', 'route'):
             steps = [dict(c, read=here(c.get('read', [])), had=bool(c.get('read'))) for c in t.get(k, [])]
             t[k] = [{a: b for a, b in c.items() if a != 'had'} for c in steps if still_useful(c)]
@@ -304,14 +311,14 @@ fts_expr = encyclopedia.match_expr
 
 
 PHRASES = [  # everyday phrases -> one idea, checked before single words
-    (r"power (cut|outage|failure)|no (power|electricity)|lights? (are )?out|blackout", ['outage', 'blackout', 'power outage']),
-    (r"(phone|cell|mobile)( is| was)? (dead|flat|out of battery)|(dead|flat) (phone|battery)", [['phone', 'phones', 'cell phone'], ['charge', 'charging', 'charger', 'power bank']]),
-    (r"(water|tap) (is )?(off|not working|stopped)|no (running )?water", ['water']),
-    (r"toilet (is )?(not working|won'?t flush|broken)|can'?t flush", ['latrine', 'toilet', 'excreta']),
-    (r"heart attack", ['heart attack', 'chest pain']),
-    (r"(passed|blacked) out|fainted", ['unconscious', 'fainting', 'unresponsive']),
-    (r"food (went|gone|is) bad|spoiled food", ['spoilage', 'food safety']),
-    (r"can'?t breathe|not breathing|stopped breathing", ['breathing', 'resuscitation', 'airway']),
+    (re.compile(r"power (cut|outage|failure)|no (power|electricity)|lights? (are )?out|blackout"), ['outage', 'blackout', 'power outage']),
+    (re.compile(r"(phone|cell|mobile)( is| was)? (dead|flat|out of battery)|(dead|flat) (phone|battery)"), [['phone', 'phones', 'cell phone'], ['charge', 'charging', 'charger', 'power bank']]),
+    (re.compile(r"(water|tap) (is )?(off|not working|stopped)|no (running )?water"), ['water']),
+    (re.compile(r"toilet (is )?(not working|won'?t flush|broken)|can'?t flush"), ['latrine', 'toilet', 'excreta']),
+    (re.compile(r"heart attack"), ['heart attack', 'chest pain']),
+    (re.compile(r"(passed|blacked) out|fainted"), ['unconscious', 'fainting', 'unresponsive']),
+    (re.compile(r"food (went|gone|is) bad|spoiled food"), ['spoilage', 'food safety']),
+    (re.compile(r"can'?t breathe|not breathing|stopped breathing"), ['breathing', 'resuscitation', 'airway']),
 ]
 
 
@@ -319,9 +326,9 @@ def query_groups(q):
     q = q.lower().replace('\u2019', "'")
     phrase_groups = []
     for rx, g in PHRASES:
-        if re.search(rx, q):
+        if rx.search(q):
             phrase_groups += g if isinstance(g[0], list) else [g]
-            q = re.sub(rx, ' ', q)
+            q = rx.sub(' ', q)
     words = [w.lower() for w in re.findall(r"[\w'-]+", q)]
     words = [w.strip("'") for w in words if w.strip("'")]
     content = [w for w in words if w not in STOP] or ([] if phrase_groups else words)
@@ -590,18 +597,18 @@ def related(doc_id='', path='', k=5):
 
 # ------------------------------------------------------------------ shelves ----
 SHELVES = [
-    ('health', 'Health & first aid', r'medic|first-aid|care|health|dent|mental|obstet|midwi|clinic|surg'),
-    ('water', 'Water & sanitation', r'water|rain|sanit|wash|hygien'),
-    ('food', 'Food: growing, keeping & cooking', r'agri|food|seed|crop|garden(?!-power)|livestock|dairy|ferment|bee|farm|soil|grow|irrigat|oil-crop|grain'),
-    ('safety', 'Disasters, safety & outdoors', r'survival|shelter|disaster|prepar|safety|hazard|wildfire|knot|weather|polar|defen|radiolog|rescue|fire'),
-    ('power', 'Power & energy', r'energy|power|solar|generator|offgrid|battery|inverter|charge-controller'),
-    ('comms', 'Radio, communication & navigation', r'communic|radio|navigation'),
-    ('repair', 'Tools, repair & equipment', r'engine|mower|tractor|vehicle|hvac|compressor|bicycle|aerial|backhoe|bearing|sharpen|weld|repair|equipment|seal|pump|snow|motorcycle|truck|car|marine|forklift|workshop|hand-tool'),
-    ('making', 'Making things & materials', r'manufact|craft|glass|ceram|textil|wood|paper|metal|materials|machin|leather|amate|lime|refractor|typeset|mill|mineral|production|raw-material'),
-    ('build', 'Building & infrastructure', r'civil|infrastructure|building'),
-    ('community', 'Community, teaching & recovery', r'communit|educat|teach|accessib|recover|accountab|organiz|continuity|inventory'),
-    ('science', 'Science, maths & engineering courses', r'math|physic|chemistr|biolog|astronom|earth|ecolog|science|engineer|control|metrolog|quality|thermo|electromag|circuit|microelec|comput|digital|space|aviation|aircraft|laborator|measurement'),
-    ('creators', 'Bushcraft & primitive-skills videos', r'^creator-'),
+    ('health', 'Health & first aid', re.compile(r'medic|first-aid|care|health|dent|mental|obstet|midwi|clinic|surg')),
+    ('water', 'Water & sanitation', re.compile(r'water|rain|sanit|wash|hygien')),
+    ('food', 'Food: growing, keeping & cooking', re.compile(r'agri|food|seed|crop|garden(?!-power)|livestock|dairy|ferment|bee|farm|soil|grow|irrigat|oil-crop|grain')),
+    ('safety', 'Disasters, safety & outdoors', re.compile(r'survival|shelter|disaster|prepar|safety|hazard|wildfire|knot|weather|polar|defen|radiolog|rescue|fire')),
+    ('power', 'Power & energy', re.compile(r'energy|power|solar|generator|offgrid|battery|inverter|charge-controller')),
+    ('comms', 'Radio, communication & navigation', re.compile(r'communic|radio|navigation')),
+    ('repair', 'Tools, repair & equipment', re.compile(r'engine|mower|tractor|vehicle|hvac|compressor|bicycle|aerial|backhoe|bearing|sharpen|weld|repair|equipment|seal|pump|snow|motorcycle|truck|car|marine|forklift|workshop|hand-tool')),
+    ('making', 'Making things & materials', re.compile(r'manufact|craft|glass|ceram|textil|wood|paper|metal|materials|machin|leather|amate|lime|refractor|typeset|mill|mineral|production|raw-material')),
+    ('build', 'Building & infrastructure', re.compile(r'civil|infrastructure|building')),
+    ('community', 'Community, teaching & recovery', re.compile(r'communit|educat|teach|accessib|recover|accountab|organiz|continuity|inventory')),
+    ('science', 'Science, maths & engineering courses', re.compile(r'math|physic|chemistr|biolog|astronom|earth|ecolog|science|engineer|control|metrolog|quality|thermo|electromag|circuit|microelec|comput|digital|space|aviation|aircraft|laborator|measurement')),
+    ('creators', 'Bushcraft & primitive-skills videos', re.compile(r'^creator-')),
 ]
 
 
@@ -610,7 +617,7 @@ def shelf_of(r):
     if c.startswith('creator-'):
         return 'creators'
     for sid, _, rx in SHELVES:
-        if sid != 'creators' and re.search(rx, c):
+        if sid != 'creators' and rx.search(c):
             return sid
     return 'other'
 
@@ -620,20 +627,22 @@ def shelves():
     for r in catalog()['by_id'].values():
         if r['kind'] in ('metadata', 'transcript', 'zim'):
             continue
-        counts.setdefault(shelf_of(r), {'read': 0, 'video': 0})
-        counts[shelf_of(r)]['video' if r['kind'] == 'video' else 'read'] += 1
+        sid = shelf_of(r)
+        bucket = counts.setdefault(sid, {'read': 0, 'video': 0})
+        bucket['video' if r['kind'] == 'video' else 'read'] += 1
     return [{'id': s, 'title': t, **counts.get(s, {'read': 0, 'video': 0})} for s, t, _ in SHELVES] + \
         [{'id': 'other', 'title': 'Other references', **counts.get('other', {'read': 0, 'video': 0})}]
 
 
 def shelf(sid):
-    rs = [r for r in catalog()['by_id'].values() if r['kind'] not in ('metadata', 'transcript', 'zim') and shelf_of(r) == sid]
+    cat = catalog()
+    rs = [r for r in cat['by_id'].values() if r['kind'] not in ('metadata', 'transcript', 'zim') and shelf_of(r) == sid]
     rs.sort(key=lambda r: (-trust(r)[1], r.get('collection', ''), r['title']))
     # grouped by collection, so a 300-chapter manual is one entry: the window shows a few and offers the rest
     groups = {}
     for r in rs:
         groups.setdefault(r.get('collection') or 'Other', []).append(r)
-    return {'collections': [{'collection': c, 'count': len(v), 'items': [public(x) for x in v]} for c, v in groups.items()]}
+    return {'collections': [{'collection': c, 'count': len(v), 'items': [public(x, cat) for x in v]} for c, v in groups.items()]}
 
 
 # ------------------------------------------------------------------ videos ----
@@ -651,61 +660,65 @@ VROWS = [  # (id, title, exact catalog categories) — practical first, hobby ch
     ('primitive', 'Primitive Technology', 'creator-primitive-technology'),
     ('courses', 'Courses, lectures & more', ''),
 ]
+_VROW_BY_CAT = {c: vid for vid, _, cats in VROWS for c in cats.split()}
 NEWEST_FIRST = {'coalcracker', 'corporals', 'canterbury', 'primitive'}   # one channel each: its videos by date, not A–Z
 
 
 def vrow_of(r):
-    c = r.get('category', '')
-    for vid, _, cats in VROWS:
-        if c in cats.split():
-            return vid
-    return 'courses'
+    return _VROW_BY_CAT.get(r.get('category', ''), 'courses')
 
 
-def vcard(r):
-    p = public(r)
+def vcard(r, cat=None):
+    p = public(r, cat)
     return {k: p.get(k) for k in ('id', 'title', 'publisher', 'duration', 'thumb')}
 
 
-def vsort(r):
+def vsort(r, cat=None):
+    cat = cat or catalog()
     t = trust(r)[1]
-    return (-t, not catalog()['video_tx'].get(r['path']) and not r.get('captions'), not catalog()['thumbs'].get(r['path']), r['title'])
+    return (-t, not cat['video_tx'].get(r['path']) and not r.get('captions'), not cat['thumbs'].get(r['path']), r['title'])
 
 
-def guide_videos():
+def guide_videos(cat=None):
+    cat = cat or catalog()
+    by_id = cat['by_id']
     out, seen = [], set()
     for t in topics():
         items = [i for c in t.get('choices', []) for i in c.get('read', [])] + t.get('learn', []) + t.get('prepare', []) + \
             [i for st in t.get('route', []) for i in st.get('read', [])]
         for i in items:
-            r = catalog()['by_id'].get(i.get('doc') or '')
+            r = by_id.get(i.get('doc') or '')
             if r and r['kind'] == 'video' and r['id'] not in seen:
                 seen.add(r['id'])
-                out.append(vcard(r))
+                out.append(vcard(r, cat))
     return out
 
 
 def videos_home():
+    cat = catalog()
     rows = {}
-    for r in catalog()['by_id'].values():
+    for r in cat['by_id'].values():
         if r['kind'] == 'video':
             rows.setdefault(vrow_of(r), []).append(r)
-    picked = guide_videos()
+    picked = guide_videos(cat)
     res = [{'title': 'Picked for the guides', 'count': len(picked), 'items': picked}]
+    key = lambda r: vsort(r, cat)
     for vid, title, _ in VROWS:
-        rs = sorted(rows.get(vid, []), key=vsort)
+        rs = sorted(rows.get(vid, []), key=key)
         if vid in NEWEST_FIRST:
             rs.sort(key=lambda r: r.get('upload_date') or '', reverse=True)
         if rs:
-            res.append({'title': title, 'count': len(rs), 'items': [vcard(r) for r in rs]})
+            res.append({'title': title, 'count': len(rs), 'items': [vcard(r, cat) for r in rs]})
     return res
 
 
 def videos_search(q):
+    cat = catalog()
     words = q.lower().split()
-    rs = sorted((r for r in catalog()['by_id'].values()
-                 if r['kind'] == 'video' and all(w in (r['title'] + ' ' + r.get('publisher', '')).lower() for w in words)), key=vsort)
-    return {'total': len(rs), 'items': [vcard(r) for r in rs]}
+    rs = sorted((r for r in cat['by_id'].values()
+                 if r['kind'] == 'video' and all(w in (r['title'] + ' ' + r.get('publisher', '')).lower() for w in words)),
+                key=lambda r: vsort(r, cat))
+    return {'total': len(rs), 'items': [vcard(r, cat) for r in rs]}
 
 
 # ------------------------------------------------------------- pages/text ----
@@ -806,28 +819,24 @@ def dedupe_named(rows):
     return out
 
 
-def near(lat, lon, classes, limit=8):
-    """The nearest points of each kind, nearest first by distance on the ground. The search reaches out in steps, each
-    twice as far, and stops once `limit` points lie within the distance read: none nearer can have been missed. Every
-    point out to map_pois.FULL_KM; beyond it, out to NEAR_KM, the larger ones the map shows at a coarser zoom."""
+def _near_in(regions, lat, lon, classes, limit=8):
     limit = max(1, min(limit, 50))
     out = []
-    with map_pois.Regions(GEO, classes) as regions:
-        for cls in classes:
-            found, km, read = {}, NEAR_KM / 64, 0.0
-            while True:
-                for c, name, x, y in regions.box(lat, lon, cls, km, read):   # only the ring this step adds
-                    found[(name, round(x, 5), round(y, 5))] = (c, name, x, y)
-                within = []
-                for c, name, x, y in found.values():
-                    dist, brg = haversine(lat, lon, y, x)
-                    if dist <= km:
-                        within.append({'cls': c, 'label': HELP.get(c, c), 'name': name, 'lat': y, 'lon': x, 'km': dist, 'dir': brg})
-                within = dedupe_named(sorted(within, key=lambda p: p['km']))
-                if len(within) >= limit or km >= NEAR_KM:
-                    break
-                read, km = km, km * 2
-            out += within
+    for cls in classes:
+        found, km, read = {}, NEAR_KM / 64, 0.0
+        while True:
+            for c, name, x, y in regions.box(lat, lon, cls, km, read):   # only the ring this step adds
+                found[(name, round(x, 5), round(y, 5))] = (c, name, x, y)
+            within = []
+            for c, name, x, y in found.values():
+                dist, brg = haversine(lat, lon, y, x)
+                if dist <= km:
+                    within.append({'cls': c, 'label': HELP.get(c, c), 'name': name, 'lat': y, 'lon': x, 'km': dist, 'dir': brg})
+            within = dedupe_named(sorted(within, key=lambda p: p['km']))
+            if len(within) >= limit or km >= NEAR_KM:
+                break
+            read, km = km, km * 2
+        out += within
     out = dedupe_named(sorted(out, key=lambda p: p['km']))
     per, res = {}, []
     for p in out:
@@ -835,6 +844,14 @@ def near(lat, lon, classes, limit=8):
             per[p['cls']] = per.get(p['cls'], 0) + 1
             res.append({**p, 'km': round(p['km'], 2)})
     return res
+
+
+def near(lat, lon, classes, limit=8):
+    """The nearest points of each kind, nearest first by distance on the ground. The search reaches out in steps, each
+    twice as far, and stops once `limit` points lie within the distance read: none nearer can have been missed. Every
+    point out to map_pois.FULL_KM; beyond it, out to NEAR_KM, the larger ones the map shows at a coarser zoom."""
+    with map_pois.Regions(GEO, classes) as regions:
+        return _near_in(regions, lat, lon, classes, limit)
 
 
 def covered(lat, lon):
@@ -856,8 +873,9 @@ def near_help(at, to=None):
     if to:
         km, d = haversine(*at, *to)
         return {'km': round(km, 2), 'dir': d}
-    if covered(*at):
-        return {'covered': True, 'points': near(*at, MAP_HELP, 5)}
+    with map_pois.Regions(GEO, MAP_HELP) as regions:
+        if regions.covers(*at):
+            return {'covered': True, 'points': _near_in(regions, *at, MAP_HELP, 5)}
     town = None
     if WORLD_PLACEDB.exists():
         with contextlib.closing(sqlite3.connect(ro_uri(WORLD_PLACEDB), uri=True)) as db:
@@ -969,15 +987,16 @@ def _places(db, q, limit):
         if len(ws) == len(words):
             full = bool(found)
     ql = _fold(q)
+    ql_words = set(ql.split())
     # The largest places (countries, regions, capitals, cities over a million: rank 0-1) with the query's words as they
     # are, not in their name or around it: in their other names. "Bombay" is Mumbai before it is a village called Bombay.
-    big = ','.join(str(r[0][0]) for r in rows if r[0][6] <= 1)
+    big = ','.join(str(i) for i in dict.fromkeys(r[0][0] for r in rows if r[0][6] <= 1))
     known = {i for (i,) in db.execute(f'SELECT rowid FROM place_fts WHERE place_fts MATCH ? AND rowid IN ({big})', (phrase,))} if big else set()
 
     def order(r):
         (row_id, name, _kind, detail, *_, rank, _src), loosened = r
         n = _fold(name)
-        known_as = row_id in known and not set(ql.split()) <= set(n.split()) | set(_fold(detail or '').split())
+        known_as = row_id in known and not ql_words <= set(n.split()) | set(_fold(detail or '').split())
         # First the places the query names, alone or with their region or country after it ("Lyon, France"), and those
         # largest ones it names another way; among them the larger first (rank, then id: the gazetteer lists places
         # largest first), and of one rank a name that starts with the query.
