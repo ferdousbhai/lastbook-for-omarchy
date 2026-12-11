@@ -184,7 +184,7 @@ Rectangle {
       Layout.leftMargin: Style.space(22)
       Layout.rightMargin: Style.space(22)
       spacing: Style.space(10)
-      Label { text: "󰺄"; color: card.accent; font.pixelSize: Style.font.heading }
+      Label { text: "󱓷"; color: card.accent; font.pixelSize: Style.font.heading }
       Label { text: "Lastbook"; font.pixelSize: Style.font.heading; font.weight: Font.DemiBold }
       Label { text: strings.t("header.subtitle"); color: card.dim(0.45); Layout.fillWidth: true; elide: Text.ElideRight }
     }

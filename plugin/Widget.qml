@@ -19,7 +19,7 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰺄"
+    text: "󱓷"
     tooltipText: strings.t("widget.tooltip")
     onPressed: function(mouseButton) {
       // The panel is the shell's panel loader's, not this widget's: one panel serves every monitor's bar, and a
