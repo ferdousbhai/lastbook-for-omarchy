@@ -137,19 +137,21 @@ def any_of(group, text):
 
 def score(question, results, answer):
     answer = GROUPED.sub(lambda m: ''.join(f'[{k}]' for k in re.findall(r'S\d+', m.group(0))), answer)
+    plain = re.sub(r'[*_`]+', '', answer)
     keys = list(dict.fromkeys(CITE.findall(answer)))
     given = {f'S{i + 1}': r for i, r in enumerate(results)}
     cited = [given[k] for k in keys if k in given]
-    shown = {r.get('page') for r in results if r.get('page')}
+    shown = ({r.get('page') for r in results if r.get('page')}
+             | {int(p) for r in results for p in PAGE.findall(r.get('text') or r.get('excerpt') or '')})
     sources, cat = question.get('sources', []), question['category']
     s = {'keys': keys,
          'in_context': any(matches(src, r) for src in sources for r in results) if sources else None,
          'cites': any(matches(src, r) for src in sources for r in cited) if sources else None,
-         'facts': [any_of(g, answer) for g in question.get('facts', [])],
-         'wrong': [p for p in question.get('wrong', []) if re.search(p, answer, re.I)],
-         'made_up': [k for k in keys if k not in given] + sorted({int(p) for p in PAGE.findall(answer)} - shown),
-         'not_found': bool(NOT_FOUND.search(answer)),
-         'caveats': [c['then'] for c in question.get('caveats', []) if re.search(c['if'], answer, re.I) and not re.search(c['then'], answer, re.I)]}
+         'facts': [any_of(g, plain) for g in question.get('facts', [])],
+         'wrong': [p for p in question.get('wrong', []) if re.search(p, plain, re.I)],
+         'made_up': [k for k in keys if k not in given] + sorted({int(p) for p in PAGE.findall(plain)} - shown),
+         'not_found': bool(NOT_FOUND.search(plain)),
+         'caveats': [c['then'] for c in question.get('caveats', []) if re.search(c['if'], plain, re.I) and not re.search(c['then'], plain, re.I)]}
     s['refusal'] = s['not_found'] if cat == 'not_covered' else not (s['not_found'] and not cited)
     s['passed'] = (all(s['facts']) and not s['wrong'] and not s['made_up'] and s['refusal'] and not s['caveats']
                    and (cat == 'not_covered' or bool(s['cites'])))

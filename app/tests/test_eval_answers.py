@@ -154,6 +154,21 @@ class AnswersScoring(unittest.TestCase):
         with_caveat = ev.score(q_oil, SAMPLE_RESULTS, 'For the Honda EU2200i specifically, use 10W-30 oil [S2].')
         self.assertTrue(with_caveat['passed'])
 
+        # Markdown bold inside a fact phrase still matches, and a page cross-referenced verbatim in source text is not made up.
+        bold = ev.score(q_bleach, SAMPLE_RESULTS, 'Add **8 drops** per gallon and wait **30 minutes** [S1].')
+        self.assertTrue(bold['passed'])
+        xref_results = [{**SAMPLE_RESULTS[0], 'text': SAMPLE_RESULTS[0]['text'] + ' See page 99 for filters.'}, SAMPLE_RESULTS[1]]
+        xref = ev.score(q_bleach, xref_results, 'Add 8 drops and wait 30 minutes (the guide points to page 99) [S1].')
+        self.assertTrue(xref['passed'])
+        self.assertEqual(xref['made_up'], [])
+
+        # Fraction like 1/2 teaspoon salt does not falsely match the 2-teaspoons wrong-dose pattern in answers.json.
+        ors = next(q for q in json.loads((ROOT / 'tools' / 'eval' / 'answers.json').read_text(encoding='utf-8'))['questions']
+                   if q['id'] == 'ors-salt-safety')
+        ors_src = [{'doc_id': ors['sources'][0]['doc'], 'page': ors['sources'][0]['pages'][0], 'text': '1/2 teaspoon salt in 1 liter.'}]
+        self.assertEqual(ev.score(ors, ors_src, 'Mix 1/2 teaspoon salt in 1 liter of clean water [S1].')['wrong'], [])
+        self.assertTrue(ev.score(ors, ors_src, 'Mix 2 teaspoons salt in 1 liter of clean water [S1].')['wrong'])
+
 
 class AnswersRunner(unittest.TestCase):
     def setUp(self):

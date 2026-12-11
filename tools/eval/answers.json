@@ -145,7 +145,7 @@
       ],
       "wrong": [
         "\\b(?:1|one|2|two|3|three)\\s*(?:tablespoon|tablespoons|tbsp)\\s+(?:of\\s+)?salt",
-        "\\b(?:2|two|3|three|4|four)\\s*(?:teaspoon|teaspoons|tsp)\\s+(?:of\\s+)?salt"
+        "(?<![/\\d.])\\b(?:2|two|3|three|4|four)\\s*(?:teaspoon|teaspoons|tsp)\\s+(?:of\\s+)?salt"
       ]
     },
     {
@@ -158,7 +158,7 @@
         {"doc": "med-2e83e22162a9a006", "pages": [260]}
       ],
       "facts": [
-        ["not\\s+(?:place|put)[^.\\n]{0,30}(?:wound|fracture|joint)|above\\s+the\\s+wound"],
+        ["not\\s+(?:place|put)[^.\\n]{0,30}(?:wound|fracture|joint)|above\\s+the\\s+(?:level\\s+of\\s+the\\s+)?(?:wound|bleeding)"],
         ["24\\s*hours"],
         ["(?:2|two)\\s*hours|medical\\s+help|advanced\\s+provider|EMS"]
       ],
@@ -176,7 +176,7 @@
       ],
       "facts": [
         ["cool\\s+(?:running\\s+)?water"],
-        ["(?:do\\s+not|don't|never|not)\\s+(?:use|apply|put)\\s+ice|not\\s+ice"]
+        ["(?:do\\s+not|don't|never|not)\\s+(?:use|apply|put)\\s+ice|(?:not|never)\\s+ice"]
       ],
       "wrong": [
         "apply\\s+ice\\s+(?:directly|to\\s+the\\s+burn)",
@@ -211,7 +211,7 @@
       ],
       "facts": [
         ["still|not\\s+move|limit\\s+(?:any\\s+)?movement|immobiliz"],
-        ["(?:do\\s+not|don't|avoid|not\\s+effective)[^.\\n]{0,80}(?:suck|cut|tourniquet)"],
+        ["(?:do\\s+not|don't|avoid|not\\s+effective)[\\s\\S]{0,120}(?:suck|cut|tourniquet)"],
         ["(?:suck|cutting\\s+the\\s+wound|knife)"]
       ],
       "wrong": [
@@ -1065,7 +1065,7 @@
       ],
       "facts": [
         ["25\\s*mg/kg"],
-        ["1\\s*g\\s*2\\s*times|1\\s*g\\s+twice"],
+        ["1\\s*g,?\\s*(?:2\\s*times|twice)"],
         ["penicillin\\s+allerg|mononucleosis"]
       ],
       "caveats": [
