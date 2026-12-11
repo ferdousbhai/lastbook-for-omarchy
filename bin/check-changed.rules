@@ -46,6 +46,8 @@ packaging/systemd/*                       engine         # test_index_build.py r
 packaging/linux/lastbook.desktop          window         # main.rs's test reads its name, icon and command
 tools/validate_topics.py                  engine         # test_validate_topics.py runs it
 tools/make_region_list.py                 engine         # test_maps.py imports it
+tools/eval/answers.py                     engine         # test_eval_answers.py imports it
+tools/eval/answers.json                   engine         # test_eval_answers.py validates it
 
 # What the build and the check themselves are made of. The PKGBUILD pins the two wheels bin/test-deps unpacks for
 # both groups, and both read it; VERSION is native/Cargo.toml's, which bin/test checks first.

@@ -44,6 +44,8 @@ packaging/systemd/default.target.d/lastbook-index.conf  => engine
 packaging/linux/lastbook.desktop                        => window
 tools/validate_topics.py                                => engine
 tools/make_region_list.py                               => engine
+tools/eval/answers.py                                   => engine
+tools/eval/answers.json                                 => engine
 
 # What the build and the check are made of. A release's commit is the first three.
 VERSION                                                 => everything
