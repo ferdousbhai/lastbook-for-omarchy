@@ -1,8 +1,9 @@
-Lastbook for Omarchy v1.5.3 lets Ghost show what a `lastbook` command found as cards under its answer.
+Lastbook for Omarchy v1.5.4 speeds up the desktop app, search engine, and map rendering, updates core packaging dependencies, and polishes the bar plugin.
 
-- A command says what it showed, where it is asked. Where the `GHOST_SOURCES` environment variable names a file, `lastbook search`, `read`, `page`, `transcript`, `place`, `guides` and `guide` add a line to that file for each page, article, video, place or guide they showed (the first 50 of an answer): its title, where it is from, its first words, and an ID that `lastbook open` takes. Ghost draws these as cards under its answer.
-- Nothing is written where the variable is not set, and what a command prints is the same either way.
-- Nothing else changes in the window, the engine or the shell plugin. The installer is the same file as in v1.5.2, so the install command still names that release.
+- Faster window and map: flat MVT tile buffers, cached ancestor tiles during zoom (no blank-water flashes), async video thumbnails with a bounded texture cache, speculative next-page PDF prefetching, off-thread text folding, cached catalog/shelf/WebKit state, and typed engine IPC.
+- Faster search and encyclopedias: deferred FTS5 snippets, overlapped Recall embedding with FTS5 and encyclopedia lead prep, blocked float16 semantic scoring, streaming encyclopedia HTML parsing, faster map POI and region lookups, and lazy Python imports.
+- Shell plugin: shows an open book on the bar matching the app icon, tightens search debounce, and flushes pending queries immediately on Enter. Update the plugin with `omarchy plugin update ferdousbhai.lastbook`.
+- Fixes and packaging: logic, safety, and concurrency bug fixes with regression tests; updated to `libzim` 4.1.0, `pypdfium2` 5.15.2, and `omui` 0.7.1; dropped the Python 3.14-only version pin so the package stays compatible across Python upgrades; trimmed Rust dependencies, docs, and agent skill. The installer is the same file as in v1.5.2, so the install command still names that release.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
