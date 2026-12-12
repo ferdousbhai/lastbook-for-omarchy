@@ -16,8 +16,8 @@ use std::{
     },
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Minimal async MPSC/MPMC unbounded channel built on std so worker threads can wake the GLib main loop without
 /// pulling an external async channel stack.
@@ -140,6 +140,26 @@ pub mod chan {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct EngineLine {
+    id: Option<u64>,
+    head: Option<u16>,
+    #[serde(rename = "type")]
+    ctype: Option<String>,
+    chunk: Option<String>,
+    b64: Option<String>,
+    end: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct RequestLine<'a> {
+    id: u64,
+    method: &'a str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -314,21 +334,28 @@ impl Engine {
         std::thread::Builder::new()
             .name("engine-read".into())
             .spawn(move || {
-                for line in out.lines() {
-                    let Ok(line) = line else { break };
-                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                    let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-                        let _ = notice_tx.send(msg);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = out.read_line(&mut line) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    let Ok(msg) = serde_json::from_str::<EngineLine>(&line) else { continue };
+                    let Some(id) = msg.id else {
+                        if let Ok(notice) = serde_json::from_str::<Value>(&line) {
+                            let _ = notice_tx.send(notice);
+                        }
                         continue;
                     };
-                    let piece = if let Some(s) = msg.get("head").and_then(Value::as_u64) {
-                        Piece::Head(s as u16, msg.get("type").and_then(Value::as_str).unwrap_or_default().to_owned())
-                    } else if let Some(c) = msg.get("chunk").and_then(Value::as_str) {
-                        Piece::Bytes(c.as_bytes().to_vec())
-                    } else if let Some(b) = msg.get("b64").and_then(Value::as_str) {
-                        Piece::Bytes(gtk::glib::base64_decode(b))
-                    } else if let Some(ok) = msg.get("end") {
-                        Piece::End(ok.as_bool() == Some(true))
+                    let piece = if let Some(s) = msg.head {
+                        Piece::Head(s, msg.ctype.unwrap_or_default())
+                    } else if let Some(c) = msg.chunk {
+                        Piece::Bytes(c.into_bytes())
+                    } else if let Some(b) = msg.b64 {
+                        Piece::Bytes(gtk::glib::base64_decode(&b))
+                    } else if let Some(ok) = msg.end {
+                        Piece::End(ok)
                     } else {
                         continue;
                     };
@@ -353,12 +380,9 @@ impl Engine {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = chan::unbounded();
         self.waiters.lock().unwrap().insert(id, tx);
-        let mut req = json!({"id": id, "method": method, "path": path});
-        if let Some(b) = body {
-            req["body"] = b.clone();
-        }
-        let line = req.to_string() + "\n";
-        let wrote = self.stdin.lock().unwrap().as_mut().is_some_and(|s| s.write_all(line.as_bytes()).is_ok());
+        let mut buf = serde_json::to_vec(&RequestLine { id, method, path, body }).unwrap_or_default();
+        buf.push(b'\n');
+        let wrote = self.stdin.lock().unwrap().as_mut().is_some_and(|s| s.write_all(&buf).is_ok());
         if !wrote
             && let Some(tx) = self.waiters.lock().unwrap().remove(&id)
         {
@@ -404,7 +428,13 @@ impl Engine {
         while let Ok(piece) = rx.recv().await {
             match piece {
                 Piece::Head(s, t) => (status, ctype) = (s, t),
-                Piece::Bytes(b) => bytes.extend_from_slice(&b),
+                Piece::Bytes(b) => {
+                    if bytes.is_empty() {
+                        bytes = b;
+                    } else {
+                        bytes.extend_from_slice(&b);
+                    }
+                }
                 Piece::End(ok) => {
                     if !ok {
                         status = 0;
@@ -471,6 +501,8 @@ pub fn query(path: &str, params: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// A stand-in engine: a shell that says `lines` and then reads until its input closes, as the engine does.

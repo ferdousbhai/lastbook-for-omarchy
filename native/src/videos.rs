@@ -6,10 +6,12 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
     rc::{Rc, Weak},
 };
 
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use omui::{clear, tr};
 use serde_json::Value;
 
@@ -38,25 +40,49 @@ pub struct Videos {
     unplayable: RefCell<Option<(String, String)>>,
     /// Counter that discards stale rail/search responses when the query changes rapidly.
     list_req: Cell<u64>,
+    /// Decoded 16:9 thumbnail paintables kept across searches and repeated guide cards.
+    thumb_cache: RefCell<HashMap<String, gdk::Paintable>>,
+    thumb_order: RefCell<VecDeque<String>>,
+    /// Thumbnails waiting to decode off the main thread, and how many workers are decoding now.
+    thumb_queue: RefCell<VecDeque<(u64, String, PathBuf, gtk::Picture)>>,
+    thumb_active: Cell<usize>,
 }
 
-/// A thumbnail from the library folder as a 16:9 tile, or None if it can't be read. The grid lays cards out by the
+const THUMB_CACHE_MAX: usize = 256;
+const THUMB_WORKERS: usize = 4;
+
+struct DecodedThumb {
+    width: i32,
+    height: i32,
+    stride: usize,
+    has_alpha: bool,
+    bytes: glib::Bytes,
+}
+
+/// Decodes and scales a thumbnail file off the main thread into raw pixel bytes.
+fn decode_thumb(file: &std::path::Path) -> Option<DecodedThumb> {
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(file, 2 * CARD_WIDTH, -1, true).ok()?;
+    let (width, height, stride) = (pixbuf.width(), pixbuf.height(), usize::try_from(pixbuf.rowstride()).ok()?);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(DecodedThumb { width, height, stride, has_alpha: pixbuf.has_alpha(), bytes: pixbuf.read_pixel_bytes() })
+}
+
+/// Wraps decoded thumbnail bytes as a 16:9 clipped paintable on the main thread. The grid lays cards out by the
 /// picture's own size, and the files are up to 1280 pixels wide in several shapes: that gave two stretched, cropped
 /// cards a row. So every tile is CARD_WIDTH across and 16:9, the picture filling it (cut evenly at the edges where its
 /// shape differs), drawn from enough pixels to stay sharp on a 2x screen.
-fn texture(app: &App, rel: &str) -> Option<gdk::Paintable> {
-    if rel.is_empty() {
-        return None;
-    }
-    let file = crate::reader::library_file(&app.engine.ready.library, rel)?;   // a record names a file inside the library only
-    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(file, 2 * CARD_WIDTH, -1, true).ok()?;
+fn to_tile(d: DecodedThumb) -> Option<gdk::Paintable> {
+    let format = if d.has_alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+    let tex = gdk::MemoryTexture::new(d.width, d.height, format, &d.bytes, d.stride);
     let (w, h) = (CARD_WIDTH as f32, CARD_WIDTH as f32 * 9.0 / 16.0);
-    let scale = (w / pixbuf.width().max(1) as f32).max(h / pixbuf.height().max(1) as f32);
-    let (pw, ph) = (pixbuf.width() as f32 * scale, pixbuf.height() as f32 * scale);
+    let scale = (w / d.width.max(1) as f32).max(h / d.height.max(1) as f32);
+    let (pw, ph) = (d.width as f32 * scale, d.height as f32 * scale);
     let tile = gtk::graphene::Rect::new(0.0, 0.0, w, h);
     let snapshot = gtk::Snapshot::new();
     snapshot.push_clip(&tile);
-    snapshot.append_texture(&gdk::Texture::for_pixbuf(&pixbuf), &gtk::graphene::Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph));
+    snapshot.append_texture(&tex, &gtk::graphene::Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph));
     snapshot.pop();
     snapshot.to_paintable(Some(&gtk::graphene::Size::new(w, h)))
 }
@@ -133,6 +159,10 @@ impl Videos {
             loaded: Cell::new(false),
             unplayable: RefCell::new(None),
             list_req: Cell::new(0),
+            thumb_cache: RefCell::new(HashMap::new()),
+            thumb_order: RefCell::new(VecDeque::new()),
+            thumb_queue: RefCell::new(VecDeque::new()),
+            thumb_active: Cell::new(0),
         });
         let me = Rc::downgrade(&v);
         v.entry.connect_activate(move |e| {
@@ -176,6 +206,7 @@ impl Videos {
         let Some(app) = self.app.upgrade() else { return };
         let req = self.list_req.get().wrapping_add(1);
         self.list_req.set(req);
+        self.thumb_queue.borrow_mut().clear();
         let engine = app.engine.clone();
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -214,6 +245,7 @@ impl Videos {
         }
         let req = self.list_req.get().wrapping_add(1);
         self.list_req.set(req);
+        self.thumb_queue.borrow_mut().clear();
         let (engine, q) = (app.engine.clone(), q.to_owned());
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -249,8 +281,10 @@ impl Videos {
         });
     }
 
-    fn fill(&self, grid: &gtk::FlowBox, items: &[Value]) {
+    fn fill(self: &Rc<Self>, grid: &gtk::FlowBox, items: &[Value]) {
         let Some(app) = self.app.upgrade() else { return };
+        let req = self.list_req.get();
+        let mut queued = false;
         for it in items {
             let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
             card.add_css_class("video-card");
@@ -268,8 +302,14 @@ impl Videos {
             card.set_halign(gtk::Align::Start);            // as wide as its tile: the title wraps under the picture
             card.set_valign(gtk::Align::Start);
             pic.add_css_class("video-thumb");
-            if let Some(tex) = texture(&app, it["thumb"].as_str().unwrap_or_default()) {
-                pic.set_paintable(Some(&tex));
+            let rel = it["thumb"].as_str().unwrap_or_default();
+            if !rel.is_empty() {
+                if let Some(tex) = self.thumb_cache.borrow().get(rel).cloned() {
+                    pic.set_paintable(Some(&tex));
+                } else if let Some(file) = crate::reader::library_file(&app.engine.ready.library, rel) {
+                    self.thumb_queue.borrow_mut().push_back((req, rel.to_owned(), file, pic.clone()));
+                    queued = true;
+                }
             }
             overlay.set_child(Some(&pic));
             if let Some(d) = it["duration"].as_f64() {
@@ -299,6 +339,53 @@ impl Videos {
             activate(&card, self.app.clone(), Some(Route::Watch { video: it["id"].as_str().unwrap_or_default().to_owned(), t: -1.0 }));
             grid.insert(&card, -1);
         }
+        if queued {
+            self.pump_thumbs();
+        }
+    }
+
+    fn pump_thumbs(self: &Rc<Self>) {
+        while self.thumb_active.get() < THUMB_WORKERS {
+            let next = loop {
+                let Some(item) = self.thumb_queue.borrow_mut().pop_front() else {
+                    return;
+                };
+                if item.0 != self.list_req.get() {
+                    continue;
+                }
+                if let Some(tex) = self.thumb_cache.borrow().get(&item.1).cloned() {
+                    item.3.set_paintable(Some(&tex));
+                    continue;
+                }
+                break item;
+            };
+            self.thumb_active.set(self.thumb_active.get() + 1);
+            let (req, rel, file, pic) = next;
+            let me = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                let decoded = gio::spawn_blocking(move || decode_thumb(&file)).await.ok().flatten();
+                let Some(me) = me.upgrade() else { return };
+                me.thumb_active.set(me.thumb_active.get().saturating_sub(1));
+                if let Some(tex) = decoded.and_then(to_tile) {
+                    let mut cache = me.thumb_cache.borrow_mut();
+                    if !cache.contains_key(&rel) {
+                        cache.insert(rel.clone(), tex.clone());
+                        let mut order = me.thumb_order.borrow_mut();
+                        order.push_back(rel);
+                        while order.len() > THUMB_CACHE_MAX {
+                            if let Some(old) = order.pop_front() {
+                                cache.remove(&old);
+                            }
+                        }
+                    }
+                    drop(cache);
+                    if me.list_req.get() == req {
+                        pic.set_paintable(Some(&tex));
+                    }
+                }
+                me.pump_thumbs();
+            });
+        }
     }
 
     /// Opens video `id` at `t` seconds; a negative `t` is no moment in particular (its card, a document that is a video).
@@ -323,7 +410,13 @@ impl Videos {
         let (engine, id) = (app.engine.clone(), id.to_owned());
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let rec = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&id))).await;
+            let enc_id = crate::engine::percent_encode(&id);
+            // Fetch metadata and transcript in parallel so cues appear right after playback starts.
+            let (e1, e2) = (engine.clone(), engine.clone());
+            let (doc_p, tx_p) = (format!("/api/doc/{enc_id}"), format!("/api/transcript/{enc_id}"));
+            let rec_fut = glib::spawn_future_local(async move { e1.get(&doc_p).await });
+            let tx_fut = glib::spawn_future_local(async move { e2.get(&tx_p).await });
+            let rec = rec_fut.await.expect("task");
             let Some(me) = me.upgrade() else { return };
             if me.current.borrow().as_deref() != Some(id.as_str()) {
                 return;   // another video was opened while this one was being looked up
@@ -384,7 +477,7 @@ impl Videos {
             me.meta.remove_css_class("error");
             me.unplayable.replace(None);
             me.video.set_media_stream(Some(&stream));
-            let tx = engine.get(&format!("/api/transcript/{}", crate::engine::percent_encode(&id))).await;
+            let tx = tx_fut.await.expect("task");
             if me.current.borrow().as_deref() != Some(id.as_str()) {
                 return;   // another video was opened while this one's transcript was read
             }

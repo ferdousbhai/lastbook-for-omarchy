@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use omui::{icon_button, icons::name, tr};
 use serde_json::Value;
 
@@ -98,18 +98,36 @@ pub(crate) fn library_file(library: &Path, path: &str) -> Option<PathBuf> {
 /// Text as find compares it: in lower case, every run of white space one space, so a phrase broken across lines in
 /// the extracted text is still found.
 fn folded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
     let mut space = false;
-    for c in s.chars() {
-        if c.is_whitespace() {
-            space = true;
-            continue;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            if matches!(b, b' ' | b'\t'..=b'\r') {
+                space = true;
+                continue;
+            }
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            let c = s[i..].chars().next().unwrap();
+            i += c.len_utf8();
+            if c.is_whitespace() {
+                space = true;
+                continue;
+            }
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.extend(c.to_lowercase());
         }
-        if space && !out.is_empty() {
-            out.push(' ');
-        }
-        space = false;
-        out.extend(c.to_lowercase());
     }
     out
 }
@@ -124,7 +142,8 @@ fn matches(pages: &[String], needle: &str) -> Vec<i32> {
 
 /// The match to show first: the first on the page on show or after it, else the first of all.
 fn first_from(hits: &[i32], page: i32) -> usize {
-    hits.iter().position(|&p| p >= page).unwrap_or(0)
+    let i = hits.partition_point(|&p| p < page);
+    if i < hits.len() { i } else { 0 }
 }
 
 /// A document's extracted text, as it is copied and as find reads it.
@@ -794,13 +813,21 @@ impl Reader {
         let (engine, me) = (app.engine.clone(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
             let answer = engine.get(&format!("/api/text/{}", crate::engine::percent_encode(&id))).await;
+            let ok = answer.is_ok();
+            let pages: Vec<String> = answer.ok().and_then(|v| v["pages"].as_array().map(|p| p.iter().map(|t| t.as_str().unwrap_or_default().to_owned()).collect())).unwrap_or_default();
+            // Fold extracted text off the main thread (a large manual can be several megabytes).
+            let (pages, folded_pages) = gio::spawn_blocking(move || {
+                let f: Vec<String> = pages.iter().map(|p| folded(p)).collect();
+                (pages, f)
+            })
+            .await
+            .unwrap_or_default();
             let Some(me) = me.upgrade() else { return };
             if me.doc.borrow().as_ref().map(|open| open.id.as_str()) != Some(id.as_str()) {
                 return;   // another document since
             }
-            let pages: Vec<String> = answer.as_ref().ok().and_then(|v| v["pages"].as_array().map(|p| p.iter().map(|t| t.as_str().unwrap_or_default().to_owned()).collect())).unwrap_or_default();
-            let text = Rc::new(Text { id, folded: pages.iter().map(|p| folded(p)).collect(), pages });
-            if answer.is_ok() {
+            let text = Rc::new(Text { id, folded: folded_pages, pages });
+            if ok {
                 me.text.replace(Some(text.clone()));   // a failed answer is asked for again next time
             }
             then(&me, &text);
@@ -838,10 +865,14 @@ impl Reader {
     }
 
     fn go_to_match(self: &Rc<Self>) {
-        let (at, hits) = (self.at.get(), self.hits.borrow().clone());
-        self.find.say(at, hits.len());
-        if hits[at] != self.page.get() {
-            self.go_to(hits[at]);
+        let at = self.at.get();
+        let (len, target) = {
+            let hits = self.hits.borrow();
+            (hits.len(), hits[at])
+        };
+        self.find.say(at, len);
+        if target != self.page.get() {
+            self.go_to(target);
         }
         self.mark(true);
     }
@@ -885,8 +916,10 @@ impl Reader {
         // The match on show, counted among this page's: the extracted text and PDFium's may count differently, so
         // it is marked only when PDFium found as many.
         let hits = self.hits.borrow();
-        let on_page = hits.iter().filter(|&&p| p == page).count();
-        let current = hits.get(self.at.get()).filter(|&&p| p == page).map(|_| self.at.get() - hits.iter().position(|&p| p == page).unwrap_or(0));
+        let start = hits.partition_point(|&p| p < page);
+        let end = start + hits[start..].partition_point(|&p| p <= page);
+        let on_page = end - start;
+        let current = (self.at.get() >= start && self.at.get() < end).then(|| self.at.get() - start);
         let mut marked = self.marked.borrow_mut();
         marked.current = current.filter(|_| on_page == marked.rects.len());
         if scroll
@@ -990,6 +1023,7 @@ impl Reader {
         let kept = self.kept.borrow_mut().get(&key);
         if let Some(tex) = kept {
             self.picture.set_paintable(Some(&tex));
+            self.prefetch_next(&key.0, page, key.2);
             return height;
         }
         // Meanwhile: the same page as it was drawn at another width, stretched, or blank paper; never another page.
@@ -1037,12 +1071,44 @@ impl Reader {
                     me.forget_drawing();
                     me.note.set_visible(false);
                     me.picture.set_paintable(Some(&tex));
+                    me.prefetch_next(&key.0, key.1, key.2);
                 }
                 // The drawer's own reason, when it could not start, names the system's error as the system gave it.
                 None => me.fail(&pdf::drawer_error().map(str::to_owned).unwrap_or_else(|| tr("This page could not be drawn."))),
             }
         });
         height
+    }
+
+    /// Speculatively renders the next page at lower priority into `kept`, so turning forward is instant.
+    fn prefetch_next(self: &Rc<Self>, file: &Path, page: i32, width: i32) {
+        let next = page + 1;
+        if next > self.pages() || self.page_size(next).is_none() {
+            return;
+        }
+        let key: PageKey = (file.to_owned(), next, width);
+        if self.kept.borrow().pages.iter().any(|(k, ..)| *k == key) || self.asked.borrow().contains(&key) {
+            return;
+        }
+        self.asked.borrow_mut().push(key.clone());
+        let answer = pdf::prefetch_later(&key.0, next - 1, width);
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let answer = answer.recv().await;
+            let Some(me) = me.upgrade() else { return };
+            me.asked.borrow_mut().retain(|k| *k != key);
+            if let Ok(Some(drawn)) = answer {
+                let bytes = drawn.bytes();
+                let tex = drawn.texture();
+                me.kept.borrow_mut().put(key.clone(), tex.clone(), bytes);
+                if me.waits_for(&key) {
+                    me.forget_drawing();
+                    me.note.set_visible(false);
+                    me.picture.set_paintable(Some(&tex));
+                    me.prefetch_next(&key.0, key.1, key.2);
+                }
+            }
+        });
     }
 }
 

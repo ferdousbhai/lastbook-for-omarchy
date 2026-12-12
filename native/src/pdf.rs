@@ -229,20 +229,25 @@ impl Pdfium {
         }
     }
 
-    /// The size of page `index` in points, if it has one to draw at.
-    fn size(&mut self, file: &Path, index: i32) -> Option<(f64, f64)> {
-        let doc = self.doc(file)?.doc;
+    /// The size of page `index` of an already-open document in points, if it has one to draw at.
+    fn size_of(&self, doc: Ptr, index: i32) -> Option<(f64, f64)> {
         let mut size = SizeF { width: 0.0, height: 0.0 };
         // SAFETY: an open document, and a size for PDFium to fill in.
         let known = unsafe { (self.api.FPDF_GetPageSizeByIndexF)(doc, index, &mut size) } != 0;
         (known && size.width > 0.0 && size.height > 0.0).then_some((f64::from(size.width), f64::from(size.height)))
     }
 
+    /// The size of page `index` in points, if it has one to draw at.
+    fn size(&mut self, file: &Path, index: i32) -> Option<(f64, f64)> {
+        let doc = self.doc(file)?.doc;
+        self.size_of(doc, index)
+    }
+
     fn sizes(&mut self, file: &Path) -> Option<Vec<Option<(f64, f64)>>> {
         let doc = self.doc(file)?.doc;
         // SAFETY: an open document.
         let pages = unsafe { (self.api.FPDF_GetPageCount)(doc) };
-        Some((0..pages).map(|i| self.size(file, i)).collect())
+        Some((0..pages).map(|i| self.size_of(doc, i)).collect())
     }
 
     fn draw(&mut self, file: &Path, index: i32, width: i32) -> Option<Drawn> {
@@ -352,30 +357,36 @@ impl Drawn {
     }
 }
 
-/// One thing to do next, where only the newest asked for matters: putting another in drops the one still waiting.
+/// One urgent job and one lower-priority prefetch job, where only the newest of each matters: an urgent job always
+/// runs before any prefetch, and putting another into a slot drops the one still waiting there.
 struct Latest<T> {
-    next: Mutex<Option<T>>,
+    slots: Mutex<(Option<T>, Option<T>)>,
     wake: Condvar,
 }
 
 impl<T> Latest<T> {
     const fn new() -> Self {
-        Self { next: Mutex::new(None), wake: Condvar::new() }
+        Self { slots: Mutex::new((None, None)), wake: Condvar::new() }
     }
 
     fn put(&self, job: T) {
-        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(job);
         self.wake.notify_one();
     }
 
-    /// Waits for the next one.
+    fn put_prefetch(&self, job: T) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(job);
+        self.wake.notify_one();
+    }
+
+    /// Waits for the next job, always taking an urgent one before a prefetch.
     fn take(&self) -> T {
-        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            match next.take() {
-                Some(job) => return job,
-                None => next = self.wake.wait(next).unwrap_or_else(|e| e.into_inner()),
+            if let Some(job) = slots.0.take().or_else(|| slots.1.take()) {
+                return job;
             }
+            slots = self.wake.wait(slots).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -401,7 +412,7 @@ impl Drawer {
         Self { name, jobs: Latest::new(), started: Once::new(), failed: OnceLock::new() }
     }
 
-    fn ask(&'static self, file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
+    fn ask(&'static self, file: &Path, index: i32, width: i32, prefetch: bool) -> crate::engine::chan::Receiver<Option<Drawn>> {
         let (answer, rx) = crate::engine::chan::unbounded();
         self.started.call_once(|| {
             let spawned = std::thread::Builder::new().name(self.name.into()).spawn(|| {
@@ -418,6 +429,7 @@ impl Drawer {
         let job = Job { file: file.to_owned(), index, width, answer };
         match self.failed.get() {
             Some(_) => refuse(job),
+            None if prefetch => self.jobs.put_prefetch(job),
             None => self.jobs.put(job),
         }
         rx
@@ -442,13 +454,18 @@ fn refuse(job: Job) {
 /// came before this page's turn: the reader shows one page, so only the newest asked for is drawn. A page already
 /// being drawn is finished first (PDFium cannot be stopped), and its answer is still sent.
 pub fn draw_later(file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
-    PAGES.ask(file, index, width)
+    PAGES.ask(file, index, width, false)
+}
+
+/// Speculatively draws the next page at lower priority than `draw_later`: never delays an urgent page turn.
+pub fn prefetch_later(file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
+    PAGES.ask(file, index, width, true)
 }
 
 /// The same for a thumbnail, on a thread of its own, answered as `draw_later` answers. Search asks for the next
 /// thumbnail once the one before has come, so none is dropped unless the results it was for are gone.
 pub fn thumb_later(file: &Path, index: i32, width: i32) -> crate::engine::chan::Receiver<Option<Drawn>> {
-    THUMBS.ask(file, index, width)
+    THUMBS.ask(file, index, width, false)
 }
 
 #[cfg(test)]
@@ -580,11 +597,14 @@ mod tests {
     #[test]
     fn only_the_newest_job_is_kept() {
         let jobs = Latest::new();
+        jobs.put_prefetch(10);
         jobs.put(1);
         jobs.put(2);
         jobs.put(3);
         assert_eq!(jobs.take(), 3);
-        assert!(jobs.next.lock().unwrap().is_none());
+        assert_eq!(jobs.take(), 10);
+        let slots = jobs.slots.lock().unwrap();
+        assert!(slots.0.is_none() && slots.1.is_none());
     }
 
     #[test]

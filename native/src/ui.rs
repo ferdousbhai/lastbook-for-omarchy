@@ -17,7 +17,7 @@ use crate::{
     encyclopedias::Encyclopedias,
     engine::Engine,
     guides::Guides,
-    library::{Browse, Saved, load_saved, put_back, store_saved},
+    library::{Browse, Saved, is_saved, load_saved, put_back, store_saved},
     map::MapPage,
     reader::Reader,
     search::SearchPage,
@@ -559,7 +559,7 @@ impl App {
     pub fn update_star(&self) {
         let key = self.current().and_then(|r| r.key());
         self.star.set_visible(key.is_some());
-        let saved = key.is_some_and(|k| load_saved().iter().any(|s| s.key == k));
+        let saved = key.is_some_and(|k| is_saved(&k));
         self.star.set_icon_name(if saved { name::STARRED } else { name::STAR });
         let tip = if saved { tr("Saved — click to remove (Ctrl+D)") } else { tr("Save this (Ctrl+D)") };
         self.star.set_tooltip_text(Some(&tip));

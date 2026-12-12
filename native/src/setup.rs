@@ -555,8 +555,11 @@ impl SetupPage {
         let have = &st["current"]["osm"];
         let has_world = have["world"].as_bool().unwrap_or(false) && have["places"].as_bool().unwrap_or(false);
         let all: Vec<Value> = st["map_regions"].as_array().cloned().unwrap_or_default();
-        let name_of_all = all.clone();
-        let name_of = move |id: &str| name_of_all.iter().find(|r| r["id"] == id).and_then(|r| r["name"].as_str()).unwrap_or(id).to_owned();
+        let name_by_id: std::collections::HashMap<String, String> = all
+            .iter()
+            .filter_map(|r| Some((r["id"].as_str()?.to_owned(), r["name"].as_str()?.to_owned())))
+            .collect();
+        let name_of = |id: &str| name_by_id.get(id).cloned().unwrap_or_else(|| id.to_owned());
         // The engine says which regions are offered (maps.regions): countries and their parts, not continents.
         let mut all: Vec<Value> = all.into_iter().filter(|r| r["offered"] == true).collect();
         all.sort_by_key(|r| r["name"].as_str().unwrap_or_default().to_lowercase());

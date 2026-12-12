@@ -2,8 +2,6 @@
 //! Mapbox Vector Tiles (https://github.com/mapbox/vector-tile-spec, v2): the protocol buffer decoded by hand, since the
 //! format needs only varints, length-delimited fields and two fixed-width floats.
 
-use std::collections::HashMap;
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Str(String),
@@ -32,28 +30,66 @@ pub enum Geom {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Feature {
     pub geom: Geom,
-    pub props: HashMap<String, Val>,
-    /// Rings or lines (points: one point each), in tile coordinates 0..extent.
-    pub parts: Vec<Vec<(f32, f32)>>,
+    tags_start: u32,
+    tags_len: u32,
+    parts_start: u32,
+    parts_len: u32,
 }
 
-impl Feature {
-    pub fn str(&self, k: &str) -> Option<&str> {
-        self.props.get(k).and_then(Val::as_str)
-    }
-    pub fn num(&self, k: &str) -> Option<f64> {
-        self.props.get(k).and_then(Val::as_f64)
-    }
-}
-
+/// One decoded layer: all features' tags and geometry live in flat buffers on the layer, avoiding per-feature maps and
+/// string clones.
 #[derive(Clone, Debug)]
 pub struct Layer {
     pub name: String,
     pub extent: f32,
+    keys: Vec<String>,
+    vals: Vec<Val>,
+    tags: Vec<(u32, u32)>,
+    points: Vec<(f32, f32)>,
+    parts: Vec<(u32, u32)>,
     pub features: Vec<Feature>,
+}
+
+impl Layer {
+    pub fn key_index(&self, k: &str) -> Option<u32> {
+        self.keys.iter().position(|s| s == k).map(|i| i as u32)
+    }
+
+    pub fn val_at(&self, f: &Feature, ki: u32) -> Option<&Val> {
+        let start = f.tags_start as usize;
+        let end = start + f.tags_len as usize;
+        self.tags[start..end].iter().rev().find(|&&(k, _)| k == ki).and_then(|&(_, v)| self.vals.get(v as usize))
+    }
+
+    pub fn str_at(&self, f: &Feature, ki: Option<u32>) -> Option<&str> {
+        self.val_at(f, ki?).and_then(Val::as_str)
+    }
+
+    pub fn num_at(&self, f: &Feature, ki: Option<u32>) -> Option<f64> {
+        self.val_at(f, ki?).and_then(Val::as_f64)
+    }
+
+    #[cfg(test)]
+    pub fn str(&self, f: &Feature, k: &str) -> Option<&str> {
+        self.str_at(f, self.key_index(k))
+    }
+
+    pub fn parts(&self, f: &Feature) -> impl Iterator<Item = &[(f32, f32)]> {
+        let start = f.parts_start as usize;
+        let end = start + f.parts_len as usize;
+        self.parts[start..end].iter().map(|&(ps, pe)| &self.points[ps as usize..pe as usize])
+    }
+
+    pub fn first_point(&self, f: &Feature) -> Option<(f32, f32)> {
+        if f.parts_len == 0 {
+            return None;
+        }
+        let &(ps, pe) = self.parts.get(f.parts_start as usize)?;
+        (ps < pe).then(|| self.points[ps as usize])
+    }
 }
 
 struct Reader<'a> {
@@ -68,9 +104,15 @@ impl<'a> Reader<'a> {
     fn done(&self) -> bool {
         self.p >= self.b.len()
     }
+    #[inline]
     fn varint(&mut self) -> Option<u64> {
-        let mut out = 0u64;
-        for shift in (0..64).step_by(7) {
+        let first = *self.b.get(self.p)?;
+        self.p += 1;
+        if first < 0x80 {
+            return Some(u64::from(first));
+        }
+        let mut out = u64::from(first & 0x7f);
+        for shift in (7..64).step_by(7) {
             let byte = *self.b.get(self.p)?;
             self.p += 1;
             out |= u64::from(byte & 0x7f) << shift;
@@ -80,16 +122,19 @@ impl<'a> Reader<'a> {
         }
         None
     }
+    #[inline]
     fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.varint()? as usize;
         self.fixed(n)
     }
+    #[inline]
     fn fixed(&mut self, n: usize) -> Option<&'a [u8]> {
         let s = self.b.get(self.p..self.p.checked_add(n)?)?;
         self.p += n;
         Some(s)
     }
     /// The next (field, wire type).
+    #[inline]
     fn key(&mut self) -> Option<(u64, u8)> {
         let k = self.varint()?;
         Some((k >> 3, (k & 7) as u8))
@@ -112,16 +157,9 @@ impl<'a> Reader<'a> {
         }
         Some(())
     }
-    fn packed(&mut self) -> Option<Vec<u64>> {
-        let mut r = Reader::new(self.bytes()?);
-        let mut out = Vec::new();
-        while !r.done() {
-            out.push(r.varint()?);
-        }
-        Some(out)
-    }
 }
 
+#[inline]
 fn zigzag(n: u64) -> i64 {
     ((n >> 1) as i64) ^ -((n & 1) as i64)
 }
@@ -148,41 +186,46 @@ fn value(b: &[u8]) -> Option<Val> {
     v
 }
 
-fn geometry(cmds: &[u64]) -> Vec<Vec<(f32, f32)>> {
-    let mut parts: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut cur: Vec<(f32, f32)> = Vec::new();
+/// Decodes a feature's geometry directly into the layer's flat `points` and `parts` buffers, returning `(parts_start, parts_len)`.
+fn decode_geometry(b: &[u8], points: &mut Vec<(f32, f32)>, parts: &mut Vec<(u32, u32)>) -> Option<(u32, u32)> {
+    let mut r = Reader::new(b);
+    let parts_start = parts.len() as u32;
+    let mut cur_start = points.len() as u32;
     let (mut x, mut y) = (0i64, 0i64);
-    let mut i = 0;
-    while i < cmds.len() {
-        let (cmd, count) = (cmds[i] & 7, (cmds[i] >> 3) as usize);
-        i += 1;
+    while !r.done() {
+        let header = r.varint()?;
+        let (cmd, count) = (header & 7, (header >> 3) as usize);
         match cmd {
             1 | 2 => {
+                points.reserve(count.min(b.len() / 2));
                 for _ in 0..count {
-                    if i + 1 >= cmds.len() {
-                        break;
+                    let Some(dx) = r.varint() else { break };
+                    let Some(dy) = r.varint() else { break };
+                    x += zigzag(dx);
+                    y += zigzag(dy);
+                    let len = points.len() as u32;
+                    if cmd == 1 && len > cur_start {
+                        parts.push((cur_start, len));
+                        cur_start = len;
                     }
-                    x += zigzag(cmds[i]);
-                    y += zigzag(cmds[i + 1]);
-                    i += 2;
-                    if cmd == 1 && !cur.is_empty() {
-                        parts.push(std::mem::take(&mut cur));
-                    }
-                    cur.push((x as f32, y as f32));
+                    points.push((x as f32, y as f32));
                 }
             }
             7 => {
-                if let Some(&first) = cur.first() {
-                    cur.push(first);
+                let len = points.len() as u32;
+                if len > cur_start {
+                    let first = points[cur_start as usize];
+                    points.push(first);
                 }
             }
             _ => break,
         }
     }
-    if !cur.is_empty() {
-        parts.push(cur);
+    let len = points.len() as u32;
+    if len > cur_start {
+        parts.push((cur_start, len));
     }
-    parts
+    Some((parts_start, parts.len() as u32 - parts_start))
 }
 
 fn layer(b: &[u8]) -> Option<Layer> {
@@ -206,14 +249,19 @@ fn layer(b: &[u8]) -> Option<Layer> {
             _ => r.skip(w)?,
         }
     }
+    let n_keys = keys.len();
+    let n_vals = vals.len();
     let mut features = Vec::with_capacity(raw_features.len());
+    let mut tags = Vec::with_capacity(raw_features.len().saturating_mul(3));
+    let mut parts = Vec::with_capacity(raw_features.len());
+    let mut points = Vec::with_capacity(raw_features.len().saturating_mul(4));
     for fb in raw_features {
         let mut r = Reader::new(fb);
-        let (mut tags, mut geom, mut kind) = (Vec::new(), Vec::new(), Geom::Unknown);
+        let (mut raw_tags, mut raw_geom, mut kind) = (&[][..], &[][..], Geom::Unknown);
         while !r.done() {
             let (f, w) = r.key()?;
             match (f, w) {
-                (2, 2) => tags = r.packed()?,
+                (2, 2) => raw_tags = r.bytes()?,
                 (3, 0) => {
                     kind = match r.varint()? {
                         1 => Geom::Point,
@@ -222,19 +270,33 @@ fn layer(b: &[u8]) -> Option<Layer> {
                         _ => Geom::Unknown,
                     }
                 }
-                (4, 2) => geom = r.packed()?,
+                (4, 2) => raw_geom = r.bytes()?,
                 _ => r.skip(w)?,
             }
         }
-        let mut props = HashMap::new();
-        for [key, val] in tags.as_chunks::<2>().0 {
-            if let (Some(k), Some(v)) = (keys.get(*key as usize), vals.get(*val as usize)) {
-                props.insert(k.clone(), v.clone());
+        let tags_start = tags.len() as u32;
+        if !raw_tags.is_empty() {
+            let mut tr = Reader::new(raw_tags);
+            while !tr.done() {
+                let k = tr.varint()?;
+                if tr.done() {
+                    break;
+                }
+                let v = tr.varint()?;
+                if (k as usize) < n_keys && (v as usize) < n_vals {
+                    tags.push((k as u32, v as u32));
+                }
             }
         }
-        features.push(Feature { geom: kind, props, parts: geometry(&geom) });
+        let tags_len = tags.len() as u32 - tags_start;
+        let (parts_start, parts_len) = if raw_geom.is_empty() {
+            (parts.len() as u32, 0)
+        } else {
+            decode_geometry(raw_geom, &mut points, &mut parts)?
+        };
+        features.push(Feature { geom: kind, tags_start, tags_len, parts_start, parts_len });
     }
-    Some(Layer { name, extent, features })
+    Some(Layer { name, extent, keys, vals, tags, points, parts, features })
 }
 
 /// Largest uncompressed vector tile decoded (matches engine/map_pois.py's MAX_TILE).
@@ -244,8 +306,8 @@ fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     use gtk::gio::{self, prelude::InputStreamExtManual};
     let mem = gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from(data));
     let stream = gio::ConverterInputStream::new(&mem, &gio::ZlibDecompressor::new(gio::ZlibCompressorFormat::Gzip));
-    let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(limit));
+    let mut buf = [0u8; 32 * 1024];
     loop {
         let n = stream.read(&mut buf, gio::Cancellable::NONE).ok()?;
         if n == 0 {
@@ -342,8 +404,9 @@ mod tests {
         assert_eq!((layers[0].name.as_str(), layers[0].extent), ("water", 4096.0));
         let f = &layers[0].features[0];
         assert_eq!(f.geom, Geom::Polygon);
-        assert_eq!(f.str("kind"), Some("ocean"));
-        assert_eq!(f.parts, vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)]]);
+        assert_eq!(layers[0].str(f, "kind"), Some("ocean"));
+        let parts: Vec<Vec<(f32, f32)>> = layers[0].parts(f).map(|p| p.to_vec()).collect();
+        assert_eq!(parts, vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)]]);
         // Gzipped tile decodes identically; corrupt or oversized gzipped tiles are refused.
         use gtk::gio::{self, prelude::InputStreamExtManual};
         let mem = gio::MemoryInputStream::from_bytes(&gtk::glib::Bytes::from(&tile));

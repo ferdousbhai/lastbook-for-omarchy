@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gtk::{glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 use omui::{clear, tr};
 use serde_json::Value;
 
@@ -63,8 +63,12 @@ pub struct SearchPage {
     generation: Cell<u64>,
     docs: RefCell<HashMap<String, Value>>,
     thumbs: RefCell<VecDeque<(String, i32, gtk::Image)>>,
+    thumb_cache: RefCell<HashMap<(String, i32, i32), gdk::MemoryTexture>>,
+    thumb_order: RefCell<VecDeque<(String, i32, i32)>>,
     thumbing: Cell<bool>,
 }
+
+const THUMB_CACHE_MAX: usize = 128;
 
 impl SearchPage {
     pub fn build(app: &Weak<App>) -> Rc<Self> {
@@ -116,6 +120,8 @@ impl SearchPage {
             generation: Cell::new(0),
             docs: RefCell::new(HashMap::new()),
             thumbs: RefCell::new(VecDeque::new()),
+            thumb_cache: RefCell::new(HashMap::new()),
+            thumb_order: RefCell::new(VecDeque::new()),
             thumbing: Cell::new(false),
         });
         let p = Rc::downgrade(&page);
@@ -295,6 +301,15 @@ impl SearchPage {
         } else {
             String::new()
         });
+        // Record document metadata from /api/find first so PDF passage cards reuse known paths without extra /api/doc calls.
+        {
+            let mut docs_map = self.docs.borrow_mut();
+            for d in found.iter().take(30) {
+                if let Some(id) = d["id"].as_str() {
+                    docs_map.insert(id.to_owned(), d.clone());
+                }
+            }
+        }
         if !rel.is_empty() {
             self.results.append(&section(&tr("Most relevant pages")));
             for r in &rel {
@@ -306,7 +321,6 @@ impl SearchPage {
         if !found.is_empty() {
             self.results.append(&section(&omui::trn!("Documents ({n})", found.len())));
             for d in found.iter().take(30) {
-                self.docs.borrow_mut().insert(d["id"].as_str().unwrap_or_default().to_owned(), d.clone());
                 self.results.append(&self.document_card(d));
             }
         }
@@ -359,6 +373,7 @@ impl SearchPage {
         }
         let Some(app) = self.app.upgrade() else { return };
         let engine = app.engine.clone();
+        let generation = self.generation.get();
         let (card, doc, page_ref) = (card.clone(), doc.to_owned(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
             if let Ok(d) = engine.get(&format!("/api/doc/{}", crate::engine::percent_encode(&doc))).await
@@ -366,8 +381,10 @@ impl SearchPage {
             {
                 let path = d["path"].as_str().unwrap_or_default().to_owned();
                 p.docs.borrow_mut().insert(doc, d);
-                p.queue_thumb(&card, &path, page);
-                p.pump_thumbs();
+                if p.generation.get() == generation {
+                    p.queue_thumb(&card, &path, page);
+                    p.pump_thumbs();
+                }
             }
         });
     }
@@ -379,6 +396,11 @@ impl SearchPage {
         pic.set_pixel_size(THUMB_H);
         pic.set_valign(gtk::Align::Start);
         card.prepend(&pic);
+        let key = (path.to_owned(), page, THUMB_W * pic.scale_factor());
+        if let Some(tex) = self.thumb_cache.borrow().get(&key).cloned() {
+            pic.set_paintable(Some(&tex));
+            return;
+        }
         self.thumbs.borrow_mut().push_back((path.to_owned(), page, pic));
     }
 
@@ -396,10 +418,30 @@ impl SearchPage {
                     p.thumbing.set(false);
                     return;
                 };
+                let width = THUMB_W * pic.scale_factor();
+                let key = (path.clone(), n, width);
+                if let Some(tex) = p.thumb_cache.borrow().get(&key).cloned() {
+                    pic.set_paintable(Some(&tex));
+                    continue;
+                }
                 let Some(file) = p.app.upgrade().and_then(|app| crate::reader::library_file(&app.engine.ready.library, &path)) else { continue };
                 drop(p);   // not kept alive by a thumbnail on its way
-                if let Ok(Some(drawn)) = pdf::thumb_later(&file, n - 1, THUMB_W * pic.scale_factor()).recv().await {
-                    pic.set_paintable(Some(&drawn.texture()));
+                if let Ok(Some(drawn)) = pdf::thumb_later(&file, n - 1, width).recv().await {
+                    let tex = drawn.texture();
+                    pic.set_paintable(Some(&tex));
+                    if let Some(p) = page.upgrade() {
+                        let mut cache = p.thumb_cache.borrow_mut();
+                        if !cache.contains_key(&key) {
+                            cache.insert(key.clone(), tex);
+                            let mut order = p.thumb_order.borrow_mut();
+                            order.push_back(key);
+                            while order.len() > THUMB_CACHE_MAX {
+                                if let Some(old) = order.pop_front() {
+                                    cache.remove(&old);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });

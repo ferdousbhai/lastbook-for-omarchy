@@ -3,9 +3,11 @@
 //! and About (what this library holds, and credits).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     path::PathBuf,
     rc::{Rc, Weak},
+    time::SystemTime,
 };
 
 use gtk::{glib, prelude::*};
@@ -45,13 +47,47 @@ fn saved_path() -> PathBuf {
     glib::user_data_dir().join("Lastbook").join("saved.json")
 }
 
+type SavedStamp = Option<(SystemTime, u64)>;
+
+thread_local! {
+    static SAVED_CACHE: RefCell<Option<(PathBuf, SavedStamp, Vec<Saved>)>> = const { RefCell::new(None) };
+}
+
+fn file_stamp(path: &std::path::Path) -> SavedStamp {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+fn with_saved<R>(f: impl FnOnce(&[Saved]) -> R) -> R {
+    let path = saved_path();
+    let stamp = file_stamp(&path);
+    SAVED_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let fresh = guard.as_ref().is_some_and(|(p, s, _)| *p == path && *s == stamp);
+        if !fresh {
+            let items: Vec<Saved> = if stamp.is_some() { load_json(&path) } else { Vec::new() };
+            *guard = Some((path, stamp, items));
+        }
+        f(&guard.as_ref().unwrap().2)
+    })
+}
+
 pub fn load_saved() -> Vec<Saved> {
-    load_json(&saved_path())
+    with_saved(|items| items.to_vec())
+}
+
+pub fn is_saved(key: &str) -> bool {
+    with_saved(|items| items.iter().any(|s| s.key == key))
 }
 
 /// Writes the saved items; the error, if it could not, is for the window to show.
 pub fn store_saved(items: &[Saved]) -> std::io::Result<()> {
-    store_json(&saved_path(), items)
+    let path = saved_path();
+    store_json(&path, items)?;
+    let stamp = file_stamp(&path);
+    SAVED_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some((path, stamp, items.to_vec()));
+    });
+    Ok(())
 }
 
 /// Puts back an item un-saved by mistake (the toast's Undo), unless it has been saved again since.
@@ -76,6 +112,8 @@ pub struct Browse {
     /// Counters that discard stale async responses after rapid screen or shelf switches.
     library_req: Cell<u64>,
     shelf_req: Cell<u64>,
+    /// Shelf titles kept from /api/shelves so opening a shelf skips a sequential round trip.
+    shelf_titles: RefCell<HashMap<String, String>>,
 }
 
 impl Browse {
@@ -97,6 +135,7 @@ impl Browse {
             library_failed: Cell::new(false),
             library_req: Cell::new(0),
             shelf_req: Cell::new(0),
+            shelf_titles: RefCell::new(HashMap::new()),
         })
     }
 
@@ -131,7 +170,11 @@ impl Browse {
                 }
             };
             let grid = cards::grid(3, 8);
+            let mut titles = me.shelf_titles.borrow_mut();
             for s in shelves.as_array().into_iter().flatten() {
+                if let (Some(id), Some(title)) = (s["id"].as_str(), s["title"].as_str()) {
+                    titles.insert(id.to_owned(), title.to_owned());
+                }
                 let (read, video) = (s["read"].as_u64().unwrap_or(0), s["video"].as_u64().unwrap_or(0));
                 if read + video == 0 {
                     continue;   // nothing on this shelf in this library
@@ -146,27 +189,46 @@ impl Browse {
                 activate(&c, me.app.clone(), Some(Route::Shelf(s["id"].as_str().unwrap_or_default().to_owned())));
                 grid.insert(&c, -1);
             }
+            drop(titles);
             me.library.append(&grid);
         });
     }
 
     pub fn show_shelf(self: &Rc<Self>, id: &str, name: &str) {
+        let cached_name = self.shelf_titles.borrow().get(id).cloned();
+        let initial_title = cached_name.as_deref().unwrap_or(name);
         clear(&self.shelf);
-        self.shelf.append(&label(name, "page-title"));
+        self.shelf.append(&label(initial_title, "page-title"));
         let Some(app) = self.app.upgrade() else { return };
         let req = self.shelf_req.get().wrapping_add(1);
         self.shelf_req.set(req);
         let (engine, me, id, shown) = (app.engine.clone(), Rc::downgrade(self), id.to_owned(), name.to_owned());
         glib::spawn_future_local(async move {
-            // The shelf's answer has no title: the list of shelves does.
-            let name = engine.get("/api/shelves").await.ok().and_then(|v| {
-                v.as_array()?.iter().find(|s| s["id"] == id.as_str()).and_then(|s| s["title"].as_str().map(str::to_owned))
-            });
-            let shelf = engine.get(&format!("/api/shelf/{}", crate::engine::percent_encode(&id))).await;
+            // Fetch the shelf and (if its title wasn't cached yet) the shelf list in parallel.
+            let shelf_p = format!("/api/shelf/{}", crate::engine::percent_encode(&id));
+            let (e1, e2) = (engine.clone(), engine.clone());
+            let shelf_fut = glib::spawn_future_local(async move { e1.get(&shelf_p).await });
+            let list_fut = cached_name.is_none().then(|| glib::spawn_future_local(async move { e2.get("/api/shelves").await.ok() }));
+            let shelf = shelf_fut.await.expect("task");
+            let shelves = match list_fut {
+                Some(f) => f.await.expect("task"),
+                None => None,
+            };
             let Some(me) = me.upgrade() else { return };
             if me.shelf_req.get() != req {
                 return;
             }
+            let fetched_name = if let Some(v) = shelves {
+                let mut titles = me.shelf_titles.borrow_mut();
+                for s in v.as_array().into_iter().flatten() {
+                    if let (Some(sid), Some(title)) = (s["id"].as_str(), s["title"].as_str()) {
+                        titles.insert(sid.to_owned(), title.to_owned());
+                    }
+                }
+                titles.get(&id).cloned()
+            } else {
+                None
+            };
             let s = match shelf {
                 Ok(s) => s,
                 Err(e) => {
@@ -175,7 +237,7 @@ impl Browse {
                     return;
                 }
             };
-            if let Some(name) = name {
+            if let Some(name) = fetched_name.or(cached_name) {
                 clear(&me.shelf);
                 me.shelf.append(&label(&name, "page-title"));
                 if let Some(app) = me.app.upgrade() {

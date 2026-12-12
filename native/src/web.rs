@@ -13,8 +13,10 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::{Rc, Weak},
     sync::Arc,
+    time::SystemTime,
 };
 
 use gtk::{gio, glib, prelude::*};
@@ -39,6 +41,8 @@ const PAPER: &str = "#ffffff";
 const NO_NETWORK: &str = r#"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
 {"trigger":{"url-filter":"^lastbook:"},"action":{"type":"ignore-previous-rules"}}]"#;
 
+type CatalogIndex = (Option<(SystemTime, u64)>, HashMap<String, (String, String)>);
+
 pub struct WebPage {
     pub root: gtk::Widget,
     app: Weak<App>,
@@ -49,6 +53,9 @@ pub struct WebPage {
     manager: webkit6::UserContentManager,
     theme: Rc<Theme>,
     themed: Cell<bool>,
+    style_applied: Cell<bool>,
+    /// Cached path -> (id, kind) index from catalog.json (reloaded only if mtime/size changes).
+    catalog_index: RefCell<Option<CatalogIndex>>,
     /// The filter that blocks the network is in place; until then a page asked for waits in `waiting`.
     filtered: Rc<Cell<bool>>,
     waiting: Rc<RefCell<Option<String>>>,
@@ -99,8 +106,8 @@ const VIDEO_SUFFIXES: &[&str] = &[".mp4", ".m4v", ".webm", ".mkv", ".mov"];
 
 /// The route for a link to `target` (the address after the origin). An encyclopedia article and a web page open
 /// here. A PDF or a video would be a blank page in a web view with no JavaScript and no network, so it opens in its
-/// own reader, found by its path in the catalog (`catalog` reads it, and is asked only for those).
-fn linked(target: &str, catalog: impl FnOnce() -> Option<Value>) -> Linked {
+/// own reader, found by its path in the catalog (`lookup` resolves a file path to `(id, kind)` and is asked only for those).
+fn linked_by(target: &str, lookup: impl FnOnce(&str) -> Option<(String, String)>) -> Linked {
     if let Some(article) = target.strip_prefix("/zim/") {
         return Linked::Open(Route::Wiki { path: article.to_owned() });
     }
@@ -110,9 +117,7 @@ fn linked(target: &str, catalog: impl FnOnce() -> Option<Value>) -> Linked {
     if !pdf && !video {
         return Linked::Open(Route::Web { path: target.to_owned(), meta: String::new() });   // another file: not this one's source
     }
-    let catalog = catalog();
-    let record = catalog.as_ref().and_then(Value::as_array).and_then(|records| records.iter().find(|r| r["path"].as_str() == Some(file.as_str())));
-    match record.and_then(|r| Some((r["id"].as_str()?, r["kind"].as_str()?))) {
+    match lookup(&file).as_ref().map(|(id, kind)| (id.as_str(), kind.as_str())) {
         Some((id, "pdf")) => {
             // A link may name its page, as browsers read it: file.pdf#page=12.
             let page = target.split_once('#').and_then(|(_, f)| f.split('&').find_map(|p| p.strip_prefix("page="))).and_then(|n| n.parse().ok());
@@ -122,6 +127,15 @@ fn linked(target: &str, catalog: impl FnOnce() -> Option<Value>) -> Linked {
         _ if pdf => Linked::Not(n_!("That link is to a PDF this library does not list, so it cannot be opened here.")),
         _ => Linked::Not(n_!("That link is to a video this library does not list, so it cannot be played here.")),
     }
+}
+
+#[cfg(test)]
+fn linked(target: &str, catalog: impl FnOnce() -> Option<Value>) -> Linked {
+    linked_by(target, |file| {
+        let catalog = catalog()?;
+        let r = catalog.as_array()?.iter().find(|r| r["path"].as_str() == Some(file))?;
+        Some((r["id"].as_str()?.to_owned(), r["kind"].as_str()?.to_owned()))
+    })
 }
 
 /// The user style sheet for a page, if it gets one. An encyclopedia article (`themed`) is recoloured to the theme.
@@ -206,18 +220,28 @@ impl WebPage {
         blocked.add_css_class("error");
         blocked.set_wrap(true);
         blocked.set_visible(false);
-        let (m, f2, w2, v2, b2) = (manager.clone(), filtered.clone(), waiting.clone(), view.clone(), blocked.clone());
-        store.save("lastbook-no-network", &glib::Bytes::from_static(NO_NETWORK.as_bytes()), gio::Cancellable::NONE, move |f| match f {
-            Ok(filter) => {
+        let apply_filter = {
+            let (m, f2, w2, v2) = (manager.clone(), filtered.clone(), waiting.clone(), view.clone());
+            move |filter: webkit6::UserContentFilter| {
                 m.add_filter(&filter);
                 f2.set(true);
                 if let Some(uri) = w2.take() {
                     v2.load_uri(&uri);
                 }
             }
-            Err(e) => {
-                eprintln!("content filter: {e}");
-                b2.set_visible(true);
+        };
+        let (b2, store2) = (blocked.clone(), store.clone());
+        // Reuse the compiled filter already cached on disk; compile and save only on first start or cache miss.
+        store.load("lastbook-no-network", gio::Cancellable::NONE, move |loaded| match loaded {
+            Ok(filter) => apply_filter(filter),
+            Err(_) => {
+                store2.save("lastbook-no-network", &glib::Bytes::from_static(NO_NETWORK.as_bytes()), gio::Cancellable::NONE, move |f| match f {
+                    Ok(filter) => apply_filter(filter),
+                    Err(e) => {
+                        eprintln!("content filter: {e}");
+                        b2.set_visible(true);
+                    }
+                });
             }
         });
 
@@ -247,6 +271,8 @@ impl WebPage {
             manager,
             theme,
             themed: Cell::new(false),
+            style_applied: Cell::new(false),
+            catalog_index: RefCell::new(None),
             filtered,
             waiting,
             find,
@@ -323,7 +349,7 @@ impl WebPage {
             {
                 decision.ignore();
                 let library = app.engine.ready.library.clone();
-                match linked(path, || serde_json::from_slice(&std::fs::read(library.join("catalog.json")).ok()?).ok()) {
+                match linked_by(path, |file| p.lookup_catalog(&library, file)) {
                     Linked::Open(route) => {
                         glib::idle_add_local_once(move || app.navigate(route));
                     }
@@ -371,19 +397,43 @@ impl WebPage {
         }
     }
 
+    fn lookup_catalog(&self, library: &std::path::Path, file: &str) -> Option<(String, String)> {
+        let cat_path = library.join("catalog.json");
+        let stamp = std::fs::metadata(&cat_path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let mut cache = self.catalog_index.borrow_mut();
+        let fresh = cache.as_ref().is_some_and(|(s, _)| *s == stamp);
+        if !fresh {
+            let mut map = HashMap::new();
+            if let Ok(bytes) = std::fs::read(&cat_path)
+                && let Ok(Value::Array(recs)) = serde_json::from_slice::<Value>(&bytes)
+            {
+                for r in recs {
+                    if let (Some(p), Some(id), Some(kind)) = (r["path"].as_str(), r["id"].as_str(), r["kind"].as_str()) {
+                        map.entry(p.to_owned()).or_insert_with(|| (id.to_owned(), kind.to_owned()));
+                    }
+                }
+            }
+            *cache = Some((stamp, map));
+        }
+        cache.as_ref()?.1.get(file).cloned()
+    }
+
     fn apply_style(&self, themed: bool) {
         self.manager.remove_all_style_sheets();
         if let Some(css) = page_css(themed, &self.theme.tokens()) {
             let sheet = webkit6::UserStyleSheet::new(&css, webkit6::UserContentInjectedFrames::AllFrames, webkit6::UserStyleLevel::User, &[], &[]);
             self.manager.add_style_sheet(&sheet);
         }
+        self.style_applied.set(true);
     }
 
     /// Loads `path` (served by the engine, e.g. /zim/<file>/<article> or /pages/...). `themed`: recolour it to the theme
     /// (encyclopedia articles); a saved web page keeps its own look, on a browser's white page.
     pub fn open(&self, path: &str, meta: &str, themed: bool) {
-        self.themed.set(themed);
-        self.apply_style(themed);
+        if !self.style_applied.get() || self.themed.get() != themed {
+            self.themed.set(themed);
+            self.apply_style(themed);
+        }
         self.meta.set_text(meta);
         self.note.set_visible(false);
         self.find.bar.set_search_mode(false);
