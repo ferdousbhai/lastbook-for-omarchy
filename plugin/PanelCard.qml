@@ -45,8 +45,14 @@ Rectangle {
     card.selected = Math.max(0, Math.min(card.backend.results.length - 1, card.selected + step))
     list.positionViewAtIndex(card.selected, ListView.Contain)
   }
-  // Enter: the selected result in Lastbook; with no library, Lastbook itself; after a failure, the search again.
+  // Enter: if a typed query is still waiting on debounce, send it at once; else open the selected result, Lastbook
+  // itself with no library, or retry after a failure.
   function activate() {
+    if (debounce.running && card.hasQuery) {
+      debounce.stop()
+      card.backend.search(query.text)
+      return
+    }
     if (card.view === "list") {
       const hits = card.backend.results
       if (card.selected >= 0 && card.selected < hits.length) {
@@ -151,7 +157,7 @@ Rectangle {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   // Not a poll: it runs once after a key, and the command runs when typing has paused.
-  Timer { id: debounce; interval: 250; onTriggered: card.backend.search(query.text) }
+  Timer { id: debounce; interval: 150; onTriggered: card.backend.search(query.text) }
   Connections {
     target: card.backend
     function onResultsChanged() { card.selected = 0 }
@@ -218,8 +224,15 @@ Rectangle {
         onTextChanged: {
           // A cleared question is answered at once: there is nothing to wait for. (Read from the text itself:
           // `hasQuery` follows it only after this runs.)
-          if (query.text.trim().length > 0) debounce.restart()
-          else { debounce.stop(); card.backend.search("") }
+          var plain = card.backend.plain(query.text, card.backend.maxQuery)
+          if (plain === "") {
+            debounce.stop()
+            card.backend.search("")
+          } else if (card.backend.phase === "ready" && !card.backend.searching && plain === card.backend.answered) {
+            debounce.stop()
+          } else {
+            debounce.restart()
+          }
         }
         Keys.onDownPressed: card.move(1)
         Keys.onUpPressed: card.move(-1)
