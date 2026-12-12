@@ -10,14 +10,32 @@ as whole, stemmed words by SQLite FTS5, not as letters inside other words), with
 No vectors are kept on disk: the encyclopedias hold hundreds of thousands of articles, and only the few a question reaches are
 ever embedded. Parsed articles and their vectors are cached in memory.
 """
-import os, random, re, sqlite3, threading, urllib.parse
+import itertools, os, random, re, sqlite3, threading, urllib.parse
 from collections import OrderedDict
 from html.parser import HTMLParser
 
-import numpy as np
-
 import retrieval
 from engine.library import follow
+
+_np_mod = None
+
+
+def _np():
+    global _np_mod
+    if _np_mod is None:
+        import numpy as np
+        _np_mod = np
+    return _np_mod
+
+
+_WS_RE = re.compile(r'\s+')
+_HSPACE_RE = re.compile(r'[ \t]+')
+_MULTI_NL_RE = re.compile(r'\n{2,}')
+_SENTENCE_END_RE = re.compile(r'[.!?](?=\s|$)|[\u3002\uff01\uff1f]')
+_EDITION_RE = re.compile(r'_(\d{4}-\d\d)\.zim$')
+_TITLE_SEP_RE = re.compile(r'[_/]+')
+_WORD_RE = re.compile(r'\w+')
+_MARK_RE = re.compile('\x01(.*?)\x02')
 
 ARTICLE_PREFIX = 'zim:'      # doc ids: zim:<file name>/<article path>
 PER_ZIM = 6                  # full-text candidates per encyclopedia for all the question's words
@@ -44,6 +62,10 @@ def match_expr(groups):
     return ' AND '.join('(' + ' OR '.join(q(t) for t in g) + ')' for g in groups)
 
 
+class _StopParse(Exception):
+    """Internal abort once _Text has all the text it needs."""
+
+
 class _Text(HTMLParser):
     """The readable text of a MediaWiki article, as (heading, text) sections; references, tables and navigation left out."""
 
@@ -57,6 +79,18 @@ class _Text(HTMLParser):
         self.head = None            # collecting a heading's text
         self.done = False
 
+    def feed(self, data):
+        if self.done:
+            return
+        try:
+            super().feed(data)
+        except _StopParse:
+            pass
+
+    def close(self):
+        if not self.done:
+            super().close()
+
     def handle_starttag(self, tag, attrs):
         if self.done:
             return
@@ -64,19 +98,31 @@ class _Text(HTMLParser):
             if tag == self.skip[0] and tag not in VOID:
                 self.skip[1] += 1
             return
-        a = dict(attrs)
         if not self.inside:
-            self.inside = a.get('id') == 'mw-content-text'
+            idv = None
+            for k, v in attrs:
+                if k == 'id':
+                    idv = v
+            self.inside = idv == 'mw-content-text'
             return
-        if tag in SKIP_TAGS or SKIP_CLASSES.search(a.get('class') or ''):
+        if tag in SKIP_TAGS:
             if tag not in VOID:
                 self.skip = [tag, 1]
             return
+        if attrs:
+            cls = None
+            for k, v in attrs:
+                if k == 'class':
+                    cls = v
+            if cls and SKIP_CLASSES.search(cls):
+                if tag not in VOID:
+                    self.skip = [tag, 1]
+                return
         if tag in ('h2', 'h3', 'h4'):
             self._flush()
             if self.lead_only and self.sections:
                 self.done = True
-                return
+                raise _StopParse
             self.head, self.level = [], int(tag[1])
         elif tag in BLOCK or tag == 'br':
             self.buf.append('\n')
@@ -91,11 +137,12 @@ class _Text(HTMLParser):
                     self.skip = None
             return
         if tag in ('h2', 'h3', 'h4') and self.head is not None:
-            self.heading = re.sub(r'\s+', ' ', ''.join(self.head)).strip()
+            self.heading = _WS_RE.sub(' ', ''.join(self.head)).strip()
             self.head = None
             self.trail = [(n, h) for n, h in self.trail if n < self.level] + [(self.level, self.heading)]
             if END_SECTIONS.match(self.heading):
                 self.done = True
+                raise _StopParse
         elif tag in BLOCK:
             self.buf.append('\n')
 
@@ -105,8 +152,10 @@ class _Text(HTMLParser):
         (self.head if self.head is not None else self.buf).append(data)
 
     def _flush(self):
-        text = '\n'.join(re.sub(r'[ \t]+', ' ', line).strip() for line in ''.join(self.buf).split('\n'))
-        text = re.sub(r'\n{2,}', '\n', text).strip()
+        if not self.buf:
+            return
+        text = '\n'.join(_HSPACE_RE.sub(' ', line).strip() for line in ''.join(self.buf).split('\n'))
+        text = _MULTI_NL_RE.sub('\n', text).strip()
         if text:
             self.sections.append((self.heading, text))
             self.trails.append(tuple(h for _, h in self.trail))
@@ -124,7 +173,7 @@ def opening(text, most=320):
     text = ' '.join(text.split())
     if len(text) <= most:
         return text
-    ends = [m.end() for m in re.finditer(r'[.!?](?=\s|$)|[\u3002\uff01\uff1f]', text[:most + 1])]
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text[:most + 1])]
     return text[:ends[-1]] if ends else text[:most].rsplit(' ', 1)[0] + '\u2026'
 
 
@@ -141,9 +190,12 @@ class Encyclopedias:
         self.lib, self.catalog_fn, self.index = lib, catalog_fn, index
         self.archive = open_archive   # engine.library.open_zim: the open-archive cache, shared with the reader
         self._articles = OrderedDict()
+        self._leads = OrderedDict()
         self._vecs = OrderedDict()
         self._lock = threading.Lock()
         self._disk = None             # what earlier searches worked out, kept between runs: see _cache()
+        self._files_cache = None      # (cat_mtime, col_mtime_ns, files_dict)
+        self._mem_fts = threading.local()
 
     def _cache(self):
         """derived/index/encyclopedia-cache.sqlite: the opening of each article a search has looked at, and the vectors
@@ -156,6 +208,8 @@ class Encyclopedias:
             try:
                 db = sqlite3.connect(path, check_same_thread=False)
                 db.execute('PRAGMA journal_mode=WAL')
+                db.execute('PRAGMA synchronous=NORMAL')
+                db.execute('PRAGMA mmap_size=67108864')
                 db.execute('SELECT count(*) FROM sqlite_master')
             except sqlite3.DatabaseError:       # a damaged cache is only a cache: set aside, made again
                 if db is not None:
@@ -166,33 +220,62 @@ class Encyclopedias:
                     os.replace(path, path.with_name(path.name + '.damaged'))
                 db = sqlite3.connect(path, check_same_thread=False)
                 db.execute('PRAGMA journal_mode=WAL')
+                db.execute('PRAGMA synchronous=NORMAL')
+                db.execute('PRAGMA mmap_size=67108864')
             db.executescript(f'''CREATE TABLE IF NOT EXISTS lead{CACHE}(zim TEXT, path TEXT, real TEXT, title TEXT, text TEXT, PRIMARY KEY(zim, path));
                 CREATE TABLE IF NOT EXISTS vec{CACHE}(src TEXT, zim TEXT, path TEXT, part TEXT, v BLOB, PRIMARY KEY(src, zim, path, part));''')
             self._disk = db
         return self._disk
 
-    def _lead(self, name, path):
+    def _lead(self, name, path, commit=True, dirty=None):
         """(real path, title, opening text) of an article, from the cache or by reading it; None if it has no text."""
+        k = (name, path)
         with self._lock:
+            if k in self._leads:
+                self._leads.move_to_end(k)
+                return self._leads[k]
             row = self._cache().execute(f'SELECT real, title, text FROM lead{CACHE} WHERE zim=? AND path=?', (name, path)).fetchone()
-        if row:
-            return row if row[2] else None
+            if row:
+                val = row if row[2] else None
+                self._leads[k] = val
+                if len(self._leads) > 4096:
+                    self._leads.popitem(last=False)
+                return val
         a = self.article(name, path, lead_only=True)
         row = (a['path'], a['title'], a['passages'][0][1][:LEAD]) if a and a['passages'] else (path, '', '')
+        val = row if row[2] else None
         with self._lock:
-            self._cache().execute(f'INSERT OR REPLACE INTO lead{CACHE} VALUES (?,?,?,?,?)', (name, path, *row))
-            self._cache().commit()
-        return row if row[2] else None
+            db = self._cache()
+            db.execute(f'INSERT OR REPLACE INTO lead{CACHE} VALUES (?,?,?,?,?)', (name, path, *row))
+            if commit:
+                db.commit()
+            elif dirty is not None:
+                dirty[0] = True
+            self._leads[k] = val
+            if len(self._leads) > 4096:
+                self._leads.popitem(last=False)
+        return val
 
     # ---------------------------------------------------------------- files --
     def files(self):
         """{file name: catalog record} for each encyclopedia that is in the catalog and on disk."""
+        cat = self.catalog_fn()
+        col_dir = self.lib / 'collections'
+        try:
+            col_m = col_dir.stat().st_mtime_ns
+        except OSError:
+            col_m = None
+        cat_key = (id(cat['by_id']), cat.get('mtime'), col_m)
+        cached = self._files_cache
+        if cached is not None and cached[0] == cat_key:
+            return cached[1]
         out = {}
-        for r in self.catalog_fn()['by_id'].values():
+        for r in cat['by_id'].values():
             if r['kind'] == 'zim' and r.get('path', '').startswith('collections/'):
                 name = r['path'].split('/', 1)[1]
                 if (self.lib / r['path']).is_file():
                     out[name] = r
+        self._files_cache = (cat_key, out)
         return out
 
     # ---------------------------------------------------------------- shelf --
@@ -249,6 +332,14 @@ class Encyclopedias:
             return None
         return tuple(doc_id[len(ARTICLE_PREFIX):].split('/', 1))
 
+    def _build_record(self, doc_id, name, path, zr, art):
+        ed = _EDITION_RE.search(name)
+        return {'id': doc_id, 'kind': 'article', 'title': art['title'], 'publisher': zr.get('publisher'),
+                'collection': zr.get('collection'), 'category': 'encyclopedias', 'encyclopedia': zr.get('title'),
+                'path': 'zim/' + self.wiki_path(name, path),
+                'edition': ed.group(1) if ed else None,
+                'notes': 'Community-written encyclopedia article: check safety-critical steps against a manual.'}
+
     def record(self, doc_id):
         """A catalog-shaped record for an article, or None. Its publisher and collection are the encyclopedia's."""
         parts = self.split_id(doc_id)
@@ -259,11 +350,7 @@ class Encyclopedias:
         art = zr and self.article(name, path)
         if not art:
             return None
-        return {'id': doc_id, 'kind': 'article', 'title': art['title'], 'publisher': zr.get('publisher'),
-                'collection': zr.get('collection'), 'category': 'encyclopedias', 'encyclopedia': zr.get('title'),
-                'path': 'zim/' + self.wiki_path(name, path),
-                'edition': re.search(r'_(\d{4}-\d\d)\.zim$', name).group(1) if re.search(r'_(\d{4}-\d\d)\.zim$', name) else None,
-                'notes': 'Community-written encyclopedia article: check safety-critical steps against a manual.'}
+        return self._build_record(doc_id, name, path, zr, art)
 
     def article(self, name, path, lead_only=False):
         """{'title', 'path', 'sections': [(heading, text)], 'passages': [(heading, text)]} for an article (redirects followed), or None.
@@ -295,64 +382,109 @@ class Encyclopedias:
         return art
 
     # --------------------------------------------------------------- search --
-    def candidates(self, words, groups):
-        """(name, path) of articles the encyclopedias' own indexes find, most specific first and every encyclopedia in
-        turn: articles with every word, titles naming an idea (or one of its everyday synonyms), then articles with all
-        words but one."""
+    def _iter_candidates(self, words, groups):
+        """Yield (name, path) candidates lazily in priority order so callers that only need CANDIDATES stop early."""
         from libzim.search import Query, Searcher
         from libzim.suggestion import SuggestionSearcher
-        out, seen, arcs = [], set(), []
+        seen, arcs = set(), []
         for name in self.files():
             try:
                 arcs.append((name, self.archive(name)))
             except Exception:  # one damaged file must not cost the answers from the others
                 pass
 
-        def add(name, find):
-            try:
-                paths = list(find())
-            except Exception:
-                return
-            for path in paths:
-                if (name, path) not in seen:
-                    seen.add((name, path))
-                    out.append((name, path))
-
         def ft(arc, ws, n):
-            return [r.path for r in Searcher(arc).search(Query().set_query(' '.join(ws))).get_results(0, n)]
+            try:
+                return [r.path for r in Searcher(arc).search(Query().set_query(' '.join(ws))).get_results(0, n)]
+            except Exception:
+                return ()
+
         for name, arc in arcs:
             if arc.has_fulltext_index:
-                add(name, lambda: ft(arc, words, PER_ZIM))
+                for path in ft(arc, words, PER_ZIM):
+                    if (name, path) not in seen:
+                        seen.add((name, path))
+                        yield (name, path)
+        sws = list(dict.fromkeys(w for g in groups for w in g[:3] if len(w) > 3))
         for name, arc in arcs:
             if arc.has_title_index:
-                for w in [w for g in groups for w in g[:3] if len(w) > 3]:
-                    add(name, lambda: SuggestionSearcher(arc).suggest(w).get_results(0, 2))
+                for w in sws:
+                    try:
+                        paths = SuggestionSearcher(arc).suggest(w).get_results(0, 2)
+                    except Exception:
+                        continue
+                    for path in paths:
+                        if (name, path) not in seen:
+                            seen.add((name, path))
+                            yield (name, path)
         if 2 < len(words) <= 7:
             for name, arc in arcs:
                 if arc.has_fulltext_index:
                     for i in range(len(words)):
-                        add(name, lambda: ft(arc, words[:i] + words[i + 1:], 2))
-        return out
+                        for path in ft(arc, words[:i] + words[i + 1:], 2):
+                            if (name, path) not in seen:
+                                seen.add((name, path))
+                                yield (name, path)
+
+    def candidates(self, words, groups):
+        """(name, path) of articles the encyclopedias' own indexes find, most specific first and every encyclopedia in
+        turn: articles with every word, titles naming an idea (or one of its everyday synonyms), then articles with all
+        words but one."""
+        return list(self._iter_candidates(words, groups))
+
+    def prepare_leads(self, words, groups):
+        """Collect up to CANDIDATES unique article openings (no Recall call), batch-committing any newly parsed leads."""
+        if not words:
+            return []
+        leads, seen, dirty = [], set(), [False]
+        try:
+            for name, path in self._iter_candidates(words, groups):
+                lead = self._lead(name, path, commit=False, dirty=dirty)
+                if lead and (name, lead[0]) not in seen:   # two candidates can redirect to one article
+                    seen.add((name, lead[0]))
+                    leads.append((name, lead))
+                if len(leads) >= CANDIDATES:
+                    break
+        finally:
+            if dirty[0]:
+                with self._lock:
+                    self._cache().commit()
+        return leads
 
     def _embed(self, keys_texts):
         """Vectors for (key, title, text) triples, reusing cached ones. None if Recall cannot answer now."""
+        np = _np()
         if not keys_texts:
             return np.zeros((0, 0))
         src = self.index.source
         found = {}
         with self._lock:
-            need = []
+            miss = []
             for k, t, x in keys_texts:
                 vec = self._vecs.get((src, k))
-                if vec is None:
-                    row = self._cache().execute(f'SELECT v FROM vec{CACHE} WHERE src=? AND zim=? AND path=? AND part=?', (src, k[0], k[1], str(k[2]))).fetchone()
-                    if row:
-                        vec = np.frombuffer(row[0], dtype=np.float16).astype(np.float32)
-                        self._vecs[(src, k)] = vec
                 if vec is not None:
+                    self._vecs.move_to_end((src, k))
                     found[k] = vec
                 else:
-                    need.append((k, t, x))
+                    miss.append((k, t, x))
+            if miss:
+                uniq = list(dict.fromkeys(k for k, _, _ in miss))
+                # Batch cache lookup in a single query using PRIMARY KEY(src, zim, path, part)
+                db = self._cache()
+                for off in range(0, len(uniq), 200):
+                    chunk = uniq[off:off + 200]
+                    cond = ' OR '.join(['(zim=? AND path=? AND part=?)'] * len(chunk))
+                    params = [src]
+                    for z, p, part in chunk:
+                        params.extend((z, p, str(part)))
+                    by_str = {(z, p, str(part)): (z, p, part) for z, p, part in chunk}
+                    for z, p, part_s, blob in db.execute(f'SELECT zim, path, part, v FROM vec{CACHE} WHERE src=? AND ({cond})', params):
+                        orig_k = by_str.get((z, p, part_s))
+                        if orig_k is not None:
+                            vec = np.frombuffer(blob, dtype=np.float16).astype(np.float32)
+                            self._vecs[(src, orig_k)] = vec
+                            found[orig_k] = vec
+            need = [(k, t, x) for k, t, x in miss if k not in found]
         if need:
             try:
                 v = self.index.recall.embed([retrieval.DOCUMENT.format(t, x) for _, t, x in need], timeout=20)
@@ -371,20 +503,14 @@ class Encyclopedias:
                     self._vecs.popitem(last=False)
         return np.stack([found[k] for k, _, _ in keys_texts])
 
-    def search(self, words, groups, qv=None, k=DEEP):
+    def search(self, words, groups, qv=None, k=DEEP, _leads=None):
         """Best article passages for a question's words: [{'doc_id', 'record', 'heading', 'text', 'sem'}], best first, one per article."""
         if not words:
             return []
         overlap = lambda x: sum(any(w in x.lower() for w in g) for g in groups)
         if qv is not None:
-            leads, seen = [], set()
-            for name, path in self.candidates(words, groups):
-                lead = self._lead(name, path)
-                if lead and (name, lead[0]) not in seen:   # two candidates can redirect to one article
-                    seen.add((name, lead[0]))
-                    leads.append((name, lead))
-                if len(leads) >= CANDIDATES:
-                    break
+            np = _np()
+            leads = _leads if _leads is not None else self.prepare_leads(words, groups)
             vecs = self._embed([((n, real, 'lead'), title, text) for n, (real, title, text) in leads]) if leads else None
             if vecs is not None:
                 lead_scores = vecs @ qv
@@ -417,6 +543,14 @@ class Encyclopedias:
                 return [h for sem, n, a, j in hits[:k] if (h := self._hit(n, a, j, sem))]
         return self._by_words(words, groups, k)
 
+    def _mem_fts_db(self):
+        db = getattr(self._mem_fts, 'db', None)
+        if db is None:
+            db = sqlite3.connect(':memory:')
+            db.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61')")
+            self._mem_fts.db = db
+        return db
+
     def _by_words(self, words, groups, k):
         """Without Recall. The encyclopedias' indexes return any article holding the words, so an article is kept only
         when its title is mostly the question's own words ("Burn" for "treat a burn", not "...treated straw as feed"),
@@ -424,19 +558,19 @@ class Encyclopedias:
         by SQLite FTS5 under its Porter stemmer: whole words, "burns" = "burn", never letters inside another word.
         Best first: the most of the question's ideas named in the title, then the largest share of the title, then the
         most ideas in one passage, then the encyclopedias' own order."""
-        cands = []
-        for name, path in self.candidates(words, groups)[:CANDIDATES]:
+        cands, seen = [], set()
+        for name, path in itertools.islice(self._iter_candidates(words, groups), CANDIDATES):
             try:   # the article a candidate leads to: "Water" may be another name for "Water quality", which is what is read
                 real = follow(self.archive(name).get_entry_by_path(path)).path
             except Exception:
                 continue
-            if (name, real) not in cands:
+            if (name, real) not in seen:
+                seen.add((name, real))
                 cands.append((name, real))
         if not cands:
             return []
-        db = sqlite3.connect(':memory:')
+        db = self._mem_fts_db()
         try:
-            db.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61')")
             anyidea = ' OR '.join('(' + match_expr([g]) + ')' for g in groups)
 
             def ideas(rowids):
@@ -446,14 +580,17 @@ class Encyclopedias:
                     for (i,) in db.execute('SELECT rowid FROM t WHERE t MATCH ?', (match_expr([g]),)):
                         n[i] += 1
                 return n
-            titles = [re.sub(r'[_/]+', ' ', path) for _, path in cands]
+            titles = [_TITLE_SEP_RE.sub(' ', path) for _, path in cands]
+            db.execute('DELETE FROM t')
             db.executemany('INSERT INTO t(rowid, x) VALUES (?,?)', enumerate(titles))
             kept = []
             for i, marked in db.execute("SELECT rowid, highlight(t, 0, '\x01', '\x02') FROM t WHERE t MATCH ?", (anyidea,)).fetchall():
-                named = sum(len(re.findall(r'\w+', span)) for span in re.findall('\x01(.*?)\x02', marked))
-                total = len([w for w in re.findall(r'\w+', titles[i].lower()) if w not in TITLE_STOP]) or 1
+                named = sum(len(_WORD_RE.findall(span)) for span in _MARK_RE.findall(marked))
+                total = len([w for w in _WORD_RE.findall(titles[i].lower()) if w not in TITLE_STOP]) or 1
                 if named / total >= TITLE_SHARE:
                     kept.append((min(1.0, named / total), i))
+            if not kept:
+                return []
             kept.sort(key=lambda x: x[1])
             named_ideas = ideas(range(len(titles)))
             db.execute('DELETE FROM t')
@@ -469,15 +606,16 @@ class Encyclopedias:
                 if n[j] >= (1 if share >= 1 else need):   # a title that is nothing but the question's words needs no more
                     hits.append((named_ideas[i], share, n[j], cands[i][0], a, j))
         finally:
-            db.close()
+            db.execute('DELETE FROM t')
         hits.sort(key=lambda h: (-h[0], -h[1], -h[2]))   # stable: ties stay in the encyclopedias' own order
         return [h for _, _, _, name, a, j in hits[:k] if (h := self._hit(name, a, j, None))]
 
     def _hit(self, name, art, j, sem):
-        doc_id = self.doc_id(name, art['path'])
-        rec = self.record(doc_id)
-        if not rec:
+        zr = self.files().get(name)
+        if not zr:
             return None
+        doc_id = self.doc_id(name, art['path'])
+        rec = self._build_record(doc_id, name, art['path'], zr, art)
         heading, text = art['passages'][j]
         return {'doc_id': doc_id, 'record': rec, 'heading': heading, 'text': text, 'sem': sem}
 

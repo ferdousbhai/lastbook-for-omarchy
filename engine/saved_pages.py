@@ -87,6 +87,11 @@ _ATTRIBUTE = re.compile(rb"""([^\s=/>"']+)(\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+))
 _RAW_TEXT = (b'style', b'title', b'textarea', b'xmp', b'noembed', b'noframes', b'iframe')   # what is inside these is not markup
 _SCRIPT_URL = re.compile(rb'[\x00-\x20]*(?:javascript|vbscript)[\x00-\x20]*:', re.I)
 _WEB_URL = re.compile(rb'[\x00-\x20]*(?:[a-z][a-z0-9+.\-]*:|[/\\][/\\])', re.I)   # http:, mailto:, //host and the like: any address that leaves the encyclopedia
+_MAYBE_CODE_ATTR = re.compile(rb"""(?:^|[\s=/>"'])on[^\s=/>"']|script|&""", re.I)
+_END_HEAD = re.compile(rb'</head>', re.I)
+_HAS_GALLERY = re.compile(rb'image-gallery', re.I)
+_HAS_BUTTON = re.compile(rb'<button\b', re.I)
+_HAS_TRACK = re.compile(rb'<track\b', re.I)
 
 
 def _no_code_attribute(m):
@@ -119,7 +124,7 @@ def article(data):
     if b'\0' in data[:512]:   # UTF-16: none of this would match
         return data
     data = no_hints(data)
-    low = data.lower()
+    low = None
     out, pos, scan, end = [], 0, 0, _upto(data)
     bare_a = False   # the open <a> was a web link and lost its tag, so its end tag goes too
     while True:
@@ -148,17 +153,24 @@ def article(data):
             continue
         if name == b'script':
             out.append(data[pos:m.start()])
-            close = low.find(b'</script', scan) if not m.group(0).endswith(b'/>') else -2   # <script/> closes itself only in a drawing
+            if not m.group(0).endswith(b'/>'):
+                if low is None:
+                    low = data.lower()
+                close = low.find(b'</script', scan)
+            else:
+                close = -2   # <script/> closes itself only in a drawing
             gt = data.find(b'>', close) if close >= 0 else -1
             pos = scan = scan if close == -2 else gt + 1 if gt >= 0 else len(data)   # '</script' with no '>' after it: the rest goes, as with no end tag
             continue
         if name in _RAW_TEXT:
+            if low is None:
+                low = data.lower()
             close = low.find(b'</' + name, scan)
             if close < 0:
                 break
             scan = close
         attrs = m.group(3)
-        if len(attrs) <= MAX_TAG and (b'on' in attrs.lower() or b'script' in attrs.lower() or b'&' in attrs):
+        if attrs and len(attrs) <= MAX_TAG and _MAYBE_CODE_ATTR.search(attrs):
             clean = _ATTRIBUTE.sub(_no_code_attribute, attrs)
             if clean != attrs:
                 out += [data[pos:m.start(3)], clean]
@@ -247,9 +259,9 @@ def own_look(data):
 
 def article_look(data, look=None):
     """An encyclopedia page (HTML) with ARTICLE_LOOK added at the end of its head, or at its end when it has no head."""
-    at = data.lower().find(b'</head>', 0, _upto(data) or len(data))
+    m = _END_HEAD.search(data, 0, _upto(data) or len(data))
     look = look or ARTICLE_LOOK
-    return data[:at] + look + data[at:] if at >= 0 else data + look
+    return data[:m.start()] + look + data[m.start():] if m else data + look
 
 
 def _saved_copy(a, links):
@@ -295,9 +307,9 @@ def _gallery_links(base, inner):
 
 
 def _galleries(data):
-    low = data.lower()
-    if b'image-gallery' not in low:
+    if not _HAS_GALLERY.search(data):
         return data
+    low = data.lower()
     out, pos, scan, end = [], 0, 0, _upto(data)
     while True:
         m = _DIV.search(data, scan, end)
@@ -321,6 +333,8 @@ def _galleries(data):
 
 def _drawers(data):
     """A slide-in drawer opens by a plain in-page link and the CSS's :target. Attributes in either order."""
+    if not _HAS_BUTTON.search(data):
+        return data
     low = data.lower()
     out, pos, scan, end = [], 0, 0, _upto(data)
     while True:
@@ -371,7 +385,7 @@ def rewrite(data, read_local=None, links=None):
     data = _galleries(data)
     data = _drawers(data)
     track = None
-    if b'<track' in data.lower():
+    if _HAS_TRACK.search(data):
         end = _upto(data)
         for t in _TRACK.finditer(data, 0, end):
             track = _TRACK_SRC.search(t.group(0)) if len(t.group(0)) <= MAX_TAG else None

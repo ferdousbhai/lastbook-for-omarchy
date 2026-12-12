@@ -23,14 +23,12 @@ over in-memory streams. The routes the window uses:
 The command line (app/cli.py) calls the helpers here directly (hybrid, places, near, page_texts, transcript).
 Nothing in library-data is written. Caches go to derived/cache.
 """
-import contextlib, functools, html, io, json, math, os, re, sqlite3, struct, sys, threading, traceback, unicodedata, urllib.parse, zlib
+import functools, html, io, json, math, os, re, sqlite3, struct, sys, threading, time, unicodedata, urllib.parse, zlib
 from pathlib import Path
 
 import engine.paths as lastbook_paths  # noqa: E402  (data folder and program folder can differ in the packaged app)
 from engine.paths import ro_uri  # noqa: E402
-from engine import saved_pages, map_pois  # noqa: E402
-from engine.setup import api as setup_api  # noqa: E402  (the one module that may download: only when the person asks)
-from engine.setup import maps as setup_maps  # noqa: E402  (the street-level regions setup offers, with their boxes)
+from engine import map_pois  # noqa: E402
 HERE = lastbook_paths.DATA  # holds derived/
 APP = lastbook_paths.APP  # holds content/
 LIB = lastbook_paths.LIB
@@ -44,8 +42,9 @@ ENC = None    # encyclopedia.Encyclopedias (ZIM articles as passages), created i
 _pdf_lock = threading.Lock()  # PDFium is not thread-safe
 
 # ---------------------------------------------------------------- catalog ----
-_cat = {'mtime': 0, 'by_id': {}, 'by_path': {}, 'video_tx': {}, 'thumbs': {}}
+_cat = {'mtime': 0, 'by_id': {}, 'by_path': {}, 'video_tx': {}, 'thumbs': {}, 'thumbs_ok': {}, 'pub': {}, 'shelves': None}
 _cat_lock = threading.Lock()
+_topics_cache = {'key': None, 'data': None}
 
 
 _excl = {'mtime': None, 'ids': set()}
@@ -106,7 +105,8 @@ def catalog():
                 if r['kind'] == 'metadata' and r.get('video_path') and r.get('thumbnail_path'):
                     thumbs[r['video_path']] = r['thumbnail_path']
             links = {r[k]: r['path'] for r in recs for k in ('source_url', 'final_url') if r.get(k) and isinstance(r[k], str)}   # saved_pages.rewrite
-            _cat.update(loaded=True, mtime=m, by_id=by_id, by_path={r['path']: r for r in recs}, video_tx=tx, thumbs=thumbs, links=links)
+            _cat.update(loaded=True, mtime=m, by_id=by_id, by_path={r['path']: r for r in recs}, video_tx=tx, thumbs=thumbs,
+                        thumbs_ok={}, pub={}, shelves=None, links=links)
     return _cat
 
 
@@ -142,6 +142,15 @@ _YEAR_TITLE = re.compile(r'\b(19[5-9]\d|20[0-2]\d)\b')
 _CLEAN_NUM = re.compile(r'^(\d{3}(\s\d+)?)\s+')
 _CLEAN_PDF = re.compile(r'\.pdf$', re.I)
 _CLEAN_IDENT = re.compile(r'[\w\-]+')
+_WS_RE = re.compile(r'\s+')
+_WORD_RE = re.compile(r"[\w'-]+")
+_QWORD_RE = re.compile(r'[a-z0-9-]{3,}')
+_MODEL_RE = re.compile(r'[a-z0-9-]+')
+_DIGIT_RE = re.compile(r'\d')
+_ALPHA_RE = re.compile(r'[a-z]')
+_SPANISH_RE = re.compile(r'Spanish|español|\bkit de\b', re.I)
+_INDEX_TITLE_RE = re.compile(r'^index$|front matter|table of contents|credits|^contents', re.I)
+_FTS_SYNTAX_RE = re.compile(r'fts5: syntax error|unterminated string|no such column|unknown special query')
 
 
 def year_of(r):
@@ -158,13 +167,30 @@ def public(r, cat=None):
     """The fields the window needs, with friendly labels. Never includes local auth or worker state."""
     if not r:
         return None
+    rid = r.get('id')
+    if cat is None:
+        cat = catalog()
+    pub_cache = cat.get('pub')
+    if pub_cache is not None and rid in pub_cache and cat['by_id'].get(rid) is r:
+        return dict(pub_cache[rid])
     t, _ = trust(r)
     out = {'id': r['id'], 'title': clean_title(r), 'kind': r['kind'], 'kindLabel': kind_label(r),
            'publisher': r.get('publisher'), 'path': r['path'],
            'pages': r.get('pages') or r.get('slides'), 'duration': r.get('duration'), 'year': year_of(r), 'trust': t}
     if r['kind'] == 'video':
-        th = (cat or catalog())['thumbs'].get(r['path'])
-        out['thumb'] = th if th and (LIB / th).is_file() else None
+        vpath = r['path']
+        thumbs_ok = cat.get('thumbs_ok')
+        if thumbs_ok is not None and vpath in thumbs_ok:
+            out['thumb'] = thumbs_ok[vpath]
+        else:
+            th = cat['thumbs'].get(vpath)
+            resolved = th if th and (LIB / th).is_file() else None
+            if thumbs_ok is not None:
+                thumbs_ok[vpath] = resolved
+            out['thumb'] = resolved
+    if pub_cache is not None and cat['by_id'].get(rid) is r:
+        pub_cache[rid] = out
+        return dict(out)
     return out
 
 
@@ -182,15 +208,20 @@ TOPIC_ORDER = ('hurt', 'disaster', 'water', 'shelter', 'food', 'power', 'sanitat
 
 
 def topics():
-    out = []
     rank = {name: i for i, name in enumerate(TOPIC_ORDER)}
-    for f in sorted((APP / 'content' / 'topics').glob('*.json'), key=lambda f: (rank.get(f.stem, len(rank)), f.stem)):
+    files = sorted((APP / 'content' / 'topics').glob('*.json'), key=lambda f: (rank.get(f.stem, len(rank)), f.stem))
+    key = tuple((f.name, st.st_mtime_ns, st.st_size) for f in files for st in (f.stat(),))
+    if _topics_cache['key'] == key:
+        return _topics_cache['data']
+    out = []
+    for f in files:
         try:
             t = json.loads(f.read_text(encoding='utf-8'))
         except ValueError as e:
             out.append({'id': f.stem, 'error': str(e)})
             continue
         out.append(t)
+    _topics_cache['key'], _topics_cache['data'] = key, out
     return out
 
 
@@ -329,8 +360,8 @@ def query_groups(q):
         if rx.search(q):
             phrase_groups += g if isinstance(g[0], list) else [g]
             q = rx.sub(' ', q)
-    words = [w.lower() for w in re.findall(r"[\w'-]+", q)]
-    words = [w.strip("'") for w in words if w.strip("'")]
+    words = [w.strip("'") for w in _WORD_RE.findall(q)]
+    words = [w for w in words if w]
     content = [w for w in words if w not in STOP] or ([] if phrase_groups else words)
     groups = []
     for w in content:
@@ -346,18 +377,19 @@ def query_groups(q):
 _fts_tls = threading.local()
 
 
-def fts_rows(groups, limit, marks=('', ''), tokens=40, relax_below=10):
-    """Rows from the keyword index: every idea in groups must match; with fewer than relax_below rows, any idea
-    may (documents with more of them still rank higher). Rows are (doc_id, page, snippet, bm25), best first."""
+def _fts_rank(groups, limit, relax_below=10):
+    """Best-first (rowid, doc_id, page, bm25, match_expr) from the keyword index without evaluating snippet()."""
     con = _fts_con()
-    sql = (f"SELECT doc_id,page,snippet(pages,6,?,?,' … ',{int(tokens)}),bm25(pages,0,6,1,1,0,0,1) "
+    sql = ("SELECT rowid,doc_id,page,bm25(pages,0,6,1,1,0,0,1) "
            "FROM pages WHERE pages MATCH ? ORDER BY bm25(pages,0,6,1,1,0,0,1) LIMIT ?")
+    expr = fts_expr(groups)
     try:
-        rows = con.execute(sql, (*marks, fts_expr(groups), limit)).fetchall()
+        rows = [(rid, doc_id, page, score, expr) for rid, doc_id, page, score in con.execute(sql, (expr, limit)).fetchall()]
         if len(rows) < relax_below and len(groups) > 1:
-            return rows + con.execute(sql, (*marks, ' OR '.join('(' + fts_expr([g]) + ')' for g in groups), limit)).fetchall()
+            relaxed = ' OR '.join('(' + fts_expr([g]) + ')' for g in groups)
+            rows += [(rid, doc_id, page, score, relaxed) for rid, doc_id, page, score in con.execute(sql, (relaxed, limit)).fetchall()]
     except sqlite3.OperationalError as e:
-        if re.search(r'fts5: syntax error|unterminated string|no such column|unknown special query', str(e)):
+        if _FTS_SYNTAX_RE.search(str(e)):
             return []  # a question FTS5 cannot parse matches nothing
         # An index with no table or one that cannot be read is not "no results": the library is damaged, and says so.
         raise LibraryError(f'The keyword index (library-data/search.sqlite) cannot be searched: {e}.') from None
@@ -366,11 +398,30 @@ def fts_rows(groups, limit, marks=('', ''), tokens=40, relax_below=10):
     return rows
 
 
+def _fts_snippet(rowid, expr, marks=('', ''), tokens=40):
+    row = _fts_con().execute(
+        f"SELECT snippet(pages,6,?,?,' … ',{int(tokens)}) FROM pages WHERE pages MATCH ? AND rowid=?",
+        (*marks, expr, rowid)).fetchone()
+    return row[0] if row else ''
+
+
+def fts_rows(groups, limit, marks=('', ''), tokens=40, relax_below=10):
+    """Rows from the keyword index: every idea in groups must match; with fewer than relax_below rows, any idea
+    may (documents with more of them still rank higher). Rows are (doc_id, page, snippet, bm25), best first."""
+    return [(doc_id, page, _fts_snippet(rid, expr, marks, tokens), score)
+            for rid, doc_id, page, score, expr in _fts_rank(groups, limit, relax_below)]
+
+
 def _fts_con():
     """This thread's read-only connection to the keyword index, the pack's own search.sqlite."""
     con = getattr(_fts_tls, 'con', None)
-    if con is None:
-        con = _fts_tls.con = sqlite3.connect(ro_uri(library.DB), uri=True, check_same_thread=False)
+    if con is None or getattr(_fts_tls, 'db', None) != library.DB:
+        if con is not None:
+            con.close()
+        con = sqlite3.connect(ro_uri(library.DB), uri=True, check_same_thread=False)
+        con.execute('PRAGMA mmap_size = 268435456')
+        con.execute('PRAGMA temp_store = MEMORY')
+        _fts_tls.con, _fts_tls.db = con, library.DB
     return con
 
 
@@ -384,12 +435,12 @@ def _find(q, kind, limit, _cat_version, _excl_version):
     groups = query_groups(q)[1]
     if not groups:
         return {'q': q, 'results': []}
-    rows = fts_rows(groups, 600, ('\u0001', '\u0002'), 28, relax_below=8)
+    rows = _fts_rank(groups, 600, relax_below=8)
     full = catalog()
     cat, by_path = full['by_id'], full['by_path']
     docs = {}
     allowed = KIND_FILTERS.get(kind)
-    for doc_id, page, snip, score in rows:
+    for rid, doc_id, page, score, expr in rows:
         r = cat.get(doc_id)
         if not r or r['kind'] == 'metadata':
             continue
@@ -403,24 +454,25 @@ def _find(q, kind, limit, _cat_version, _excl_version):
         if not d:
             d = docs[r['id']] = {'r': r, 'score': 0.0, 'hits': []}
         if len(d['hits']) < 3 and not any(h['page'] == page for h in d['hits']):
-            d['hits'].append({'page': page if r['kind'] == 'pdf' else None, 'snippet': snip})
+            d['hits'].append({'page': page if r['kind'] == 'pdf' else None, 'rowid': rid, 'expr': expr})
         d['n'] = d.get('n', 0) + 1
         if d['n'] == 1:
             d['score'] = -score
         elif d['n'] <= 4:
             d['score'] += -score * 0.1  # a little credit for a few more matching pages, not for sheer length
     out = []
+    q_clinical = bool(CLINICAL.search(q))
     for d in docs.values():
         r = d['r']
         t, w = trust(r)
         title = r['title'].lower()
         tb = sum(1 for g in groups if any(x in title for x in g)) / len(groups)
         s = d['score'] * w * (1 + tb)
-        if re.search(r'Spanish|español|\bkit de\b', r['title'] + r.get('notes', ''), re.I):
+        if _SPANISH_RE.search(r['title'] + r.get('notes', '')):
             s *= 0.5
-        if for_clinicians(r) and not CLINICAL.search(q):
+        if for_clinicians(r) and not q_clinical:
             s *= 0.6  # written for surgeons/clinicians; still found, but after general guidance
-        if re.search(r'^index$|front matter|table of contents|credits|^contents', clean_title(r), re.I):
+        if _INDEX_TITLE_RE.search(clean_title(r)):
             s *= 0.3  # index pages match everything but rarely answer anything
         if GENERAL.search(r['title']):
             s *= 1.25
@@ -428,14 +480,15 @@ def _find(q, kind, limit, _cat_version, _excl_version):
     out.sort(key=lambda x: -x[0])
     results = []
     for s, d in out[:limit]:
-        p = public(d['r'])
-        p['hits'] = [{'page': h['page'], 'snippet': clean_snip(h['snippet'])} for h in d['hits']]
+        p = public(d['r'], full)
+        p['hits'] = [{'page': h['page'], 'snippet': clean_snip(_fts_snippet(h['rowid'], h['expr'], ('\u0001', '\u0002'), 28))}
+                     for h in d['hits']]
         results.append(p)
     return {'q': q, 'results': results}
 
 
 def clean_snip(s):
-    s = html.escape(re.sub(r'\s+', ' ', s or '')).replace('\u0001', '<mark>').replace('\u0002', '</mark>')
+    s = html.escape(_WS_RE.sub(' ', s or '')).replace('\u0001', '<mark>').replace('\u0002', '</mark>')
     return s
 
 
@@ -446,12 +499,12 @@ def _fts(q, limit=80):
     return [row[:3] for row in fts_rows(groups, limit)] if groups else []
 
 
-def _src(r, page=None, t=None, excerpt='', excerpt_len=600, **extra):
+def _src(r, page=None, t=None, excerpt='', excerpt_len=600, cat=None, **extra):
     """A passage of catalog record r with where it came from: what search results and `lastbook search` carry."""
-    pub = public(r)
+    pub = public(r, cat)
     d = {'doc_id': r['id'], 'title': pub['title'], 'publisher': pub['publisher'], 'year': pub['year'], 'kind': r['kind'],
          'trust': pub['trust'], 'pages': pub['pages'], 'page': page if r['kind'] == 'pdf' else None, 't': t,
-         'excerpt': re.sub(r'\s+', ' ', excerpt or '')[:excerpt_len], 'notes': (r.get('notes') or '')[:300]}
+         'excerpt': _WS_RE.sub(' ', excerpt or '')[:excerpt_len], 'notes': (r.get('notes') or '')[:300]}
     if r['kind'] == 'video':
         d.update(duration=pub.get('duration'), thumb=pub.get('thumb'))
     elif r['kind'] == 'article':
@@ -475,11 +528,51 @@ def _allowed(kind):
     return lambda d: d in cat and cat[d]['kind'] not in ('metadata', 'zim') and (ok is None or cat[d]['kind'] in ok)
 
 
+_hybrid_pool = None
+_hybrid_pool_lock = threading.Lock()
+
+
+def _get_hybrid_pool():
+    global _hybrid_pool
+    if _hybrid_pool is None:
+        with _hybrid_pool_lock:
+            if _hybrid_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _hybrid_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='lb-search')
+    return _hybrid_pool
+
+
+def _recall_will_wait(q):
+    """True when INDEX.query_vector(q) is expected to make a live socket call to Recall (not cached, not known down)."""
+    recall = getattr(INDEX, 'recall', None)
+    if recall is None or not getattr(INDEX, 'source', None) or not INDEX.status.get('chunks'):
+        return False
+    if q in getattr(INDEX, '_qcache', ()):
+        return False
+    return time.time() >= getattr(recall, 'down_until', 0.0) and getattr(recall, 'path', Path()).exists()
+
+
 def hybrid(q, k=8, kind='any'):
     """Best passages for q from keyword and meaning-based search, fused, with provenance."""
     cat = catalog()
+    by_id, by_path = cat['by_id'], cat['by_path']
+    only_articles = kind == 'encyclopedia'
     allowed = _allowed(kind)
-    qv = INDEX.query_vector(q)  # once: each embedding is a round trip to Recall
+    content, groups = query_groups(q)
+    want_enc = bool(ENC and kind in ('any', 'encyclopedia'))
+    can_prep = want_enc and bool(content) and hasattr(ENC, 'prepare_leads')
+    want_fts = not only_articles and bool(groups)
+    enc_leads = None
+    if _recall_will_wait(q) and (want_fts or can_prep):
+        qv_fut = _get_hybrid_pool().submit(INDEX.query_vector, q)
+        try:
+            fts_raw = _fts_rank(groups, 120) if want_fts else []
+            enc_leads = ENC.prepare_leads(content, groups) if can_prep else None
+        finally:
+            qv = qv_fut.result()
+    else:
+        qv = INDEX.query_vector(q)  # once: each embedding is a round trip to Recall
+        fts_raw = _fts_rank(groups, 120) if want_fts else []
     moments = {}
 
     def moment(video_id):
@@ -489,46 +582,51 @@ def hybrid(q, k=8, kind='any'):
             moments[video_id] = (best[0]['t'], best[0]['text']) if best else (None, None)
         return moments[video_id]
     kw = []
-    for doc_id, page, snip in _fts(q, 120):
-        r = cat['by_id'].get(doc_id)
+    for rid, doc_id, page, _score, expr in fts_raw:
+        r = by_id.get(doc_id)
         if not r:
             continue
         if r['kind'] == 'transcript':  # credit the video itself
-            v = cat['by_path'].get(r.get('video_path'))
+            v = by_path.get(r.get('video_path'))
             if not v:
                 continue
             doc_id, page = v['id'], None
         if not allowed(doc_id):
             continue
-        t = None
-        if cat['by_id'][doc_id]['kind'] == 'video':
+        t, passage = None, None
+        if by_id[doc_id]['kind'] == 'video':
             # The index knows which video, not when: take the video's best moment now, so that this hit and the same
             # moment found by meaning are one result (their ranks add up) and not the same passage listed twice.
             t, passage = moment(doc_id)
-            snip = passage or snip
-        kw.append((doc_id, page if cat['by_id'][doc_id]['kind'] == 'pdf' else None, t, snip))
-    sem = INDEX.semantic(qv, 80, allowed) if qv is not None else []
-    sem_l = [(s['doc_id'], s['page'] if cat['by_id'][s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem']) for s in sem]
-    content, groups = query_groups(q)
-    only_articles = kind == 'encyclopedia'
-    enc = ENC.search(content, groups, qv, k if only_articles else encyclopedia.DEEP) if ENC and kind in ('any', 'encyclopedia') else []
+        kw.append((doc_id, page if by_id[doc_id]['kind'] == 'pdf' else None, t, passage, rid, expr))
+    sem = INDEX.semantic(qv, 80, allowed) if qv is not None and not only_articles else []
+    sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem']) for s in sem]
+    if want_enc:
+        enc_k = k if only_articles else encyclopedia.DEEP
+        enc = ENC.search(content, groups, qv, enc_k, _leads=enc_leads) if enc_leads is not None else ENC.search(content, groups, qv, enc_k)
+    else:
+        enc = []
     recs = {e['doc_id']: e['record'] for e in enc if e.get('record')}
-    rec = lambda d: cat['by_id'].get(d) or recs.get(d)
+    rec = lambda d: by_id.get(d) or recs.get(d)
     key = lambda d, p, t: (d, p, None if t is None else int(t // 45))
-    qwords = [w for w in re.findall(r'[a-z0-9-]{3,}', q.lower()) if w not in STOP]
-    models = [w for w in re.findall(r'[a-z0-9-]+', q.lower()) if re.search(r'\d', w) and re.search(r'[a-z]', w) and len(w) >= 3]
+    ql = q.lower()
+    qwords = [w for w in _QWORD_RE.findall(ql) if w not in STOP]
+    models = [w for w in _MODEL_RE.findall(ql) if _DIGIT_RE.search(w) and _ALPHA_RE.search(w) and len(w) >= 3]
     lists = [('keyword', [key(*x[:3]) for x in kw]), ('meaning', [key(*x[:3]) for x in sem_l]),
              ('encyclopedia', [key(e['doc_id'], None, None) for e in enc])]
     fused = retrieval.rrf(lists)
     text = {}
-    for d, p, t, snip in kw:
-        text.setdefault(key(d, p, t), {'excerpt': snip, 't': t})
+    for d, p, t, passage, rid, expr in kw:
+        kkey = key(d, p, t)
+        if kkey not in text:
+            text[kkey] = {'excerpt': passage, 't': t} if passage is not None else {'rowid': rid, 'expr': expr, 't': t}
     for d, p, t, chunk, sc in sem_l:
         e = text.setdefault(key(d, p, t), {})
         e.update(excerpt=chunk, t=t, sem=round(sc, 3))  # the semantic chunk is the fuller passage
     for e in enc:
         text[key(e['doc_id'], None, None)] = {'excerpt': e['text'], 't': None, 'section': e['heading'], 'sem': e['sem']}
     out = []
+    q_clinical = bool(CLINICAL.search(q))
     for kkey, e in fused.items():
         d, p, _ = kkey
         r = rec(d)
@@ -536,7 +634,7 @@ def hybrid(q, k=8, kind='any'):
             continue
         _, weight = trust(r)
         score = e['score'] * (0.75 + 0.25 * weight)
-        if for_clinicians(r) and not CLINICAL.search(q):
+        if for_clinicians(r) and not q_clinical:
             score *= 0.55  # surgery/clinician texts after general guidance unless asked for
         title = (r['title'] + ' ' + str(r.get('model') or '')).lower()
         if models and any(m in title for m in models):
@@ -562,8 +660,11 @@ def hybrid(q, k=8, kind='any'):
                 continue
             per_doc[d] = per_doc.get(d, 0) + 1
             info = text.get(kkey, {})
+            excerpt = info.get('excerpt')
+            if excerpt is None and 'rowid' in info:
+                excerpt = _fts_snippet(info['rowid'], info['expr'])
             extra = {'section': info['section']} if info.get('section') else {}
-            res.append(_src(rec(d), p, info.get('t'), info.get('excerpt'), 900, found_by=e['ranks'], score=round(score * 1000, 2), **extra))
+            res.append(_src(rec(d), p, info.get('t'), excerpt, 900, cat=cat, found_by=e['ranks'], score=round(score * 1000, 2), **extra))
     take(out, k - 1 if articles and k >= 6 else k)
     take(articles, k)
     return res
@@ -577,7 +678,8 @@ def related(doc_id='', path='', k=5):
     path = urllib.parse.unquote(urllib.parse.urlsplit(path).path).lstrip('/')
     if path.startswith('zim/'):
         doc_id = encyclopedia.ARTICLE_PREFIX + path[4:]
-    r = record(doc_id) if doc_id else catalog()['by_path'].get(path)
+    cat = catalog()
+    r = record(doc_id) if doc_id else cat['by_path'].get(path)
     if not r:
         return []
     base = _allowed('library')
@@ -586,7 +688,7 @@ def related(doc_id='', path='', k=5):
         # Best first and no bar: FLOOR and MARGIN were measured for questions, and the nearest documents are related
         # however near they are.
         near = INDEX.semantic(v, 200, lambda d: d != r['id'] and base(d), floor=-1, margin=-2)
-        found = [_src(catalog()['by_id'][s['doc_id']]) for s in near]
+        found = [_src(cat['by_id'][s['doc_id']], cat=cat) for s in near]
     else:
         found = [s for s in hybrid(clean_title(r), 12) if s['doc_id'] != r['id']]
     out = {}
@@ -623,15 +725,21 @@ def shelf_of(r):
 
 
 def shelves():
+    cat = catalog()
+    cached = cat.get('shelves')
+    if cached is not None:
+        return [dict(s) for s in cached]
     counts = {}
-    for r in catalog()['by_id'].values():
+    for r in cat['by_id'].values():
         if r['kind'] in ('metadata', 'transcript', 'zim'):
             continue
         sid = shelf_of(r)
         bucket = counts.setdefault(sid, {'read': 0, 'video': 0})
         bucket['video' if r['kind'] == 'video' else 'read'] += 1
-    return [{'id': s, 'title': t, **counts.get(s, {'read': 0, 'video': 0})} for s, t, _ in SHELVES] + \
-        [{'id': 'other', 'title': 'Other references', **counts.get('other', {'read': 0, 'video': 0})}]
+    out = ([{'id': s, 'title': t, **counts.get(s, {'read': 0, 'video': 0})} for s, t, _ in SHELVES] +
+           [{'id': 'other', 'title': 'Other references', **counts.get('other', {'read': 0, 'video': 0})}])
+    cat['shelves'] = out
+    return [dict(s) for s in out]
 
 
 def shelf(sid):
@@ -826,12 +934,11 @@ def _near_in(regions, lat, lon, classes, limit=8):
         found, km, read = {}, NEAR_KM / 64, 0.0
         while True:
             for c, name, x, y in regions.box(lat, lon, cls, km, read):   # only the ring this step adds
-                found[(name, round(x, 5), round(y, 5))] = (c, name, x, y)
-            within = []
-            for c, name, x, y in found.values():
+                k = (name, round(x, 5), round(y, 5))
                 dist, brg = haversine(lat, lon, y, x)
-                if dist <= km:
-                    within.append({'cls': c, 'label': HELP.get(c, c), 'name': name, 'lat': y, 'lon': x, 'km': dist, 'dir': brg})
+                found[k] = (c, name, x, y, dist, brg)
+            within = [{'cls': c, 'label': HELP.get(c, c), 'name': name, 'lat': y, 'lon': x, 'km': dist, 'dir': brg}
+                      for c, name, x, y, dist, brg in found.values() if dist <= km]
             within = dedupe_named(sorted(within, key=lambda p: p['km']))
             if len(within) >= limit or km >= NEAR_KM:
                 break
@@ -876,13 +983,12 @@ def near_help(at, to=None):
     with map_pois.Regions(GEO, MAP_HELP) as regions:
         if regions.covers(*at):
             return {'covered': True, 'points': _near_in(regions, *at, MAP_HELP, 5)}
-    town = None
-    if WORLD_PLACEDB.exists():
-        with contextlib.closing(sqlite3.connect(ro_uri(WORLD_PLACEDB), uri=True)) as db:
-            town = setup_maps.nearest_town(db, *at)
-    have = {r['id']: r['bytes'] for r in setup_maps.installed(GEO)['regions']}
+    sm = _setup_maps()
+    db = _places_db()
+    town = sm.nearest_town(db, *at) if db else None
+    have = {r['id']: r['bytes'] for r in sm.installed(GEO)['regions']}
     return {'covered': False, 'points': [], 'regions': [{'id': r['id'], 'name': r['name'], 'bytes': have.get(r['id']), 'installed': r['id'] in have}
-                                                        for r in setup_maps.covering(*at, town[1] or '' if town else '')[:3]]}
+                                                        for r in sm.covering(*at, town[1] or '' if town else '')[:3]]}
 
 
 def haversine(la1, lo1, la2, lo2):
@@ -896,12 +1002,39 @@ def haversine(la1, lo1, la2, lo2):
 
 
 COORDS = re.compile(r'\s*([+-]?\d+(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d+(?:\.\d+)?)\s*')
+_LETTER_RE = re.compile(r'[^\W\d_]')
+_NON_WORD_SPACE_RE = re.compile(r'[^\w ]+')
+_SAINT_RE = re.compile(r'\bsaint\b')
+_PLACES_WORD_RE = re.compile(r'\w+')
+_places_tls = threading.local()
+
+
+def _places_db():
+    """This thread's read-only connection to world-places.sqlite, reopened if the file changes or disappears."""
+    p = WORLD_PLACEDB
+    try:
+        st = p.stat()
+        ident = (str(p), st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        con = getattr(_places_tls, 'con', None)
+        if con is not None:
+            con.close()
+            _places_tls.con = _places_tls.ident = None
+        return None
+    con = getattr(_places_tls, 'con', None)
+    if con is None or getattr(_places_tls, 'ident', None) != ident:
+        if con is not None:
+            con.close()
+        con = sqlite3.connect(ro_uri(p), uri=True)
+        con.execute('PRAGMA mmap_size = 67108864')
+        _places_tls.con, _places_tls.ident = con, ident
+    return con
 
 
 def point(q):
     """(lat, lon) of a query that is a point in decimal degrees ("-8.5069,115.2625"), None for a query that names a place
     (it has a letter in it, or no number). ValueError for one that is neither: numbers that are no point on Earth."""
-    if re.search(r'[^\W\d_]', q) or not re.search(r'\d', q):
+    if _LETTER_RE.search(q) or not _DIGIT_RE.search(q):
         return None
     m = COORDS.fullmatch(q)
     if not m or not (-90 <= float(m[1]) <= 90 and -180 <= float(m[2]) <= 180):
@@ -919,8 +1052,10 @@ def word_sets(words):
 
 def _fold(t):
     """A name as compared: lower case, no accents or punctuation, 'saint' as 'st'."""
-    t = ''.join(c for c in unicodedata.normalize('NFKD', t.lower()) if not unicodedata.combining(c))
-    return ' '.join(re.sub(r'\bsaint\b', 'st', re.sub(r'[^\w ]+', ' ', t)).split())
+    t = t.lower()
+    if not t.isascii():
+        t = ''.join(c for c in unicodedata.normalize('NFKD', t) if not unicodedata.combining(c))
+    return ' '.join(_SAINT_RE.sub('st', _NON_WORD_SPACE_RE.sub(' ', t)).split())
 
 
 def _match(db, q, row_id, name, detail, loosened):
@@ -949,18 +1084,14 @@ def places(q, limit=20):
         at = point(q)
     except ValueError:
         return []
-    db = sqlite3.connect(ro_uri(WORLD_PLACEDB), uri=True) if WORLD_PLACEDB.exists() else None
-    try:
-        if at:
-            town = setup_maps.nearest_town(db, *at) if db else None
-            detail = f'{town[2]:.0f} km from {town[0]}, {town[1]}' if town else 'A point given by its coordinates'
-            out = [{'name': ','.join(f'{v:.6f}'.rstrip('0').rstrip('.') for v in at), 'kind': 'point', 'detail': detail, 'lat': at[0], 'lon': at[1],
-                    'source': 'coordinates', 'match': 'coordinates'}]
-        else:
-            out = _places(db, q, limit) if db else []
-    finally:
-        if db:
-            db.close()
+    db = _places_db()
+    if at:
+        town = _setup_maps().nearest_town(db, *at) if db else None
+        detail = f'{town[2]:.0f} km from {town[0]}, {town[1]}' if town else 'A point given by its coordinates'
+        out = [{'name': ','.join(f'{v:.6f}'.rstrip('0').rstrip('.') for v in at), 'kind': 'point', 'detail': detail, 'lat': at[0], 'lon': at[1],
+                'source': 'coordinates', 'match': 'coordinates'}]
+    else:
+        out = _places(db, q, limit) if db else []
     with map_pois.Regions(GEO) as regions:
         for p in out:
             p['onMap'] = regions.covers(p['lat'], p['lon'])
@@ -968,7 +1099,7 @@ def places(q, limit=20):
 
 
 def _places(db, q, limit):
-    words = re.findall(r'\w+', q)
+    words = _PLACES_WORD_RE.findall(q)
     if not words:
         return []
     def find(match):
@@ -987,198 +1118,264 @@ def _places(db, q, limit):
         if len(ws) == len(words):
             full = bool(found)
     ql = _fold(q)
-    ql_words = set(ql.split())
+    ql_list = ql.split()
+    ql_words = set(ql_list)
     # The largest places (countries, regions, capitals, cities over a million: rank 0-1) with the query's words as they
     # are, not in their name or around it: in their other names. "Bombay" is Mumbai before it is a village called Bombay.
     big = ','.join(str(i) for i in dict.fromkeys(r[0][0] for r in rows if r[0][6] <= 1))
     known = {i for (i,) in db.execute(f'SELECT rowid FROM place_fts WHERE place_fts MATCH ? AND rowid IN ({big})', (phrase,))} if big else set()
 
+    folded_name = {}
+
     def order(r):
         (row_id, name, _kind, detail, *_, rank, _src), loosened = r
-        n = _fold(name)
+        n = folded_name.get(name)
+        if n is None:
+            n = folded_name[name] = _fold(name)
         known_as = row_id in known and not ql_words <= set(n.split()) | set(_fold(detail or '').split())
         # First the places the query names, alone or with their region or country after it ("Lyon, France"), and those
         # largest ones it names another way; among them the larger first (rank, then id: the gazetteer lists places
         # largest first), and of one rank a name that starts with the query.
         return loosened, not (ql == n or ql.startswith(n + ' ') or known_as), rank, not n.startswith(ql), row_id
     rows.sort(key=order)
-    seen, out = set(), []
+    seen, out, check_alt = set(), [], []
     for (row_id, name, kind, detail, lat, lon, rank, src), loosened in rows:
         k = (name.lower(), round(lat, 2), round(lon, 2))
         if k in seen:
             continue
         seen.add(k)
-        out.append({'name': name, 'kind': kind, 'detail': detail, 'lat': lat, 'lon': lon, 'source': src,
-                    'match': _match(db, q, row_id, name, detail, loosened)})
+        item = {'name': name, 'kind': kind, 'detail': detail, 'lat': lat, 'lon': lon, 'source': src, 'match': 'partial'}
+        if not loosened:
+            own = (folded_name.get(name) or _fold(name)).split()
+            around = set(_fold(detail or '').split())
+            if ql_list[:len(own)] == own and set(ql_list[len(own):]) <= around:
+                item['match'] = 'exact'
+            elif not ql_words <= around:
+                check_alt.append((row_id, item))
+        out.append(item)
         if len(out) >= limit:
             break
+    if check_alt:
+        ids = ','.join(str(rid) for rid, _ in check_alt)
+        try:
+            alts = {i for (i,) in db.execute(f'SELECT rowid FROM place_fts WHERE place_fts MATCH ? AND rowid IN ({ids})',
+                                             ('detail : "' + ' '.join(ql_list) + '"',))}
+        except sqlite3.OperationalError:
+            alts = set()
+        for rid, item in check_alt:
+            if rid in alts:
+                item['match'] = 'alternate name'
     return out
 
 
 SOURCES_PAGE = 'documents/lastbook/sources-and-permissions.html'   # every pack's own credits page, an ordinary record
 
 
+# --------------------------------------------------------------- lazy deps ----
+def _setup_maps():
+    m = globals().get('setup_maps')
+    if m is None:
+        from engine.setup import maps as m
+        globals()['setup_maps'] = m
+    return m
+
+
+def _setup_api():
+    m = globals().get('setup_api')
+    if m is None:
+        from engine.setup import api as m
+        globals()['setup_api'] = m
+    return m
+
+
+def _saved_pages():
+    m = globals().get('saved_pages')
+    if m is None:
+        from engine import saved_pages as m
+        globals()['saved_pages'] = m
+    return m
+
+
 # --------------------------------------------------------------- handler ----
-class Handler(library.Handler):
-    # The only parts of the library the window gets: no worker state, logs, tools, sign-in settings or reports.
-    LIBRARY_PREFIXES = tuple(f'/{f}/' for f in library.SERVED_FOLDERS)
-    SERVED_PREFIXES = ('/api/', '/zim/', *LIBRARY_PREFIXES)
+def _build_handler():
+    class Handler(library.Handler):
+        # The only parts of the library the window gets: no worker state, logs, tools, sign-in settings or reports.
+        LIBRARY_PREFIXES = tuple(f'/{f}/' for f in library.SERVED_FOLDERS)
+        SERVED_PREFIXES = ('/api/', '/zim/', *LIBRARY_PREFIXES)
 
-    def path_ok(self, path):
-        if '\0' in path:
-            return False
-        if path != '/reader.css' and not path.startswith(self.SERVED_PREFIXES):
-            return False
-        if path.lower().endswith('.info.json'):  # yt-dlp's .info.json can hold request headers
-            return False
-        if path.startswith('/zim/'):
-            # An entry's path is a name inside the archive, never a file path: "...middle..." is a title, not a way up.
-            # Only a part that is exactly ".." is refused. The archive's own file name is checked in engine/library.py.
-            return '..' not in path.split('/')
-        if '/..' in path:
-            return False
-        if path.startswith('/api/'):
-            return True
-        return self.file_ok(self.translate_path(self.path), folders=True)
-
-    def list_directory(self, path):
-        self.send_error(404)
-
-    def send_head(self):
-        """Only files get here: do_GET answers every /api/ and /zim/ address itself, whatever the library folder holds."""
-        page = self.saved_page_file()
-        if not page:
-            return super().send_head()
-        try:
-            links = catalog()['links']
-        except (LibraryError, OSError):     # the page still opens; its links to other saved pages lead to the web
-            links = {}
-        data = saved_pages.rewrite(Path(page).read_bytes(), self.saved_page_part, links)
-        if '/documents/lastbook/' in urllib.parse.unquote(urllib.parse.urlsplit(self.path).path):
-            data = saved_pages.own_look(data)
-        self.send_response(200)
-        self.send_header('Content-Type', self.guess_type(page))
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        return io.BytesIO(data)
-
-    def saved_page_file(self):
-        """The web page this library address shows, if it is one to serve through saved_pages.rewrite."""
-        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        if not path.startswith(self.LIBRARY_PREFIXES):
-            return None
-        page = self.translate_path(self.path)
-        if path.endswith('/'):
-            page = os.path.join(page, 'index.html')
-        ok = page.lower().endswith(('.html', '.htm')) and os.path.isfile(page) and self.file_ok(page, folders=True)
-        return page if ok and os.path.getsize(page) <= saved_pages.MAX_READ else None
-
-    def saved_page_part(self, src):
-        """A transcript a saved page names, by the same rules as asking for it directly."""
-        target = urllib.parse.urljoin(urllib.parse.urlsplit(self.path).path, src)
-        path = urllib.parse.unquote(urllib.parse.urlsplit(target).path)
-        if not target.startswith('/') or target.startswith('//') or '/..' in path or not path.startswith(self.LIBRARY_PREFIXES):
-            return None
-        real = self.translate_path(target)
-        if not (os.path.isfile(real) and self.file_ok(real, folders=True) and os.path.getsize(real) <= saved_pages.MAX_TRANSCRIPT):
-            return None
-        return Path(real).read_bytes()
-
-    def send_data(self, data, mime='application/json', status=200):
-        """engine/library.py sends every encyclopedia page through here."""
-        if status == 200 and ('html' in mime or 'svg' in mime) and urllib.parse.urlsplit(self.path).path.startswith('/zim/'):
-            data = saved_pages.article(data)
-            if 'html' in mime:
-                data = saved_pages.article_look(data)
-        super().send_data(data, mime, status)
-
-    def internal_error(self):
-        """The details go to the log. What reaches the window names no file path or user."""
-        traceback.print_exc()
-        return self.send_json({'error': f'Server error ({sys.exc_info()[0].__name__}).'}, 500)
-
-    def do_POST(self):
-        try:
-            return self.handle_post()
-        except library.CLIENT_GONE:
-            return
-        except Exception:
-            return self.internal_error()
-
-    def handle_post(self):
-        rpath = urllib.parse.urlsplit(self.path).path
-        if rpath.startswith('/api/setup/'):  # Library and downloads: engine/setup/api.py
-            return setup_api.handle(self, 'POST', rpath)
-        return self.send_json({'error': 'not found'}, 404)
-
-    def do_GET(self):
-        try:
-            url = urllib.parse.urlsplit(self.path)
-            path = urllib.parse.unquote(url.path)
-            if not self.path_ok(path):
-                return self.send_json({'error': 'not found'}, 404)
-            qs = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-            if path.startswith('/api/setup/'):
-                return setup_api.handle(self, 'GET', path)
-            if path == '/api/topics':
-                return self.send_json(topics_resolved())
-            if path == '/api/find':
-                return self.send_json(find(qs.get('q', '')[:200], qs.get('kind', 'all')))
-            if path.startswith('/api/doc/'):
-                r = catalog()['by_id'].get(path[9:])
-                return self.send_json(public(r) if r else {'error': 'This item is not in the library catalog.'}, 200 if r else 404)
-            if path.startswith('/api/transcript/'):
-                t = transcript(path[16:])
-                return self.send_json(t if t is not None else {'error': 'unknown video'}, 200 if t is not None else 404)
-            if path == '/api/retrieve':
-                try:
-                    k = max(1, min(20, int(qs.get('k', 8))))
-                except ValueError:
-                    return self.send_json({'error': 'k must be a whole number'}, 400)
-                return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', '')[:200], k, qs.get('kind', 'any'))})
-            if path == '/api/related':
-                return self.send_json({'results': related(qs.get('doc', ''), qs.get('path', ''))})
-            if path.startswith('/api/text/'):
-                r = catalog()['by_id'].get(path[10:])
-                texts = page_texts(r) if r and r['kind'] in retrieval.PAGED else None
-                return self.send_json({'pages': texts} if texts is not None else {'error': 'This item is not in the library catalog.'}, 200 if texts is not None else 404)
-            if path == '/api/search-status':
-                import cli   # app/cli.py: what `lastbook status` says of meaning search, said the same way here
-                return self.send_json(cli.meaning(sys.modules[__name__]))
-            if path == '/api/videos':
-                return self.send_json(videos_home())
-            if path == '/api/videos/all':
-                return self.send_json(videos_search(qs.get('q', '')))
-            if path == '/api/shelves':
-                return self.send_json(shelves())
-            if path.startswith('/api/shelf/'):
-                return self.send_json(shelf(path[11:]))
-            if path == '/api/places':
-                return self.send_json(places(qs.get('q', '')[:100]))
-            if path == '/api/near':
-                try:   # both points as point() reads a query, so a bad one is an error, never a point at 0,0
-                    at, to = point(f"{qs.get('lat', '')},{qs.get('lon', '')}"), point(qs['to']) if qs.get('to') else None
-                except ValueError as e:
-                    return self.send_json({'error': str(e)}, 400)
-                if at is None or (qs.get('to') and to is None):
-                    return self.send_json({'error': 'lat and lon are decimal degrees; to is LAT,LON'}, 400)
-                return self.send_json(near_help(at, to))
-            if path == '/api/encyclopedias':
-                return self.send_json(ENC.installed())
-            if path == '/api/encyclopedia/random':
-                a = ENC.random(qs.get('file'))
-                return self.send_json(a or {'error': 'No article with text was found in the encyclopedias.'}, 200 if a else 404)
-            if path == '/api/library':
-                s = json.loads((LIB / 'summary.json').read_text(encoding='utf-8'))
-                sources = (catalog()['by_path'].get(SOURCES_PAGE) or {}).get('id')
-                return self.send_json({**{k: s.get(k) for k in ('pdfs', 'pdf_pages', 'web_pages', 'videos', 'collections', 'document_bytes')}, 'sources': sources, 'index': dict(INDEX.status)})
+        def path_ok(self, path):
+            if '\0' in path:
+                return False
+            if path != '/reader.css' and not path.startswith(self.SERVED_PREFIXES):
+                return False
+            if path.lower().endswith('.info.json'):  # yt-dlp's .info.json can hold request headers
+                return False
+            if path.startswith('/zim/'):
+                # An entry's path is a name inside the archive, never a file path: "...middle..." is a title, not a way up.
+                # Only a part that is exactly ".." is refused. The archive's own file name is checked in engine/library.py.
+                return '..' not in path.split('/')
+            if '/..' in path:
+                return False
             if path.startswith('/api/'):
-                return self.send_json({'error': 'not found'}, 404)
-            return super().do_GET()
-        except library.CLIENT_GONE:
-            return
-        except Exception:  # a readable error instead of a dropped connection
-            return self.internal_error()
+                return True
+            return self.file_ok(self.translate_path(self.path), folders=True)
+
+        def list_directory(self, path):
+            self.send_error(404)
+
+        def send_head(self):
+            """Only files get here: do_GET answers every /api/ and /zim/ address itself, whatever the library folder holds."""
+            page = self.saved_page_file()
+            if not page:
+                return super().send_head()
+            try:
+                links = catalog()['links']
+            except (LibraryError, OSError):     # the page still opens; its links to other saved pages lead to the web
+                links = {}
+            sp = _saved_pages()
+            data = sp.rewrite(Path(page).read_bytes(), self.saved_page_part, links)
+            if '/documents/lastbook/' in urllib.parse.unquote(urllib.parse.urlsplit(self.path).path):
+                data = sp.own_look(data)
+            self.send_response(200)
+            self.send_header('Content-Type', self.guess_type(page))
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            return io.BytesIO(data)
+
+        def saved_page_file(self):
+            """The web page this library address shows, if it is one to serve through saved_pages.rewrite."""
+            path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            if not path.startswith(self.LIBRARY_PREFIXES):
+                return None
+            page = self.translate_path(self.path)
+            if path.endswith('/'):
+                page = os.path.join(page, 'index.html')
+            ok = page.lower().endswith(('.html', '.htm')) and os.path.isfile(page) and self.file_ok(page, folders=True)
+            return page if ok and os.path.getsize(page) <= _saved_pages().MAX_READ else None
+
+        def saved_page_part(self, src):
+            """A transcript a saved page names, by the same rules as asking for it directly."""
+            target = urllib.parse.urljoin(urllib.parse.urlsplit(self.path).path, src)
+            path = urllib.parse.unquote(urllib.parse.urlsplit(target).path)
+            if not target.startswith('/') or target.startswith('//') or '/..' in path or not path.startswith(self.LIBRARY_PREFIXES):
+                return None
+            real = self.translate_path(target)
+            if not (os.path.isfile(real) and self.file_ok(real, folders=True) and os.path.getsize(real) <= _saved_pages().MAX_TRANSCRIPT):
+                return None
+            return Path(real).read_bytes()
+
+        def send_data(self, data, mime='application/json', status=200):
+            """engine/library.py sends every encyclopedia page through here."""
+            if status == 200 and ('html' in mime or 'svg' in mime) and urllib.parse.urlsplit(self.path).path.startswith('/zim/'):
+                sp = _saved_pages()
+                data = sp.article(data)
+                if 'html' in mime:
+                    data = sp.article_look(data)
+            super().send_data(data, mime, status)
+
+        def internal_error(self):
+            """The details go to the log. What reaches the window names no file path or user."""
+            import traceback
+            traceback.print_exc()
+            return self.send_json({'error': f'Server error ({sys.exc_info()[0].__name__}).'}, 500)
+
+        def do_POST(self):
+            try:
+                return self.handle_post()
+            except library.CLIENT_GONE:
+                return
+            except Exception:
+                return self.internal_error()
+
+        def handle_post(self):
+            rpath = urllib.parse.urlsplit(self.path).path
+            if rpath.startswith('/api/setup/'):  # Library and downloads: engine/setup/api.py
+                return _setup_api().handle(self, 'POST', rpath)
+            return self.send_json({'error': 'not found'}, 404)
+
+        def do_GET(self):
+            try:
+                url = urllib.parse.urlsplit(self.path)
+                path = urllib.parse.unquote(url.path)
+                if not self.path_ok(path):
+                    return self.send_json({'error': 'not found'}, 404)
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+                if path.startswith('/api/setup/'):
+                    return _setup_api().handle(self, 'GET', path)
+                if path == '/api/topics':
+                    return self.send_json(topics_resolved())
+                if path == '/api/find':
+                    return self.send_json(find(qs.get('q', '')[:200], qs.get('kind', 'all')))
+                if path.startswith('/api/doc/'):
+                    r = catalog()['by_id'].get(path[9:])
+                    return self.send_json(public(r) if r else {'error': 'This item is not in the library catalog.'}, 200 if r else 404)
+                if path.startswith('/api/transcript/'):
+                    t = transcript(path[16:])
+                    return self.send_json(t if t is not None else {'error': 'unknown video'}, 200 if t is not None else 404)
+                if path == '/api/retrieve':
+                    try:
+                        k = max(1, min(20, int(qs.get('k', 8))))
+                    except ValueError:
+                        return self.send_json({'error': 'k must be a whole number'}, 400)
+                    return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', '')[:200], k, qs.get('kind', 'any'))})
+                if path == '/api/related':
+                    return self.send_json({'results': related(qs.get('doc', ''), qs.get('path', ''))})
+                if path.startswith('/api/text/'):
+                    r = catalog()['by_id'].get(path[10:])
+                    texts = page_texts(r) if r and r['kind'] in retrieval.PAGED else None
+                    return self.send_json({'pages': texts} if texts is not None else {'error': 'This item is not in the library catalog.'}, 200 if texts is not None else 404)
+                if path == '/api/search-status':
+                    import cli   # app/cli.py: what `lastbook status` says of meaning search, said the same way here
+                    return self.send_json(cli.meaning(sys.modules[__name__]))
+                if path == '/api/videos':
+                    return self.send_json(videos_home())
+                if path == '/api/videos/all':
+                    return self.send_json(videos_search(qs.get('q', '')))
+                if path == '/api/shelves':
+                    return self.send_json(shelves())
+                if path.startswith('/api/shelf/'):
+                    return self.send_json(shelf(path[11:]))
+                if path == '/api/places':
+                    return self.send_json(places(qs.get('q', '')[:100]))
+                if path == '/api/near':
+                    try:   # both points as point() reads a query, so a bad one is an error, never a point at 0,0
+                        at, to = point(f"{qs.get('lat', '')},{qs.get('lon', '')}"), point(qs['to']) if qs.get('to') else None
+                    except ValueError as e:
+                        return self.send_json({'error': str(e)}, 400)
+                    if at is None or (qs.get('to') and to is None):
+                        return self.send_json({'error': 'lat and lon are decimal degrees; to is LAT,LON'}, 400)
+                    return self.send_json(near_help(at, to))
+                if path == '/api/encyclopedias':
+                    return self.send_json(ENC.installed())
+                if path == '/api/encyclopedia/random':
+                    a = ENC.random(qs.get('file'))
+                    return self.send_json(a or {'error': 'No article with text was found in the encyclopedias.'}, 200 if a else 404)
+                if path == '/api/library':
+                    s = json.loads((LIB / 'summary.json').read_text(encoding='utf-8'))
+                    sources = (catalog()['by_path'].get(SOURCES_PAGE) or {}).get('id')
+                    return self.send_json({**{k: s.get(k) for k in ('pdfs', 'pdf_pages', 'web_pages', 'videos', 'collections', 'document_bytes')}, 'sources': sources, 'index': dict(INDEX.status)})
+                if path.startswith('/api/'):
+                    return self.send_json({'error': 'not found'}, 404)
+                return super().do_GET()
+            except library.CLIENT_GONE:
+                return
+            except Exception:  # a readable error instead of a dropped connection
+                return self.internal_error()
+    return Handler
+
+
+def __getattr__(name):
+    if name == 'Handler':
+        h = _build_handler()
+        globals()['Handler'] = h
+        return h
+    if name == 'setup_maps':
+        return _setup_maps()
+    if name == 'setup_api':
+        return _setup_api()
+    if name == 'saved_pages':
+        return _saved_pages()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def init(no_index=False):

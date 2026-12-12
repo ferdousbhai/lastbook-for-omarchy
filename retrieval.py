@@ -19,10 +19,25 @@ saved a few passages at a time, so an indexer that is stopped carries on where i
 import fcntl, functools, hashlib, html, json, os, re, shutil, socket, sqlite3, sys, threading, time
 from pathlib import Path
 
-import numpy as np
-
 import engine.paths as lastbook_paths
 from engine.paths import ro_uri
+
+_np_mod = None
+
+
+def _np():
+    """Import numpy only when vector math or memmap is actually needed (saves ~30 ms on CLI commands without Recall)."""
+    global _np_mod
+    if _np_mod is None:
+        import numpy as np
+        _np_mod = np
+    return _np_mod
+
+
+_WS_RE = re.compile(r'\s+')
+_WORD_RE = re.compile(r"[A-Za-z][a-z']+")
+_CUE_RE = re.compile(r'(?:(\d+):)?(\d\d):(\d\d)[.,]\d+\s+-->')
+_TAG_RE = re.compile(r'<[^>]+>')
 HERE = lastbook_paths.DATA  # holds derived/
 LIB = lastbook_paths.LIB
 IDX = HERE / 'derived' / 'index'
@@ -154,6 +169,7 @@ class Recall:
             batch = texts[i:i + size]
             reply = self.call({'op': 'embed', 'kind': 'text', 'inputs': batch}, timeout)
             self.source = reply.get('source') or self.source
+            np = _np()
             try:
                 found = reply.get('embeddings') or []
                 vecs = [e.get('vector') if isinstance(e, dict) else None for e in found]
@@ -165,16 +181,16 @@ class Recall:
             except (ValueError, TypeError, OverflowError):     # not numbers (or an integer too large for one), not rows of one width: search goes on by keyword
                 raise RecallUnavailable('invalid embedding batch') from None
             out.append(rows)
-        return np.concatenate(out) if out else np.zeros((0, 0), dtype=np.float32)
+        return _np().concatenate(out) if out else _np().zeros((0, 0), dtype=_np().float32)
 
 
 def norm_ws(s):
-    return re.sub(r'\s+', ' ', s or '').strip()
+    return _WS_RE.sub(' ', s or '').strip()
 
 
 def readable(text):
     """Skip table/spreadsheet debris and non-English runs that match every query by accident."""
-    words = re.findall(r"[A-Za-z][a-z']+", text)
+    words = _WORD_RE.findall(text)
     if len(words) < 12:
         return False
     letters = sum(len(w) for w in words)
@@ -206,12 +222,12 @@ def cues(path):
     """[[seconds, text]] for each cue of a VTT file, tags taken out, as written (auto captions repeat lines across cues)."""
     out, cur = [], None
     for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
-        m = re.match(r'(?:(\d+):)?(\d\d):(\d\d)[.,]\d+\s+-->', line)
+        m = _CUE_RE.match(line)
         if m:
             cur = [int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3)), '']
             out.append(cur)
         elif cur is not None and line.strip() and not line.strip().isdigit():
-            t = html.unescape(re.sub(r'<[^>]+>', '', line)).strip()
+            t = html.unescape(_TAG_RE.sub('', line)).strip()
             if t and not cur[1].endswith(t):
                 cur[1] = (cur[1] + ' ' + t).strip()
     return out
@@ -329,8 +345,10 @@ class Index:
         self.stop = threading.Event()      # set to end update()/build() after the batch in hand
         self.busy_pause = BUSY_PAUSE
         self.source, self.dim = None, None
-        self._mat = np.zeros((0, 0), dtype=np.float16)
-        self._active = np.zeros(0, dtype=bool)
+        self._mat = None
+        self._active = None
+        self._all_live = False
+        self._pool = None
         self._loaded = self._indexing = False
         self._ident = None
         self._qcache = {}
@@ -367,6 +385,7 @@ class Index:
             if c is not None:
                 c.close()
             c = sqlite3.connect(ro_uri(self.db_path), uri=True, timeout=30, isolation_level=None, check_same_thread=False)
+            c.execute('PRAGMA mmap_size = 134217728')
             self._tls.ro, self._tls.gen = c, self._gen
             with self.lock:
                 self._conns = [x for x in self._conns if x is not None][-64:] + [c]
@@ -375,7 +394,10 @@ class Index:
     def close(self):
         """Close the read connections (one per thread that searched). The index opens them again when asked."""
         conns, self._conns = self._conns, []
+        pool, self._pool = self._pool, None
         self._gen += 1
+        if pool is not None:
+            pool.shutdown(wait=False)
         for c in conns:
             try:
                 c.close()
@@ -440,7 +462,9 @@ class Index:
                 self._peek()
 
     def _empty(self):
+        np = _np()
         self._mat, self._active = np.zeros((0, self.dim or 0), dtype=np.float16), np.zeros(0, dtype=bool)
+        self._all_live = True
 
     def _unreadable(self, e):
         """A reader met an index file it cannot read: meaning-based search is off, everything else carries on. The next
@@ -483,6 +507,7 @@ class Index:
                 self._empty()
                 self.status.update(chunks=0, docs=0)
                 return
+            np = _np()
             try:
                 db = db or self._ro()
                 self._read_meta(db)
@@ -513,7 +538,9 @@ class Index:
             act = np.zeros(n, dtype=bool)
             act[ids[ids <= n] - 1] = True
             self._active = act
-            self.status.update(chunks=int(act.sum()), docs=docs)
+            n_live = int(act.sum())
+            self._all_live = n_live == n
+            self.status.update(chunks=n_live, docs=docs)
             self.status.pop('damaged', None)
 
     def _set_aside(self, e):
@@ -572,15 +599,26 @@ class Index:
         if not q:
             return None
         self.refresh()
-        if not self.source or not len(self.mat):
+        if not self.source:
             return None
+        if self._loaded:
+            if not len(self._mat):
+                return None
+        else:
+            if not self.status.get('chunks') or not self.dim:
+                return None
+            try:
+                if self.vec_path.stat().st_size < self.dim * 2:
+                    return None
+            except OSError:
+                return None
         v = self._qcache.get(q)
         if v is None:
             try:
                 v = self.recall.embed([QUERY.format(q)], timeout=10)[0]
             except RecallUnavailable:
                 return None
-            if self.recall.source != self.source or len(v) != self.dim:
+            if self.recall.source != self.source or len(v) != self.dim or not len(self.mat):
                 return None  # Recall moved to another model; the indexer empties and rebuilds the index
             if len(self._qcache) > 64:
                 self._qcache.clear()
@@ -588,7 +626,7 @@ class Index:
         return v
 
     # ------------------------------------------------------------ indexing --
-    def sources(self):
+    def sources(self, sort=True):
         """(doc_id, signature, priority, loader) for every text that can be searched by meaning. The signature changes
         when the text does: the catalog's hash of a document, the content of a caption file."""
         cat = self.catalog_fn()
@@ -600,7 +638,7 @@ class Index:
             k = r['kind']
             if k in PAGED:
                 sig = f"{r.get('sha256')}:{r.get('pages')}"
-                out.append((r['id'], sig, -self.trust_fn(r)[1], ('pages', r)))
+                out.append((r['id'], sig, -self.trust_fn(r)[1] if sort else 0.0, ('pages', r)))
             elif k == 'video':
                 tx = cat['video_tx'].get(r['path'])
                 vtt = vtt_for(r, cat)
@@ -609,10 +647,11 @@ class Index:
                         sig = f'vtt:{vtt}:{file_sig(LIB / vtt)}'
                     except OSError:
                         sig = f'vtt:{vtt}:unread'
-                    out.append((r['id'], sig, -self.trust_fn(r)[1], ('vtt', r, vtt)))
+                    out.append((r['id'], sig, -self.trust_fn(r)[1] if sort else 0.0, ('vtt', r, vtt)))
                 elif tx and (LIB / tx['path']).is_file():
-                    out.append((r['id'], 'tx:' + tx['sha256'], -self.trust_fn(r)[1], ('tx', r, tx)))
-        out.sort(key=lambda x: x[2])
+                    out.append((r['id'], 'tx:' + tx['sha256'], -self.trust_fn(r)[1] if sort else 0.0, ('tx', r, tx)))
+        if sort:
+            out.sort(key=lambda x: x[2])
         return out
 
     def _texts(self, doc_id, how):
@@ -661,7 +700,7 @@ class Index:
         """How much of the library the index covers, in documents: total (every document and captioned video that can be
         embedded), indexed (embedded, in their current version), no_text (read, nothing to embed), pending (still to
         embed), failed (could not be read or embedded for now: tried again in an hour), and passages. Reads only."""
-        srcs = self.sources()
+        srcs = self.sources(sort=False)
         if self.db_path.exists():
             try:
                 return self._coverage(self._ro(), srcs)[0]
@@ -773,6 +812,7 @@ class Index:
             for i in ids:
                 if i <= len(self._active):
                     self._active[i - 1] = False
+                    self._all_live = False
         return len(ids)
 
     def _failed(self, db, doc_id, sig, reason):
@@ -817,6 +857,7 @@ class Index:
         """Embed one document INDEX_BATCH passages at a time, each batch saved (rows marked 2, vectors appended) as it
         comes, so a pass that ends early loses one batch at most; the last batch makes the document live. Returns the
         number of passages embedded in this call."""
+        np = _np()
         total = len(parts)
         digest = hashlib.sha256('\x1f'.join(p[2] for p in parts).encode('utf-8', 'replace')).hexdigest()[:32]
         st = one(db, 'SELECT sig, digest, total FROM staging WHERE doc_id=?', (doc_id,))
@@ -863,6 +904,7 @@ class Index:
                 self.tx(db, w)
                 self._mat = np.memmap(self.vec_path, dtype=np.float16, mode='r', shape=(start - 1 + len(v), self.dim))
                 self._active = np.concatenate([self._active, np.zeros(len(v), dtype=bool)])
+                self._all_live = False
             made += len(batch)
             note(made, i + len(batch), total)
         with self.lock:
@@ -884,6 +926,7 @@ class Index:
                 self._active[i - 1] = False
             for i in new:
                 self._active[i - 1] = True
+            self._all_live = bool(self._active.all())
         return made
 
     def _no_text(self, db, doc_id, sig):
@@ -899,6 +942,7 @@ class Index:
             self.tx(db, w)
             for i in old:
                 self._active[i - 1] = False
+                self._all_live = False
 
     def _update_with(self, db):
         srcs = self.sources()
@@ -1075,38 +1119,84 @@ class Index:
             return None
         if not ids:
             return None
+        np = _np()
         v = m[ids].astype(np.float32).mean(axis=0)
         n = float(np.linalg.norm(v))
         return v / n if n else None
 
+    def _score_all(self, m, qv):
+        """Dot product of every float16 row in m against float32 qv using L2-sized float32 blocks, threaded for large indexes."""
+        np = _np()
+        n, dim = m.shape
+        out = np.empty(n, dtype=np.float32)
+        blk = 1024
+
+        def run_slice(bounds):
+            a, b = bounds
+            buf = np.empty((min(blk, b - a), dim), dtype=np.float32)
+            for i in range(a, b, blk):
+                chunk = m[i:min(i + blk, b)]
+                sz = len(chunk)
+                np.copyto(buf[:sz], chunk)
+                np.matmul(buf[:sz], qv, out=out[i:i + sz])
+
+        nw = min(8, os.cpu_count() or 1)
+        if n < 4096 or nw <= 1:
+            run_slice((0, n))
+            return out
+        with self.lock:
+            pool = self._pool
+            if pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                pool = self._pool = ThreadPoolExecutor(max_workers=nw, thread_name_prefix='lb-sem')
+        step = (n + nw - 1) // nw
+        futs = [pool.submit(run_slice, (i, min(i + step, n))) for i in range(0, n, step)]
+        for f in futs:
+            f.result()
+        return out
+
     def _semantic(self, qv, m, act, k, allowed, floor, doc, margin):
+        np = _np()
         db = self._ro()
+        excl = self.excluded()
         if doc:
             ids = np.array([i - 1 for (i,) in db.execute('SELECT id FROM chunk WHERE doc_id=? AND active=1 AND id<=?', (doc, len(m)))], dtype=np.int64)
             if not len(ids):
                 return []
-            s = np.full(len(m), -2.0, dtype=np.float32)
-            s[ids] = m[ids].astype(np.float32) @ qv
-            order = ids[np.argsort(-s[ids])]
+            scores = m[ids].astype(np.float32) @ qv
+            if len(scores) > k and allowed is None and doc not in excl:
+                pos = np.argpartition(-scores, k - 1)[:k]
+                pos = pos[np.argsort(-scores[pos])]
+            else:
+                pos = np.argsort(-scores)
+            order = ids[pos]
+            score_at = lambda j: float(scores[pos[j]])
+            step = min(256, max(k * 2, 16)) if allowed is None else 256
         else:
-            s = np.concatenate([m[i:i + BLOCK].astype(np.float32) @ qv for i in range(0, len(m), BLOCK)])
+            s = self._score_all(m, qv)
             live = act[:len(s)]
-            s[~live] = -2
-            if not live.any():
-                return []
-            cand = np.flatnonzero(s >= max(floor, float(np.median(s[live])) + margin))
+            if self._all_live and len(live) == len(s):
+                med = float(np.median(s))
+            else:
+                s[~live] = -2
+                if not live.any():
+                    return []
+                med = float(np.median(s[live]))
+            cand = np.flatnonzero(s >= max(floor, med + margin))
             order = cand[np.argsort(-s[cand])]
-        excl = self.excluded()
+            score_at = lambda j: float(s[order[j]])
+            step = min(256, max(k + 8, 32)) if (allowed is None and not excl) else 256
         out = []
-        for b in range(0, len(order), 256):  # fetch candidates in batches, stop once k passed the filters
-            ids = [int(i) + 1 for i in order[b:b + 256]]
+        for b in range(0, len(order), step):  # fetch candidates in batches, stop once k passed the filters
+            batch = order[b:b + step]
+            ids_q = [int(i) + 1 for i in batch]
             # active=1 again here: a passage hidden since the vectors were mapped is not returned
-            rows = {r[0]: r for r in db.execute(f"SELECT id,doc_id,page,t,text FROM chunk WHERE active=1 AND id IN ({','.join('?' * len(ids))})", ids)}
-            for i in ids:
+            rows = {r[0]: r for r in db.execute(f"SELECT id,doc_id,page,t,text FROM chunk WHERE active=1 AND id IN ({','.join('?' * len(ids_q))})", ids_q)}
+            for off, i in enumerate(ids_q):
                 row = rows.get(i)
                 if not row or row[1] in excl or (allowed and not allowed(row[1])):
                     continue
-                out.append({'doc_id': row[1], 'page': row[2], 't': row[3], 'text': row[4], 'sem': float(s[i - 1])})
+                out.append({'doc_id': row[1], 'page': row[2], 't': row[3], 'text': row[4], 'sem': score_at(b + off)})
                 if len(out) >= k:
                     return out
         return out
