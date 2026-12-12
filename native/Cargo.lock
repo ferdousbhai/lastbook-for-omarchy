@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "lastbook"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "gtk4",
  "omui",
