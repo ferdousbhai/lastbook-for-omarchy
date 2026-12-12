@@ -1,158 +1,61 @@
-# How the offline map is put together
+# Offline map architecture
 
-A guide for anyone who wants to improve the map. It says which files the window draws, what makes them, and where place
-search and `lastbook place --nearby` find their answers. All of it is made on the person's computer; upstream Lastbook's
-US map files are not used ([SETUP-API.md](SETUP-API.md#where-things-go)).
+All map files are built on-device during setup; upstream Lastbook's US-only map files are ignored and dropped ([SETUP-API.md](SETUP-API.md#where-things-go)). Network rules match the rest of the app ([Privacy and network use](../README.md#privacy-and-network-use)): the window never touches the network and setup fetches only on explicit user action.
 
-The map follows the same network rules as the rest of Lastbook ([README](../README.md#privacy-and-network-use)): the
-window draws only from files on the computer and never asks the network for a tile or a place, and setup makes the files
-when the person asks for them.
+## Map files (`derived/geo/`)
 
-## What the window draws
+Preserved across pack upgrades (`maps.ours`; not tied to any pack):
 
-| File (in `derived/geo/`) | What it holds | Made by |
+| File | Contents | Builder |
 |---|---|---|
-| `world.mbtiles` | The whole world to city level (zoom 0 to 8), about 0.6 GB | Setup, `engine/setup/maps.py` |
-| `regions-<id>.mbtiles` | Street-level detail (zoom 9 to 15) for one region the person chose | Setup, the same way |
-| `world-places.sqlite` | Place search: every country, first-level region, and place of 500 people or more (about 240,000; the seats of local governments too), those of 15,000+ with alternate names; about 40 MB | Setup, from GeoNames |
+| `world.mbtiles` | OSM vector tiles (Protomaps basemap schema), zoom 0-8 (~0.6 GB) | `engine/setup/maps.py` |
+| `regions-<id>.mbtiles` | Street-level OSM vector tiles, zoom 9-15, per chosen region | `engine/setup/maps.py` |
+| `world-places.sqlite` | GeoNames gazetteer: countries, admin1, places >= 500 pop + local seats (~240k rows; 15k+ with alternate names; ~40 MB) | `engine/setup/maps.py` |
 
-- The tiles are OpenStreetMap vector tiles in Protomaps' basemap schema, stored as MBTiles (SQLite). `native/src/map.rs`
-  opens every `regions-*.mbtiles` and `world.mbtiles`, takes each tile from the most detailed file that has it, scales a
-  coarser tile up where nothing finer exists, and draws with Cairo in the theme's colours (`native/src/mvt.rs` decodes the
-  tiles).
-- **Help points** come from the tiles' `pois` layer, from zoom 13: hospitals, clinics and doctors (H), pharmacies (+),
-  police (P), fire stations (F), drinking water (W), shelters (S), toilets (T) and food shops (M). The list is `HELP`
-  in `map.rs`, which the legend (the map bar's info button) and the nearest-help list read too. Showing another kind is
-  one line there and its word in `MAP_HELP` in `server.py`; say in the pull request why it helps someone in an
-  emergency. A click on a mark names it, with its kind and its distance from the place found (or the map centre).
-  `lastbook place --nearby` reads the same layer (below).
-- **Nearest help** (the map bar's locate button, and on its own after a place is found) lists the nearest points of each
-  kind around the place, under one heading per mark: hospitals, clinics and doctors together as Medical help, since in
-  much of the world a small place has only a clinic or a doctor. A row centres the map on its point. The window asks the
-  engine (`/api/near?lat=&lon=`, `near_help()` in `server.py`), the same `near()` as `--nearby` (below), and measures no
-  distance itself. Where no street-level map covers the place it lists no points from a map of somewhere else: it names
-  the regions whose streets would cover the place (up to three, smallest first, which the engine picks from
-  `map-regions.json`: `covering()` in `engine/setup/maps.py`) with a button to download each. A button starts the same
-  setup job Library and downloads would (`/api/setup/start` with that region; the world map too if it is missing),
-  nothing reaches the network before it is pressed, and the panel shows the job as it runs (`item_row` in `setup.rs`):
-  how far it has got, Pause and Resume, a failure in the engine's words with Try again, a disk too full, or a download
-  another window runs. Once it is done the map opens the new file and the panel lists the help around the place.
-  Library and downloads stays as a quieter button for other choices. A point in no region (out at sea) is said to have
-  nothing to download, and the person is asked to find a town.
-- Only each region's bounding box is known, and neighbours' boxes overlap (Paris lies in Picardie's and Centre's too),
-  so a region is offered where the point lies well inside its box (no nearer its edge than 15% of the way from the
-  middle), or where the nearest town's region and country in place search name it; once a country is named, regions of
-  other countries are left out (Kathmandu: Nepal, not India or China).
-- When asked for help around the map centre while the map shows more than about 50 km across (below zoom 11,
-  `PLACE_ZOOM`), the panel pins nothing: it asks for a town, with the keyboard in the find field, and lists the
-  street-level maps installed, each a row that shows its area.
-- Shown for the first time with no place requested, the map opens on the street-level map made last (its `bounds`), not
-  the whole world. Asked to show a point (`Route::MapAt`, `map:LAT,LON`), it opens there.
-- **Place search** asks the engine (`/api/places`, `places()` in `server.py`), which searches `world-places.sqlite`, or
-  takes a point as `LAT,LON` in decimal degrees. Each place says how it `match`es the query: `exact` (its name, maybe
-  with its region or country), `alternate name` (one of the other names GeoNames knows it by), `partial` (a word left
-  out, or only the start of a longer name) or `coordinates`; and `onMap`, whether an installed street-level map covers
-  it. Places are listed best first: those the query names (or, for the largest, names by an old or other name: "Bombay"
-  is Mumbai before a village called Bombay), then the larger before the smaller (`rank`: countries 0; regions, capitals
-  and cities over a million 1; then over 100,000, 15,000 and 1,000; the rest 5). Hamlets of fewer than 500, and places
-  GeoNames gives no population and no local government (some Balinese villages, such as Amed and Pemuteran), are not in
-  it: give their coordinates.
+Older installs with 15k-only gazetteers have SQLite `user_version = 0` (`maps.PLACES_VERSION = 2`); `maps.places_current()` flags them as missing so *Library and downloads* offers a ~55 MB rebuild (never fetched automatically).
 
-## How setup makes the files
+## Window rendering and UI (`native/src/map.rs`, `mvt.rs`)
 
-`engine/setup/maps.py` cuts the map out of the newest Protomaps daily build of OpenStreetMap, a PMTiles archive on
-`build.protomaps.com`. It reads the archive's directories over HTTPS range requests and fetches only the tiles wanted:
-all of them to zoom 8 for the world, and those inside a region's box for zoom 9 to 15. Place search is built from
-GeoNames' public files (`download.geonames.org`: `cities500.zip`, about 14 MB, with `countryInfo.txt` and
-`admin1CodesASCII.txt`). Every request goes through `engine/setup/download.py`.
+- Opens every `regions-*.mbtiles` (finest wins) then `world.mbtiles`, upscaling coarser tiles when needed. Hand-decodes MVT v2 (`mvt.rs`) and draws via Cairo in the active Omarchy theme's palette.
+- First open frames the most recently created `regions-*.mbtiles` (`bounds`). `Route::MapAt` (`map:LAT,LON`) opens at the requested coordinate.
+- **Help points**: read from the `pois` layer starting at zoom 13. `HELP` in `map.rs` defines icons, legend, and nearest-help groups: Medical help `H` (`hospital`, `clinic`, `doctors`), Pharmacy `+`, Fire `F`, Police `P`, Drinking water `W`, Shelter `S`, Public toilet `T`, Food shop/market `M`. Adding a kind takes one entry in `map.rs::HELP` and `server.py::MAP_HELP`.
+- **Nearest help** (`/api/near?lat=&lon=[&to=LAT,LON]`, `server.py::near_help()`): calls the same `near()` lookup as CLI `--nearby` (up to 5/kind; panel shows `PER_GROUP = 4`). Below zoom 11 (`PLACE_ZOOM`, > ~50 km view), center lookup asks for a town and lists installed regions instead of pinning. When uncovered, returns zero POIs (never shows distant maps) and lists up to 3 smallest covering regions (`maps.covering()`) with inline download buttons (standard `/api/setup/start` jobs; ocean points show none).
+- **Covering-box disambiguation**: regions only have bounding boxes that overlap neighbors (e.g., Paris inside Picardie/Centre). A region is offered if the point lies >= 15% inside its box from every edge or matches the nearest town's admin1/country; once a country is identified, foreign regions are excluded.
+- **Place search** (`/api/places`, `server.py::places()`): searches `world-places.sqlite` or parses decimal `LAT,LON`. Returns `match` (`exact`, `alternate name`, `partial`, `coordinates`) and `onMap` (bool). Ranked by match quality (large-city alternate names like "Bombay" beat small exact villages), then `rank` (0 country; 1 admin1/capital/>1M; 2 >100k; 3 >15k; 4 >1k; 5 rest). Unlisted hamlets (<500 pop, no seat) require coordinates.
 
-- A file is built beside its final name (`<name>.part`) and moved into place when complete. A paused cut, or one the
-  network failed, keeps its part file and carries on from it while the same daily map build is still the newest; Cancel
-  removes it; what a killed process leaves behind is removed at the next map job. There is no published checksum for a cut of a
-  daily build; every tile directory and the gazetteer are parsed before anything is kept.
-- The region list ships with the app (`packaging/arch/map-regions.json`, built from Geofabrik's index by
-  `tools/make_region_list.py`): 554 entries with bounding boxes, of which 541 countries and parts of large countries are
-  offered at street level (continents and the largest countries are omitted in favour of their parts). Only names and
-  boxes are taken from Geofabrik. A region across the antimeridian (Alaska, Fiji, New Zealand, the Russian Far East) is
-  two boxes, one each side of ±180, and its street map is cut from their union.
-- The person picks the areas in setup (`native/src/setup.rs`; `POST /api/setup/start {world, regions}` in
-  [SETUP-API.md](SETUP-API.md)). Lastbook measures no location; it reads the one Omarchy has (below).
-- These files belong to no pack. An upgrade to another pack keeps them (`maps.ours`).
-- A library set up before place search held villages has a gazetteer of towns of 15,000+ only. It still works, but
-  `world-places.sqlite` says which kind it is (SQLite's `user_version`, `maps.PLACES_VERSION`), and setup counts the
-  older one as missing (`maps.places_current`): Library and downloads then offers "World map and place search" again
-  (about 55 MB, since the world map is there), and adding a street-level area makes it again too. Nothing is fetched
-  until the person starts that download.
+## Cutting maps in setup (`engine/setup/maps.py`)
+
+All requests go through `engine/setup/download.py`:
+- Fetches the latest Protomaps daily PMTiles archive (`build-metadata.protomaps.dev`, `build.protomaps.com`) via HTTPS range requests: zoom 0-8 globally for `world.mbtiles`, bbox zoom 9-15 for regions.
+- Builds `world-places.sqlite` from GeoNames (`download.geonames.org`: `cities500.zip` ~14 MB, `countryInfo.txt`, `admin1CodesASCII.txt`).
+- Writes `<name>.part` and renames on completion. Pause or network failure resumes from `.part` while the same daily build stays newest; Cancel deletes `.part`; crash remnants clear on next map job. Daily cuts have no published checksum; tile directories and gazetteer are validated before swap.
+- Region catalog: `packaging/arch/map-regions.json` (554 Geofabrik boxes, 541 with `offered: true`, built by `tools/make_region_list.py`; continents and giant countries omitted in favor of sub-regions). Antimeridian regions (Alaska, Fiji, New Zealand, Russian Far East) have `w > e` and split `bboxes` unioned during extraction.
 
 Credits: map data © OpenStreetMap contributors (ODbL), tiles by Protomaps; place names from GeoNames (CC BY 4.0).
 
 ## The map offer
 
-When the computer is online, somewhere no installed street-level map covers, Lastbook offers one
-(`engine/setup/here.py`). It finds out without sending anything:
+When online and located outside all installed street maps, `engine/setup/here.py` offers covering regions with zero network requests:
 
-- Location is checked in this order:
-  - The weather location set in Omarchy (`~/.local/state/omarchy/settings/weather.json`, when it has coordinates).
-  - The town the person gave Lastbook when it asked (`places` in the app's `setup.json`, one for each time zone).
-    A new time zone is taken to mean they have travelled: the town given there is used, or asked for, and the
-    others are kept for when they are back. Nothing of this removes a map: every street map made stays installed.
-  - The system's time zone (`/etc/localtime`, with `zone1970.tab` for its main city). No time zone (UTC), no offer.
+1. **Online check**: inspects `/proc/net/route` and `/proc/net/ipv6_route` for a default route.
+2. **Location priority**:
+   - Omarchy weather location (`~/.local/state/omarchy/settings/weather.json` with coords): exact (`maps.covering` + `pick`).
+   - User-entered town in `setup.json` `places` (keyed by timezone so travel remembers prior towns and never deletes maps): exact.
+   - System timezone (`/etc/localtime` -> `zone1970.tab` main city; UTC = no offer): offers up to 6 regions (`NEAREST`); suppressed if any street map is installed within 400 km (`QUIET_KM`).
+3. **Surfacing and opt-out**: shown in setup, startup dialog (allows offline town entry when only timezone is known), and as `map_offer` in `lastbook place` / `lastbook status`. Suppressed during active/resumable downloads, when `map_offer: false` in `setup.json`, or with `LASTBOOK_MAP_OFFER=0`.
 
-  The first two are exact: the regions offered are those that cover the point (`maps.covering`, told apart by the
-  town's region and country), and `pick` names the one to choose for the person when that is sure. A time zone is only
-  an area: up to six regions around its city are offered to choose from, and nothing is offered once a street map
-  within about 400 km of the city is installed, since a time zone cannot say it is the wrong one.
-- Online status comes from checking for a default route in the kernel's routing table (`/proc/net/route`,
-  `/proc/net/ipv6_route`).
-- First-run setup and *Library and downloads* list the suggested regions under Map, one press each to pick. The
-  library's window asks in a dialog each time it opens: Not now, Don't ask again, or Download, which starts the
-  region's streets (as the Map screen's own button does) and shows *Library and downloads* for the progress. Several
-  regions are listed in the dialog, one chosen already. Where only the time zone is known and the library has place
-  search, the dialog also takes the person's town, found offline, which makes the offer exact. `lastbook place` and
-  `lastbook status` carry the same as `map_offer`, a sentence for the agent to pass on. Nothing is downloaded until the
-  person presses Download.
-- Nothing is offered while a setup download runs or waits to be resumed.
-- "Offer the street map of where this computer is", under Map in *Library and downloads* (and the dialog's *Don't ask
-  again*), maps to `map_offer` in the app's `setup.json`; when off, neither the window nor the commands offer a map.
-  `LASTBOOK_MAP_OFFER=0` disables it for one run.
+## CLI nearby help (`lastbook place --nearby`)
 
-## Nearby help from the command line
+`server.py::near()` uses `engine/map_pois.py` to scan `regions-*.mbtiles` directly: gzip-decompresses tiles (64 MiB cap `MAX_TILE`, LRU cache) and hand-decodes only the MVT v2 `pois` layer (no protobuf dependency).
 
-`lastbook place QUERY --nearby hospital,pharmacy,police` lists the nearest help points around the first place found
-(`near()` in `server.py`), or around a point: `lastbook place "-8.5069,115.2625" --nearby hospital`. They come from the
-`pois` layer of the installed street-level maps, which `engine/map_pois.py` reads: it opens every `regions-*.mbtiles`,
-unpacks the tiles around the place (gzip) and decodes that one layer by hand, as `mvt.rs` does for the window, so the
-engine needs no protocol buffer library.
+- Runs only when the top place is `exact`, `alternate name`, or `coordinates` and `covered: true`. Otherwise `nearby: []` with `nearby_note` (plus `regions_installed` if uncovered).
+- Expanding search rings start at ~2 km (`NEAR_KM / 64`) and double up to 140 km (`NEAR_KM = FULL_KM * 4`), stopping once 5 points/kind fall within the scanned radius. Uses great-circle distance, latitude-adjusted longitude spans, and antimeridian wrap.
+- **Zoom step-down**: zoom 15 out to 35 km (`FULL_KM`, every POI), then zoom 14 and 13 beyond (major hospitals only; pharmacies/clinics >35 km away will not appear).
+- Same-name POIs within ~80 m deduplicate into one entry (node + building).
+- **Kind mapping**: allowed values are `server.HELP`; aliases in `map_pois.KINDS`: `drinking_water` -> `drinking_water|water_point`, `toilet` -> `toilets`, `town_hall` -> `townhall`, `bicycle_shop` -> `bicycle`. Gotchas: OSM `shelter` is any covered spot (bus/rain shelter, hut), not an evacuation shelter; `chemist` may not sell medicines.
 
-- Help points are looked up only when the first place is an `exact`, `alternate name` or `coordinates` match, and only
-  when a street-level map covers it (`covered`). Otherwise `nearby` is empty and `nearby_note` says why in a sentence;
-  for a place no map covers, `regions_installed` lists the regions there are. So an empty `nearby` with `covered: true`
-  means the map has no such point within reach.
-- The search reaches out from about 2 km each way, doubling each step up to about 140 km (`NEAR_KM`), and stops once
-  five points of a kind lie within the distance read, so none nearer is missed. Distances are on the ground (great
-  circle) and a box is as wide in km at 60 N as at the equator; it goes on across the antimeridian. Out to about 35 km
-  (`FULL_KM`) it reads zoom 15, which holds every point. Each doubling beyond that reads one zoom coarser (14, then 13),
-  where the map keeps the larger points: the main hospitals, but few or no pharmacies, clinics or police stations. So a
-  pharmacy more than about 35 km away is not found, and a far hospital may not be the nearest one. A lookup takes well
-  under a second.
-- A kind is OpenStreetMap's tag value as the tiles carry it (`hospital`, `clinic`, `doctors`, `pharmacy`, `police`,
-  `fire_station`, `supermarket`, `fuel`…). Where `--nearby`'s word differs, `KINDS` in `map_pois.py` maps it:
-  `drinking_water` also takes `water_point`, `toilet` is `toilets`, `town_hall` is `townhall`, `bicycle_shop` is
-  `bicycle`. The words `--nearby` accepts are `HELP` in `server.py`, and only kinds the street maps carry belong there.
-  `shelter` is OpenStreetMap's `amenity=shelter`, a roofed structure (bus or rain shelter, hut, guard post), not an
-  emergency or evacuation shelter, and its label says so; `chemist` is a drugstore that may sell no medicines.
-- The same name within about 80 m is one point (a pharmacy mapped as a node and as a building).
-- The window's nearest-help list is the same lookup, for the kinds the map marks (`MAP_HELP`, five of each).
+## Testing map changes
 
-## Checking a map change
-
-- A change to how the map draws is a change you can see: include screenshots in a light and a dark theme.
-- `app.tests.test_maps` covers the PMTiles addressing and directory parsing behind the cut, that an upgrade keeps the
-  person's map files, and the help points read back out of a made-up street map (across the antimeridian, at 60 N, and
-  from damaged tiles); `app.tests.test_cli` asks `place` and `place --nearby` of one, by name and by coordinates, and
-  `app.tests.test_map_near` asks `/api/near` through the bridge, and the regions offered for a point. `native/dev/qa/map.jsonl`
-  drives the Map screen over the made-up town of `native/dev/seed.py` (Mapton, with a street map) and one without
-  (Testville); `offer.jsonl` and `offer-town.jsonl` drive the map offer's dialog from a weather location and from a time zone;
-  `map-download.jsonl` downloads Testville's streets from the panel over a stand-in engine that makes the
-  download up. `bin/test` runs them with the window's tests.
-- Nothing a contributor adds may make the app open a connection outside setup's downloader.
+- `app/tests/test_maps.py` (PMTiles math/directories, upgrade preservation, POI decoding across antimeridian/60 N/damaged tiles), `test_cli.py` (`place --nearby`), `test_map_near.py` (`/api/near`, region suggestions).
+- QA scripts in `native/dev/qa/`: `map.jsonl` (Mapton covered vs Testville uncovered from `native/dev/seed.py`), `offer.jsonl`, `offer-town.jsonl`, `map-download.jsonl`.
+- Rendering changes require light and dark screenshots (`native/dev/preview.sh`).

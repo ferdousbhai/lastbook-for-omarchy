@@ -1,104 +1,64 @@
-# The engine
+# Engine architecture and wire protocol
 
-The window (`native/`, Rust and GTK 4) starts the engine as a child process and talks to it over the child's standard
-input and output. The engine is Python. It opens no port and no socket of its own.
+The GTK 4 window (`native/`) spawns Python (`app/engine_pipe.py`) as a child process and exchanges JSON lines over stdin/stdout. Zero listening ports or sockets. The engine exits when stdin closes (draining in-flight requests up to 30 s).
 
-## How a request travels
+## Pipe protocol and bridge lanes
 
-1. `native/src/engine.rs` writes one JSON line: `{"id": 7, "method": "GET", "path": "/api/find?q=water"}` (a POST
-   adds `"body"`). Any other line (not a JSON object, or with no number or string as its id) is passed over.
-2. `app/engine_pipe.py` reads it and hands it to the bridge (`app/bridge.py`), which runs the engine's request handler
-   (`server.Handler`, on `engine/library.py`'s base) on a worker thread over in-memory streams. Small requests, PDF page
-   images and large files each have their own workers, so a flood of one never takes a worker from another; the small
-   requests' lane has many (48), so a slow search does not hold up a quick request behind it.
-3. The answer comes back as lines with the same id: one `head` (status and type), any number of pieces as the handler
-   writes them, and one `end`. A JSON answer's pieces are `chunk` (text); anything else comes as `b64`, byte for byte.
-   `"end": false` means the answer stopped short, and the window treats it as no answer. An answer over 64 MiB is
-   refused (403) before any of it moves, since the window holds each answer whole.
-4. A line with no id is something the engine says unasked: `{"restart": folder}` when setup has finished, and
-   `{"job": state}` each time a setup job's state changes. The window reads the job then, so it asks on a timer only
-   for a running job's progress, and only while its setup page is on screen in the window in use.
+1. **Request** (`native/src/engine.rs` -> `app/engine_pipe.py`): one JSON line `{"id": 7, "method": "GET", "path": "/api/find?q=water"}` (POST adds `"body"`, max 256 KiB in `app/bridge.py`, 64 KiB in setup). Malformed lines or missing/bool `id` are ignored.
+2. **Dispatch** (`app/bridge.py`): runs `server.Handler` (subclass of `engine/library.py::Handler`) on in-memory streams across isolated worker lanes (`LANES`):
+   - `small` (48 workers): `/api/*`, `/reader.css` (high concurrency so slow searches do not block fast calls).
+   - `render` (2 workers): `?pdf-page=N` (PDFium is lock-serialized anyway).
+   - `large` (6 workers): files, ZIM entries, PDF viewer HTML.
+3. **Response**: lines sharing `id`: one `{"id", "head": status, "type": mime}`, zero or more `{"id", "chunk": str}` (UTF-8 text for `application/json`) or `{"id", "b64": str}` (raw bytes for all other types, <= 1 MiB chunks), and one `{"id", "end": bool}`. `"end": false` means truncated; the window discards it. Bodies > 64 MiB (`BIG_BODY`) are rejected with `403` before transfer.
+4. **Unsolicited events** (no `id`):
+   - Startup: `{"ready": {"setup": bool, "data": path|null, "library": path, "version": str, "notice"?: str}}` (or `{"error": str}` if the library fails to open). With no library, only `/api/setup/*` is served ([SETUP-API.md](SETUP-API.md)).
+   - `{"restart": folder}` after setup `finish`; `{"job": state}` on every setup job state save (window polls progress only while the setup view is active).
 
-The first line the engine writes is `{"ready": {...}}` with the data and library folders (and `notice`, a sentence, when
-a library switch failed or was undone at this start). The window reads thumbnails,
-PDFs and videos from those folders directly; only answers that need the engine come through the pipe. With no library,
-the engine starts in setup and answers `/api/setup/*` only ([SETUP-API.md](SETUP-API.md)).
+The window reads thumbnails, PDFs (`native/src/pdf.rs` via `dlopen` of pypdfium2's `libpdfium.so`), and videos (`native/src/videos.rs` via GStreamer) directly from disk using paths from `ready`.
 
-## What the window asks for
+## Endpoints
 
-| Path | Answer |
+| Path | Behavior |
 |---|---|
-| `/api/topics` | The curated guides, with each cited source resolved from the catalog; items this library does not hold are left out |
-| `/api/find?q=&kind=` | Plain-language keyword search, grouped by document |
-| `/api/retrieve?q=&k=&kind=` | The best passages (keyword, meaning-based and encyclopedia search, fused), with where each came from |
-| `/api/doc/<id>` | One catalog record |
-| `/api/text/<id>` | A document's extracted text as `{pages: [string, …]}`, one string a page (a PDF's file pages, form feeds in `text/` split): the reader's find in the document and "Copy this page's text"; 404 for what is not a PDF, saved page or slides |
-| `/api/related?doc=<id>` or `?path=<address>` | `{results: [...]}`: up to five other documents on the same subject, shaped as `/api/retrieve`'s passages with no page, time or excerpt (each opens at its start). `path` is the web view's address (`/pages/...`, `/zim/<file>/<article>`). By meaning when the index holds the document: the documents whose passages lie nearest the average of its own vectors (`retrieval.Index.centroid`; no Recall needed); otherwise, as for an encyclopedia article, `server.hybrid` on its title |
-| `/api/search-status` | Where meaning-based search stands, as `lastbook status` reports it under `meaning_search` (`app/cli.py` `meaning`): `ready`, `complete`, `coverage`, `state`, `recall: {installed, running, …}`, counts. The Search screen's line |
-| `/api/transcript/<video id>` | Timed transcript cues |
-| `/api/videos`, `/api/videos/all?q=` | The Videos screen's rows; a search of every video |
-| `/api/shelves`, `/api/shelf/<id>` | The library by plain-language shelf |
-| `/api/places?q=` | Place search: the world's countries, regions and towns (GeoNames, built in setup), or a point given as LAT,LON; each with `match` and `onMap` |
-| `/api/near?lat=&lon=` | The Map screen's nearest help around a point: `{covered, points}`, each point `{cls, label, name, lat, lon, km, dir}`, nearest first, up to five of each kind the map marks; no points where no street-level map covers the point, and there `regions`: up to three whose streets would cover it, smallest first, `{id, name, bytes, installed}` (`bytes` once installed, else null; none out at sea). With `&to=LAT,LON`: `{km, dir}` from the point to that one. 400 for a point that is none |
-| `/api/encyclopedias` | The Encyclopedias screen: each ZIM file in `collections/` as `{file, title, description, articles, main}`, `main` its front page as a `/zim/` path (or null) |
-| `/api/encyclopedia/random?file=` | A random article with text (redirects followed, empty pages skipped) of that encyclopedia, or of any when `file` is left out: `{file, title, wiki, snippet}`, `snippet` its first sentences; 404 if none |
-| `/api/library` | What this library holds, and the state of the meaning-based search index (`index`) |
-| `/api/setup/*` | Library and downloads ([SETUP-API.md](SETUP-API.md)) |
-| `/zim/<file>/<article>` | An encyclopedia article, its scripts and web links taken out (`engine/saved_pages.py`) |
-| `/documents/…`, `/pages/…`, `/videos/…` and the other library folders | A file of the library. A saved web page is rewritten to run no code; a PDF comes as a page of pictures PDFium has drawn, never as the file; of a video only the first 8 MiB come (the window plays the library's videos from disk, not through here) |
+| `/api/topics` | Resolved curated guides (`content/topics/` + `catalog.json`); items missing from this pack are omitted |
+| `/api/find?q=&kind=` | Keyword search grouped by document with trusted-source ranking |
+| `/api/retrieve?q=&k=&kind=` | Hybrid fused passages (FTS5 + Recall semantic + ZIM) with provenance |
+| `/api/doc/<id>` | Single `catalog.json` record |
+| `/api/text/<id>` | `{pages: [str, ...]}` split on `\f` (PDFs, saved pages, slides; 404 otherwise) for find/copy |
+| `/api/related?doc=<id>` or `?path=<uri>` | `{results: [...]}` up to 5 related docs (same shape as `/api/retrieve` without page/time/excerpt; `path` is `/pages/...` or `/zim/...`); uses semantic centroid (`retrieval.Index.centroid`, no Recall needed) if indexed, else `server.hybrid` on title |
+| `/api/search-status` | Meaning-search status (`ready`, `complete`, `coverage`, `state`, `recall`, counts; same schema as `lastbook status`) |
+| `/api/transcript/<video_id>` | Timed transcript cues |
+| `/api/videos`, `/api/videos/all?q=` | Video rails and full video search |
+| `/api/shelves`, `/api/shelf/<id>` | Shelf catalog and shelf contents |
+| `/api/places?q=` | GeoNames search or `LAT,LON` with `match` and `onMap` ([MAPS.md](MAPS.md)) |
+| `/api/near?lat=&lon=[&to=LAT,LON]` | `{covered: true, points: [{cls, label, name, lat, lon, km, dir}]}` (up to 5/kind in `MAP_HELP`), or `{covered: false, points: [], regions: [{id, name, bytes, installed}]}` (up to 3 smallest covering regions; `bytes` null until installed); with `to`: `{km, dir}`; 400 on bad coords |
+| `/api/encyclopedias` | ZIM inventory `{file, title, description, articles, main}` |
+| `/api/encyclopedia/random?file=` | Random non-empty article (redirects followed) `{file, title, wiki, snippet}`; 404 if none |
+| `/api/library` | Library summary and semantic index state |
+| `/api/setup/*` | Setup and downloads ([SETUP-API.md](SETUP-API.md)) |
+| `/zim/<file>/<article>` | ZIM article with scripts and external links stripped (`engine/saved_pages.py`) |
+| `/documents/...`, `/pages/...`, `/videos/...`, etc. | Library files; saved HTML sanitized, PDFs replaced with script-free HTML + lazy `?pdf-page=N` PNGs (`bridge._answer_pdf`), videos capped at first 8 MiB (`VIDEO_PIECE`) |
 
-Only the library's served folders are readable, judged by where a path really leads (`engine/library.py`, `file_ok`): no
-catalog, index, log, hidden file or link out of the library. Article and saved pages are shown in a WebKit view with
-JavaScript off and every address but `lastbook:` blocked (`native/src/web.rs`).
+**File confinement and web sandbox**: `engine/library.py::file_ok` resolves symlinks via `realpath` and restricts reads to `SERVED_FOLDERS` (`documents`, `pages`, `videos`, `videos-external`, `transcripts`, `metadata/videos`, `courses`, `collections`, `assets`) plus root `reader.css`. Refuses hard links (`st_nlink > 1`), hidden paths, `*cookie*`, `video-auth*`, `*.info.json`, and `tools`/`logs`/`work`/`runtime`. `native/src/web.rs` renders HTML in an ephemeral WebKitGTK 6 view with JS disabled and all non-`lastbook:` URLs blocked.
 
 ## Search
 
-The window's Search and `lastbook search` both go through `server.hybrid()`, which fuses three ranked lists with
-reciprocal-rank fusion and gives the best passages with their provenance (document, PDF page, video moment or article section):
+`server.hybrid()` fuses three ranked lists via reciprocal-rank fusion (RRF), returning passages with provenance (doc ID, PDF file page, video timestamp, or ZIM section):
 
-1. Keyword search reads the library's own SQLite FTS5 index of every page, `library-data/search.sqlite` (read only; it
-   comes with the pack), BM25-ranked, with everyday words mapped to the words manuals use (`server.SYN`).
-2. Meaning-based search (`retrieval.py`) cuts the library into about 1,100-character passages, embeds them through
-   Recall for Omarchy's EmbeddingGemma over its local socket, and stores them in `derived/index/` (`semantic.sqlite` for
-   the passages, append-only `vectors.f16` for the vectors). A question is embedded and scored against every passage. The
-   index updates incrementally: the engine re-checks the catalog every 5 minutes and embeds only new or changed documents
-   and transcripts (one writer at a time, by file lock). It records which model made it; another model empties and
-   rebuilds it. Without Recall this list is empty, and search is keyword search.
-3. Encyclopedias (`encyclopedia.py`) use each ZIM file's own full-text and title indexes to find candidate articles; with
-   Recall, their openings and a few passages are ranked by meaning and weak ones dropped. Nothing is embedded ahead of
-   time. The best article that clears the bar keeps the last place of a list of six or more, since library pages usually
-   win on both other lists.
+1. **Keyword** (`server.py`): read-only SQLite FTS5/BM25 over `library-data/search.sqlite`, with synonym expansion (`server.SYN`).
+2. **Semantic** (`retrieval.py`): ~1,100-char chunks embedded via Recall for Omarchy's EmbeddingGemma over its owner-only Unix socket (`$XDG_RUNTIME_DIR/recall-for-omarchy.sock`). Stored in `derived/index/semantic.sqlite` (passages, per-doc signatures, model metadata) and append-only `vectors.f16` (memmapped by readers). Incremental re-check every 5 min; single writer via `derived/index/indexer.lock`; model or vector-width mismatch triggers rebuild. Without Recall this list is empty.
+3. **Encyclopedias** (`encyclopedia.py`): ZIM Xapian full-text and title indexes find candidates in milliseconds (no pre-built disk vectors). With Recall, reranks candidate openings and top passages (<= ~26 short texts/query) and drops weak matches; without Recall, keeps FTS5 whole-word title matches. The best qualifying article reserves the final slot when `k >= 6`.
 
-## The command line and the agent skill
+## CLI and agent skill
 
-Lastbook runs no model of its own and has no assistant. An AI agent on the computer answers questions from the library
-through the command line and the agent skill.
+- **Dispatch**: `native/src/cli.rs` checks arguments; non-window commands `exec` `app/cli.py` (no GTK). `cli.py` calls `server.init(no_index=True)`, prints one JSON value on stdout, and exits `0` (including no matches) or `1` (one-line error on stderr).
+- **`search --serve`** (`app/cli.py::serve`): loads library once, prints `{"serving": "search", "version", "limit", "kind", "idle"}`, then reads one UTF-8 query per line on stdin (<= 65,536 bytes; oversized or failed queries return `{"query", "error"}`; empty lines return `results: []`) and outputs one `search` JSON line per query in order. Reloads changed library between queries; exits `0` on EOF, `--idle` timeout (default 600 s), or broken pipe. Pre-1.5.2 binaries reject `--serve` with exit 1, letting callers like `plugin/Backend.qml` fall back to per-query invocations.
+- **Background indexing**: `lastbook index [--wait S] [--pause S]` builds the semantic index in the foreground (progress JSONL on stderr); driven by `packaging/systemd/lastbook-index.{service,path}` (`PathChanged=%t/recall-for-omarchy.sock`, `Type=exec`, idle CPU/IO priority).
+- **Agent skill**: `skills/lastbook/SKILL.md` is embedded via `include_str!` in `native/src/cli.rs` and auto-synced on every run (except `index`) to `~/.agents/skills/lastbook` (tracked by `.managed-by-lastbook`, symlinked from `~/.claude/skills` and `~/.codex/skills`). Preserves non-Lastbook skills and honors `~/.config/Lastbook/skill-declined` (`lastbook skill uninstall`). `app/tests/test_cli.py` and `cli.rs` tests enforce command parity with `SKILL.md`.
+- **Stable path & sources**: non-override runs maintain `~/.local/share/Lastbook/library` -> `<data>/library-data` (`app/main.py::link_library`). When `GHOST_SOURCES` is set, display commands append JSONL source items (`app/cli.py::shown`, max 50 items/call) with `id` accepted by `lastbook open`.
 
-- `native/src/cli.rs` decides whether the arguments open the window or run a command, and for a command execs
-  `app/cli.py` (no GTK, no window). That file starts the same engine (`server.init`, without its indexer thread) and
-  prints one JSON value; `lastbook --help` lists the commands. A failure prints one line on standard error and exits 1.
-- `search --serve` (`app/cli.py` `serve`) keeps the engine running across queries: it prints one ready line
-  (`{"serving": "search", "version", "limit", "kind", "idle"}`), then reads one question per line from standard input
-  (up to 65,536 bytes; longer lines and failed searches return `{"query", "error"}`; empty lines return no results) and
-  prints one line of `search` JSON per question, in order. A caller that does not get the ready line (Lastbook before
-  1.5.2 refuses `--serve` and exits 1 at once) falls back to one command per question. It ends when input closes, after
-  `--idle` seconds without a question (default 600), or when nobody reads its answers. It is as read-only as `search`,
-  and sees a changed library on the next question, as the window's engine does. The shell plugin's panel keeps one while
-  open (`plugin/Backend.qml`).
-- The skill (`skills/lastbook/SKILL.md`) tells an agent when to use the library and how to search, read and cite. It is
-  compiled into the program: `lastbook skill` prints it, and the window and every command except `index` write it to
-  `~/.agents/skills/lastbook` (linked from `~/.claude/skills` and `~/.codex/skills`) if missing or outdated, leaving
-  alone a skill of that name that is not Lastbook's and a person's `lastbook skill uninstall`.
-- The window and commands keep `~/.local/share/Lastbook/library` symlinked to the open library's `library-data/`
-  (`app/main.py`, `link_library`) so agents have a stable path for `grep` and `jq`. A library named for one run
-  (`--data`, `LASTBOOK_DATA`) is not linked.
+## Storage invariants
 
-The skill and the commands change together: `app/tests/test_cli.py` and `cli.rs`'s tests check that the skill names
-every command an agent runs and only real ones, but not that what it says of their output is true.
-
-## What stays correct as a library changes
-
-- Nothing in `library-data/` is written. Source details are read from `catalog.json`, reloaded when the file changes.
-- Curated guides cite catalog ids. Run `tools/validate_topics.py` against a library after changing a guide.
-- Everything the engine makes goes under `derived/` in the data folder: `index/` (meaning-based search), `cache/`
-  (rendered PDF pages) and `logs/`.
+- `library-data/` is strictly read-only; `catalog.json` hot-reloads on mtime/size change.
+- All engine-generated data lives under `<data>/derived/`: `index/`, `cache/`, `geo/`, and `logs/` (`lastbook.log` rotated at 5 MiB x 3 in installed builds).
+- Guide edits must pass `tools/validate_topics.py`.
