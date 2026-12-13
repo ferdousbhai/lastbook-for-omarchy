@@ -1,9 +1,9 @@
-Lastbook for Omarchy v1.5.4 speeds up the desktop app, search engine, and map rendering, updates core packaging dependencies, and polishes the bar plugin.
+Lastbook for Omarchy v1.5.5 adds federated search flags for callers like Recall for Omarchy and speeds up semantic and encyclopedia search.
 
-- Faster window and map: flat MVT tile buffers, cached ancestor tiles during zoom (no blank-water flashes), async video thumbnails with a bounded texture cache, speculative next-page PDF prefetching, off-thread text folding, cached catalog/shelf/WebKit state, and typed engine IPC.
-- Faster search and encyclopedias: deferred FTS5 snippets, overlapped Recall embedding with FTS5 and encyclopedia lead prep, blocked float16 semantic scoring, streaming encyclopedia HTML parsing, faster map POI and region lookups, and lazy Python imports.
-- Shell plugin: shows an open book on the bar matching the app icon, tightens search debounce, and flushes pending queries immediately on Enter. Update the plugin with `omarchy plugin update ferdousbhai.lastbook`.
-- Fixes and packaging: logic, safety, and concurrency bug fixes with regression tests; updated to `libzim` 4.1.0, `pypdfium2` 5.15.2, and `omui` 0.7.1; dropped the Python 3.14-only version pin so the package stays compatible across Python upgrades; trimmed Rust dependencies, docs, and agent skill. The installer is the same file as in v1.5.2, so the install command still names that release.
+- Federated search CLI: added `--scores` and `--keyword-only` to `lastbook search` and `lastbook search --serve` so integrated callers can read per-hit relevance fields (`score`, `found_by`, `cosine`, `z`, `word_coverage`, and top-level `meaning`) or run keyword-only without changing default JSON output.
+- Faster encyclopedia search: skips deep HTML parsing and passage embedding for off-topic leads below `DEEP_FLOOR`, reuses the opening lead cosine when passage 0 matches the lead, stops `lead_only` HTML parsing once the first passage is full, caches `libzim` searchers and per-query candidate leads, and batches SQLite lead-cache lookups.
+- Faster semantic search and IPC: replaces `np.median` with `np.partition` scoring, overlaps encyclopedia embedding with library semantic scoring when leads are prepared, and keeps a persistent Unix socket connection to Recall with automatic reconnect.
+- The installer is the same file as in v1.5.2, so the install command still names that release.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 

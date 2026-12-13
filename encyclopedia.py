@@ -45,6 +45,7 @@ DEEP, PASSAGES = 2, 3        # best articles, and keyword-picked passages of eac
 MAX_PASSAGES = 40            # passages kept per parsed article
 CACHE = 1                    # bump when LEAD or the passage chunking changes: cached openings and vectors start over
 FLOOR = 0.73                 # measured with tools/eval: off-topic articles score 0.55-0.71, useful ones 0.74-0.85
+DEEP_FLOOR = 0.65            # below this lead cosine no article cleared FLOOR after deep passage checks (lowest measured: 0.677)
 SKIP_CLASSES = re.compile(r'\b(reference|references|reflist|mw-references-wrap|navbox|infobox|hatnote|navigation-not-searchable|'
                           r'zim-footer|template-databox|metadata|mw-editsection|thumb|toc|sidebar|ambox|noprint)\b')
 SKIP_TAGS = {'style', 'script', 'table', 'figure', 'sup', 'noscript', 'math', 'svg'}
@@ -78,6 +79,7 @@ class _Text(HTMLParser):
         self.skip = None            # (tag, depth) of an element being left out
         self.head = None            # collecting a heading's text
         self.done = False
+        self._lead_chars = 0        # normalized opening characters collected (lead_only stops once first passage is full)
 
     def feed(self, data):
         if self.done:
@@ -145,11 +147,24 @@ class _Text(HTMLParser):
                 raise _StopParse
         elif tag in BLOCK:
             self.buf.append('\n')
+            if self.lead_only and self._lead_chars >= retrieval.CHUNK + 128:
+                self._flush()
+                self.done = True
+                raise _StopParse
 
     def handle_data(self, data):
         if self.done or not self.inside or self.skip:
             return
-        (self.head if self.head is not None else self.buf).append(data)
+        if self.head is not None:
+            self.head.append(data)
+        else:
+            self.buf.append(data)
+            if self.lead_only:
+                self._lead_chars += len(_WS_RE.sub(' ', data).strip())
+                if self._lead_chars >= retrieval.CHUNK + 512:
+                    self._flush()
+                    self.done = True
+                    raise _StopParse
 
     def _flush(self):
         if not self.buf:
@@ -192,9 +207,11 @@ class Encyclopedias:
         self._articles = OrderedDict()
         self._leads = OrderedDict()
         self._vecs = OrderedDict()
+        self._qleads = OrderedDict()
         self._lock = threading.Lock()
         self._disk = None             # what earlier searches worked out, kept between runs: see _cache()
         self._files_cache = None      # (cat_mtime, col_mtime_ns, files_dict)
+        self._searchers = {}          # name -> (arc, Searcher or None, SuggestionSearcher or None)
         self._mem_fts = threading.local()
 
     def _cache(self):
@@ -227,33 +244,56 @@ class Encyclopedias:
             self._disk = db
         return self._disk
 
+    def _leads_batch(self, pairs, dirty):
+        """Resolve a batch of (name, path) leads from memory, one SQLite query, or ZIM parsing (batch-inserted)."""
+        resolved = {}
+        db_miss = []
+        with self._lock:
+            for k in pairs:
+                if k in self._leads:
+                    self._leads.move_to_end(k)
+                    resolved[k] = self._leads[k]
+                else:
+                    db_miss.append(k)
+            if db_miss:
+                uniq = list(dict.fromkeys(db_miss))
+                db = self._cache()
+                for off in range(0, len(uniq), 200):
+                    chunk = uniq[off:off + 200]
+                    cond = ' OR '.join(['(zim=? AND path=?)'] * len(chunk))
+                    params = [x for pair in chunk for x in pair]
+                    for z, p, real, title, text in db.execute(f'SELECT zim, path, real, title, text FROM lead{CACHE} WHERE {cond}', params):
+                        val = (real, title, text) if text else None
+                        self._leads[(z, p)] = val
+                        resolved[(z, p)] = val
+                while len(self._leads) > 4096:
+                    self._leads.popitem(last=False)
+        parse_miss = list(dict.fromkeys(k for k in db_miss if k not in resolved))
+        if parse_miss:
+            rows_to_insert = []
+            for name, path in parse_miss:
+                a = self.article(name, path, lead_only=True)
+                row = (a['path'], a['title'], a['passages'][0][1][:LEAD]) if a and a['passages'] else (path, '', '')
+                val = row if row[2] else None
+                resolved[(name, path)] = val
+                rows_to_insert.append((name, path, *row))
+            with self._lock:
+                self._cache().executemany(f'INSERT OR REPLACE INTO lead{CACHE} VALUES (?,?,?,?,?)', rows_to_insert)
+                dirty[0] = True
+                for name, path, real, title, text in rows_to_insert:
+                    self._leads[(name, path)] = (real, title, text) if text else None
+                while len(self._leads) > 4096:
+                    self._leads.popitem(last=False)
+        return resolved
+
     def _lead(self, name, path, commit=True, dirty=None):
         """(real path, title, opening text) of an article, from the cache or by reading it; None if it has no text."""
-        k = (name, path)
-        with self._lock:
-            if k in self._leads:
-                self._leads.move_to_end(k)
-                return self._leads[k]
-            row = self._cache().execute(f'SELECT real, title, text FROM lead{CACHE} WHERE zim=? AND path=?', (name, path)).fetchone()
-            if row:
-                val = row if row[2] else None
-                self._leads[k] = val
-                if len(self._leads) > 4096:
-                    self._leads.popitem(last=False)
-                return val
-        a = self.article(name, path, lead_only=True)
-        row = (a['path'], a['title'], a['passages'][0][1][:LEAD]) if a and a['passages'] else (path, '', '')
-        val = row if row[2] else None
-        with self._lock:
-            db = self._cache()
-            db.execute(f'INSERT OR REPLACE INTO lead{CACHE} VALUES (?,?,?,?,?)', (name, path, *row))
-            if commit:
-                db.commit()
-            elif dirty is not None:
-                dirty[0] = True
-            self._leads[k] = val
-            if len(self._leads) > 4096:
-                self._leads.popitem(last=False)
+        local_dirty = [False] if dirty is None else dirty
+        val = self._leads_batch([(name, path)], local_dirty).get((name, path))
+        if commit and local_dirty[0]:
+            with self._lock:
+                self._cache().commit()
+            local_dirty[0] = False
         return val
 
     # ---------------------------------------------------------------- files --
@@ -381,36 +421,61 @@ class Encyclopedias:
                 self._articles.popitem(last=False)
         return art
 
+    def _zim_searchers(self, name, arc):
+        """Cached (Searcher, SuggestionSearcher) for an open ZIM archive, rebuilt only if the archive object changed."""
+        from libzim.search import Searcher
+        from libzim.suggestion import SuggestionSearcher
+        with self._lock:
+            entry = self._searchers.get(name)
+            if entry is not None and entry[0] is arc:
+                return entry[1], entry[2]
+        ft = None
+        if arc.has_fulltext_index:
+            try:
+                ft = Searcher(arc)
+            except Exception:
+                ft = None
+        sg = None
+        if arc.has_title_index:
+            try:
+                sg = SuggestionSearcher(arc)
+            except Exception:
+                sg = None
+        with self._lock:
+            self._searchers[name] = (arc, ft, sg)
+        return ft, sg
+
     # --------------------------------------------------------------- search --
     def _iter_candidates(self, words, groups):
         """Yield (name, path) candidates lazily in priority order so callers that only need CANDIDATES stop early."""
-        from libzim.search import Query, Searcher
-        from libzim.suggestion import SuggestionSearcher
+        from libzim.search import Query
         seen, arcs = set(), []
         for name in self.files():
             try:
-                arcs.append((name, self.archive(name)))
+                arc = self.archive(name)
+                ft_s, sg_s = self._zim_searchers(name, arc)
+                arcs.append((name, ft_s, sg_s))
             except Exception:  # one damaged file must not cost the answers from the others
                 pass
 
-        def ft(arc, ws, n):
+        def ft(searcher, ws, n):
             try:
-                return [r.path for r in Searcher(arc).search(Query().set_query(' '.join(ws))).get_results(0, n)]
+                return [r.path for r in searcher.search(Query().set_query(' '.join(ws))).get_results(0, n)]
             except Exception:
                 return ()
 
-        for name, arc in arcs:
-            if arc.has_fulltext_index:
-                for path in ft(arc, words, PER_ZIM):
+        for name, ft_s, _ in arcs:
+            if ft_s is not None:
+                for path in ft(ft_s, words, PER_ZIM):
                     if (name, path) not in seen:
                         seen.add((name, path))
                         yield (name, path)
         sws = list(dict.fromkeys(w for g in groups for w in g[:3] if len(w) > 3))
-        for name, arc in arcs:
-            if arc.has_title_index:
+        for name, _, sg_s in arcs:
+            if sg_s is not None:
                 for w in sws:
                     try:
-                        paths = SuggestionSearcher(arc).suggest(w).get_results(0, 2)
+                        paths = sg_s.suggest(w).get_results(0, 2)
                     except Exception:
                         continue
                     for path in paths:
@@ -418,10 +483,10 @@ class Encyclopedias:
                             seen.add((name, path))
                             yield (name, path)
         if 2 < len(words) <= 7:
-            for name, arc in arcs:
-                if arc.has_fulltext_index:
+            for name, ft_s, _ in arcs:
+                if ft_s is not None:
                     for i in range(len(words)):
-                        for path in ft(arc, words[:i] + words[i + 1:], 2):
+                        for path in ft(ft_s, words[:i] + words[i + 1:], 2):
                             if (name, path) not in seen:
                                 seen.add((name, path))
                                 yield (name, path)
@@ -433,22 +498,40 @@ class Encyclopedias:
         return list(self._iter_candidates(words, groups))
 
     def prepare_leads(self, words, groups):
-        """Collect up to CANDIDATES unique article openings (no Recall call), batch-committing any newly parsed leads."""
+        """Collect up to CANDIDATES unique article openings (no Recall call), batch-reading and batch-committing SQLite."""
         if not words:
             return []
+        files = self.files()
+        files_key = (self._files_cache[0] if self._files_cache is not None else None, tuple(sorted(files)))
+        qkey = (files_key, tuple(words), tuple(tuple(g) for g in groups))
+        with self._lock:
+            cached = self._qleads.get(qkey)
+            if cached is not None:
+                self._qleads.move_to_end(qkey)
+                return list(cached)
         leads, seen, dirty = [], set(), [False]
+        it = iter(self._iter_candidates(words, groups))
         try:
-            for name, path in self._iter_candidates(words, groups):
-                lead = self._lead(name, path, commit=False, dirty=dirty)
-                if lead and (name, lead[0]) not in seen:   # two candidates can redirect to one article
-                    seen.add((name, lead[0]))
-                    leads.append((name, lead))
-                if len(leads) >= CANDIDATES:
+            while len(leads) < CANDIDATES:
+                batch = list(itertools.islice(it, CANDIDATES - len(leads)))
+                if not batch:
                     break
+                resolved = self._leads_batch(batch, dirty)
+                for name, path in batch:
+                    lead = resolved.get((name, path))
+                    if lead and (name, lead[0]) not in seen:   # two candidates can redirect to one article
+                        seen.add((name, lead[0]))
+                        leads.append((name, lead))
+                        if len(leads) >= CANDIDATES:
+                            break
         finally:
             if dirty[0]:
                 with self._lock:
                     self._cache().commit()
+        with self._lock:
+            self._qleads[qkey] = tuple(leads)
+            if len(self._qleads) > 64:
+                self._qleads.popitem(last=False)
         return leads
 
     def _embed(self, keys_texts):
@@ -517,19 +600,30 @@ class Encyclopedias:
                 lead_order = np.argsort(-lead_scores)
                 deep = []      # the best articles' passages, embedded in one request to Recall
                 for i in lead_order[:DEEP]:
-                    n, a = leads[i][0], self.article(leads[i][0], leads[i][1][0])
+                    if lead_scores[i] < DEEP_FLOOR:
+                        break
+                    n, lead = leads[i]
+                    a = self.article(n, lead[0])
                     if a and a['passages']:
-                        picks = [0] + sorted(range(1, len(a['passages'])), key=lambda j: -overlap(a['passages'][j][1]))[:PASSAGES]
-                        deep.append((n, a, picks))
-                pv = self._embed([((n, a['path'], j), a['title'], (a['passages'][j][0] + ': ' if a['passages'][j][0] else '') + a['passages'][j][1])
-                                  for n, a, picks in deep for j in picks]) if deep else None
+                        extra = sorted(range(1, len(a['passages'])), key=lambda j: -overlap(a['passages'][j][1]))[:PASSAGES]
+                        p0_same = (not a['passages'][0][0] and a['title'] == lead[1] and a['passages'][0][1] == lead[2])
+                        picks = extra if p0_same else [0] + extra
+                        deep.append((n, a, picks, float(lead_scores[i]) if p0_same else None))
+                embed_items = [((n, a['path'], j), a['title'], (a['passages'][j][0] + ': ' if a['passages'][j][0] else '') + a['passages'][j][1])
+                               for n, a, picks, _ in deep for j in picks]
+                pv = self._embed(embed_items) if embed_items else None
                 hits, at = [], 0
-                for n, a, picks in deep if pv is not None else ():
-                    s = pv[at:at + len(picks)] @ qv
-                    at += len(picks)
-                    best = int(np.argmax(s))
-                    if s[best] >= FLOOR:
-                        hits.append((float(s[best]), n, a, picks[best]))
+                if not embed_items or pv is not None:
+                    for n, a, picks, p0_score in deep:
+                        best_sc, best_j = (p0_score, 0) if p0_score is not None else (-2.0, 0)
+                        if picks:
+                            s = pv[at:at + len(picks)] @ qv
+                            at += len(picks)
+                            idx = int(np.argmax(s))
+                            if float(s[idx]) > best_sc:
+                                best_sc, best_j = float(s[idx]), picks[idx]
+                        if best_sc >= FLOOR:
+                            hits.append((best_sc, n, a, best_j))
                 if k > len(hits):  # asked for more (a search of the encyclopedias alone): the next articles whose opening
                     took = {(n, a['path']) for _, n, a, _ in hits}   # clears the same bar, at no further embedding
                     for i in lead_order[DEEP:]:

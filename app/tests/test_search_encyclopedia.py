@@ -114,6 +114,50 @@ class Articles(unittest.TestCase):
         finally:
             retrieval.IDX = old_idx
 
+    def test_deep_floor_skips_off_topic_and_reuses_matching_lead_score(self):
+        """Off-topic leads below DEEP_FLOOR skip full article parsing/embedding; short opening passages reuse lead_scores."""
+        import numpy as np
+        qv = np.array([1.0, 0.0], dtype=np.float32)
+
+        class StubEnc(encyclopedia.Encyclopedias):
+            def __init__(self, score):
+                super().__init__(Path('/nonexistent'), lambda: {}, lambda n: None, None)
+                self.score = score
+                self.article_calls = 0
+                self.embed_batches = []
+                self._rec = {'id': 'z', 'kind': 'zim', 'title': 'Tiny', 'publisher': 'Test'}
+
+            def files(self):
+                return {'t.zim': self._rec}
+
+            def prepare_leads(self, words, groups):
+                return [('t.zim', ('Burn', 'Burn', 'Short opening text.'))]
+
+            def article(self, name, path, lead_only=False):
+                self.article_calls += 1
+                return {'path': 'Burn', 'title': 'Burn',
+                        'sections': [('', 'Short opening text.')], 'trails': [()],
+                        'passages': [('', 'Short opening text.')]}
+
+            def _embed(self, keys_texts):
+                self.embed_batches.append(keys_texts)
+                s = self.score
+                return np.tile(np.array([s, (1.0 - s * s) ** 0.5], dtype=np.float32), (len(keys_texts), 1))
+
+        # Below DEEP_FLOOR: no deep article parse or second embed call.
+        low = StubEnc(encyclopedia.DEEP_FLOOR - 0.05)
+        self.assertEqual(low.search(['burn'], [['burn']], qv=qv, k=2), [])
+        self.assertEqual(low.article_calls, 0)
+        self.assertEqual(len(low.embed_batches), 1)
+
+        # Above FLOOR with a single short passage equal to the lead: reuses lead score with no second embed call.
+        high = StubEnc(encyclopedia.FLOOR + 0.05)
+        hits = high.search(['burn'], [['burn']], qv=qv, k=2)
+        self.assertEqual(len(hits), 1)
+        self.assertAlmostEqual(hits[0]['sem'], encyclopedia.FLOOR + 0.05, places=5)
+        self.assertEqual(high.article_calls, 1)
+        self.assertEqual(len(high.embed_batches), 1)
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--zim']:

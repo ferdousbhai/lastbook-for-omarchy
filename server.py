@@ -563,9 +563,9 @@ def hybrid(q, k=8, kind='any', meaning=True):
     can_prep = want_enc and bool(content) and hasattr(ENC, 'prepare_leads')
     want_fts = not only_articles and bool(groups)
     enc_leads = None
+    fts_raw = None
     if not meaning:
         qv = None
-        fts_raw = _fts_rank(groups, 120) if want_fts else []
     elif _recall_will_wait(q) and (want_fts or can_prep):
         qv_fut = _get_hybrid_pool().submit(INDEX.query_vector, q)
         try:
@@ -575,40 +575,53 @@ def hybrid(q, k=8, kind='any', meaning=True):
             qv = qv_fut.result()
     else:
         qv = INDEX.query_vector(q)  # once: each embedding is a round trip to Recall
-        fts_raw = _fts_rank(groups, 120) if want_fts else []
-    moments = {}
 
-    def moment(video_id):
-        """(seconds, passage) of the video's best moment for the question by meaning; (None, None) without one."""
-        if video_id not in moments:
-            best = INDEX.semantic(qv, 1, doc=video_id) if qv is not None else []
-            moments[video_id] = (best[0]['t'], best[0]['text']) if best else (None, None)
-        return moments[video_id]
-    kw = []
-    for rid, doc_id, page, _score, expr in fts_raw:
-        r = by_id.get(doc_id)
-        if not r:
-            continue
-        if r['kind'] == 'transcript':  # credit the video itself
-            v = by_path.get(r.get('video_path'))
-            if not v:
-                continue
-            doc_id, page = v['id'], None
-        if not allowed(doc_id):
-            continue
-        t, passage = None, None
-        if by_id[doc_id]['kind'] == 'video':
-            # The index knows which video, not when: take the video's best moment now, so that this hit and the same
-            # moment found by meaning are one result (their ranks add up) and not the same passage listed twice.
-            t, passage = moment(doc_id)
-        kw.append((doc_id, page if by_id[doc_id]['kind'] == 'pdf' else None, t, passage, rid, expr))
-    sem = INDEX.semantic(qv, 80, allowed) if qv is not None and not only_articles else []
-    sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem'], s.get('z')) for s in sem]
-    if want_enc:
+    def run_enc():
         enc_k = k if only_articles else encyclopedia.DEEP
-        enc = ENC.search(content, groups, qv, enc_k, _leads=enc_leads) if enc_leads is not None else ENC.search(content, groups, qv, enc_k)
-    else:
-        enc = []
+        return ENC.search(content, groups, qv, enc_k, _leads=enc_leads) if enc_leads is not None else ENC.search(content, groups, qv, enc_k)
+
+    # Overlap encyclopedia embedding (Recall socket I/O, releases GIL) with library semantic scoring only when ZIM
+    # candidates are already prepared and meaning search is active; libzim holds the GIL and stalls NumPy threads.
+    enc_fut = _get_hybrid_pool().submit(run_enc) if (want_enc and not only_articles and qv is not None and enc_leads is not None) else None
+    try:
+        if fts_raw is None:
+            fts_raw = _fts_rank(groups, 120) if want_fts else []
+        moments = {}
+
+        def moment(video_id):
+            """(seconds, passage) of the video's best moment for the question by meaning; (None, None) without one."""
+            if video_id not in moments:
+                best = INDEX.semantic(qv, 1, doc=video_id) if qv is not None else []
+                moments[video_id] = (best[0]['t'], best[0]['text']) if best else (None, None)
+            return moments[video_id]
+        kw = []
+        for rid, doc_id, page, _score, expr in fts_raw:
+            r = by_id.get(doc_id)
+            if not r:
+                continue
+            if r['kind'] == 'transcript':  # credit the video itself
+                v = by_path.get(r.get('video_path'))
+                if not v:
+                    continue
+                doc_id, page = v['id'], None
+            if not allowed(doc_id):
+                continue
+            t, passage = None, None
+            if by_id[doc_id]['kind'] == 'video':
+                # The index knows which video, not when: take the video's best moment now, so that this hit and the same
+                # moment found by meaning are one result (their ranks add up) and not the same passage listed twice.
+                t, passage = moment(doc_id)
+            kw.append((doc_id, page if by_id[doc_id]['kind'] == 'pdf' else None, t, passage, rid, expr))
+        sem = INDEX.semantic(qv, 80, allowed) if qv is not None and not only_articles else []
+        sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem'], s.get('z')) for s in sem]
+    except BaseException:
+        if enc_fut is not None:
+            try:
+                enc_fut.result()
+            except Exception:
+                pass
+        raise
+    enc = enc_fut.result() if enc_fut is not None else (run_enc() if want_enc else [])
     recs = {e['doc_id']: e['record'] for e in enc if e.get('record')}
     rec = lambda d: by_id.get(d) or recs.get(d)
     key = lambda d, p, t: (d, p, None if t is None else int(t // 45))

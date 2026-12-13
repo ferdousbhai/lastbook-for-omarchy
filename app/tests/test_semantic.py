@@ -129,9 +129,65 @@ class Semantic(unittest.TestCase):
             self.assertEqual(fake.calls, calls)
             r.down_until = 0
             self.assertEqual(r.embed(['boil water'] * 40).shape, (40, DIM))   # two requests: Recall takes 32 at a time
+            r.close()
         finally:
             fake.close()
             self.sock.unlink(missing_ok=True)
+
+    def test_persistent_socket_reuses_and_reconnects(self):
+        """A persistent Recall connection stays open across calls and reconnects transparently if the peer closes it."""
+        import socket, threading
+        sock_path = self.tmp / 'persist-recall.sock'
+        sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        accepts = [0]
+        drop_after = [2]   # close connection 1 after 2 requests to exercise reconnect
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                accepts[0] += 1
+                served = 0
+                with c:
+                    while True:
+                        buf = b''
+                        while not buf.endswith(b'\n'):
+                            chunk = c.recv(65536)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if not buf:
+                            break
+                        req = json.loads(buf)
+                        n = len(req.get('inputs', []))
+                        reply = {'api': 1, 'source': 'fake@1', 'embeddings': [{'vector': [1.0, 0.0]} for _ in range(n)]}
+                        c.sendall(json.dumps(reply).encode() + b'\n')
+                        served += 1
+                        if accepts[0] == 1 and served >= drop_after[0]:
+                            break
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        r = retrieval.Recall(sock_path)
+        try:
+            self.assertEqual(r.embed(['one']).shape, (1, 2))
+            self.assertEqual(r.embed(['two']).shape, (1, 2))
+            self.assertEqual(accepts[0], 1)   # reused the same Unix connection
+            # Peer closed after the 2nd request; the 3rd must transparently reconnect and succeed.
+            self.assertEqual(r.embed(['three']).shape, (1, 2))
+            self.assertEqual(accepts[0], 2)
+            self.assertEqual(r.embed(['four']).shape, (1, 2))
+            self.assertEqual(accepts[0], 2)   # reused the 2nd connection too
+        finally:
+            r.close()
+            srv.close()
+            t.join(timeout=2)
+            sock_path.unlink(missing_ok=True)
 
 
 ARTICLE = '''<html><body><div id="bodyContent"><h1>Choking</h1><div id="mw-content-text"><div class="mw-parser-output">

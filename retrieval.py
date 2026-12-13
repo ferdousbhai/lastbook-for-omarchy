@@ -16,7 +16,7 @@ Who builds it: `lastbook index` (app/cli.py), which the user service lastbook-in
 derived/index/indexer.lock; every other process only reads, and maps the vector file instead of loading it. A document is
 saved a few passages at a time, so an indexer that is stopped carries on where it was.
 """
-import fcntl, functools, hashlib, html, json, os, re, shutil, socket, sqlite3, sys, threading, time
+import fcntl, functools, hashlib, html, json, os, re, select, shutil, socket, sqlite3, sys, threading, time
 from pathlib import Path
 
 import engine.paths as lastbook_paths
@@ -114,25 +114,69 @@ class Recall:
         self.source = None   # the model Recall reports, e.g. "google/embeddinggemma-2@bfcd298 …"; vectors from two never mix
         self.error = None
         self.down_until = 0.0
+        self._sock = None
+        self._sock_lock = threading.Lock()
+
+    def _drop_sock(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def close(self):
+        with self._sock_lock:
+            self._drop_sock()
 
     def _request(self, value, timeout):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
+        payload = json.dumps(value).encode() + b'\n'
         buf = bytearray()
-        try:
-            s.connect(str(self.path))
-            s.sendall(json.dumps(value).encode() + b'\n')
-            while not buf.endswith(b'\n'):
-                piece = s.recv(1 << 20)
-                if not piece:
-                    break
-                buf += piece
-                if len(buf) > 32 << 20:
-                    raise RecallUnavailable('reply too large')
-        except OSError as e:
-            raise RecallUnavailable('not running' if isinstance(e, (FileNotFoundError, ConnectionRefusedError)) else type(e).__name__) from None
-        finally:
-            s.close()
+        with self._sock_lock:
+            for attempt in (0, 1):
+                reused = False
+                if self._sock is not None:
+                    try:
+                        # A readable idle socket means the server closed it (or sent unexpected bytes): reconnect cleanly.
+                        ready, _, _ = select.select([self._sock], [], [], 0)
+                    except (OSError, ValueError):
+                        ready = [self._sock]
+                    if ready:
+                        self._drop_sock()
+                    else:
+                        reused = True
+                if self._sock is None:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(timeout)
+                    try:
+                        s.connect(str(self.path))
+                    except OSError as e:
+                        s.close()
+                        raise RecallUnavailable('not running' if isinstance(e, (FileNotFoundError, ConnectionRefusedError)) else type(e).__name__) from None
+                    self._sock = s
+                buf.clear()
+                try:
+                    self._sock.settimeout(timeout)
+                    self._sock.sendall(payload)
+                    while not buf.endswith(b'\n'):
+                        piece = self._sock.recv(1 << 20)
+                        if not piece:
+                            self._drop_sock()
+                            break
+                        buf += piece
+                        if len(buf) > 32 << 20:
+                            self._drop_sock()
+                            raise RecallUnavailable('reply too large')
+                except RecallUnavailable:
+                    raise
+                except OSError as e:
+                    self._drop_sock()
+                    if reused and attempt == 0 and not isinstance(e, TimeoutError):
+                        continue
+                    raise RecallUnavailable('not running' if isinstance(e, (FileNotFoundError, ConnectionRefusedError)) else type(e).__name__) from None
+                if not buf.endswith(b'\n') and reused and attempt == 0:
+                    continue
+                break
         try:
             reply = json.loads(buf)
         except ValueError:
@@ -404,6 +448,9 @@ class Index:
                 c.close()
             except sqlite3.Error:
                 pass
+        for r in (getattr(self, 'recall', None), getattr(self, 'indexer_recall', None)):
+            if hasattr(r, 'close'):
+                r.close()
 
     __del__ = close
 
@@ -1187,7 +1234,13 @@ class Index:
                     self._last_scale = None
                     return []
                 vals = s[live]
-            med = float(np.median(vals))
+            n_vals = len(vals)
+            mid = n_vals // 2
+            if n_vals & 1:
+                med = float(np.partition(vals, mid)[mid])
+            else:
+                part = np.partition(vals, (mid - 1, mid))
+                med = 0.5 * (float(part[mid - 1]) + float(part[mid]))
             mean = float(np.mean(vals))
             std = max(float(np.std(vals)), 0.02)
             scale = (mean, std)
