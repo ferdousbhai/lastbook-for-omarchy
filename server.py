@@ -552,7 +552,7 @@ def _recall_will_wait(q):
     return time.time() >= getattr(recall, 'down_until', 0.0) and getattr(recall, 'path', Path()).exists()
 
 
-def hybrid(q, k=8, kind='any'):
+def hybrid(q, k=8, kind='any', meaning=True):
     """Best passages for q from keyword and meaning-based search, fused, with provenance."""
     cat = catalog()
     by_id, by_path = cat['by_id'], cat['by_path']
@@ -563,7 +563,10 @@ def hybrid(q, k=8, kind='any'):
     can_prep = want_enc and bool(content) and hasattr(ENC, 'prepare_leads')
     want_fts = not only_articles and bool(groups)
     enc_leads = None
-    if _recall_will_wait(q) and (want_fts or can_prep):
+    if not meaning:
+        qv = None
+        fts_raw = _fts_rank(groups, 120) if want_fts else []
+    elif _recall_will_wait(q) and (want_fts or can_prep):
         qv_fut = _get_hybrid_pool().submit(INDEX.query_vector, q)
         try:
             fts_raw = _fts_rank(groups, 120) if want_fts else []
@@ -600,7 +603,7 @@ def hybrid(q, k=8, kind='any'):
             t, passage = moment(doc_id)
         kw.append((doc_id, page if by_id[doc_id]['kind'] == 'pdf' else None, t, passage, rid, expr))
     sem = INDEX.semantic(qv, 80, allowed) if qv is not None and not only_articles else []
-    sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem']) for s in sem]
+    sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem'], s.get('z')) for s in sem]
     if want_enc:
         enc_k = k if only_articles else encyclopedia.DEEP
         enc = ENC.search(content, groups, qv, enc_k, _leads=enc_leads) if enc_leads is not None else ENC.search(content, groups, qv, enc_k)
@@ -620,11 +623,18 @@ def hybrid(q, k=8, kind='any'):
         kkey = key(d, p, t)
         if kkey not in text:
             text[kkey] = {'excerpt': passage, 't': t} if passage is not None else {'rowid': rid, 'expr': expr, 't': t}
-    for d, p, t, chunk, sc in sem_l:
+    for d, p, t, chunk, sc, z in sem_l:
         e = text.setdefault(key(d, p, t), {})
-        e.update(excerpt=chunk, t=t, sem=round(sc, 3))  # the semantic chunk is the fuller passage
+        e.update(excerpt=chunk, t=t, sem=round(sc, 4))  # the semantic chunk is the fuller passage
+        if z is not None:
+            e['z'] = round(z, 3)
+    scale = getattr(INDEX, '_last_scale', None) if (qv is not None and not only_articles) else None
     for e in enc:
-        text[key(e['doc_id'], None, None)] = {'excerpt': e['text'], 't': None, 'section': e['heading'], 'sem': e['sem']}
+        sem_val = round(e['sem'], 4) if e.get('sem') is not None else None
+        entry = {'excerpt': e['text'], 't': None, 'section': e['heading'], 'sem': sem_val}
+        if sem_val is not None and scale:
+            entry['z'] = round((sem_val - scale[0]) / scale[1], 3)
+        text[key(e['doc_id'], None, None)] = entry
     out = []
     q_clinical = bool(CLINICAL.search(q))
     for kkey, e in fused.items():
@@ -664,7 +674,15 @@ def hybrid(q, k=8, kind='any'):
             if excerpt is None and 'rowid' in info:
                 excerpt = _fts_snippet(info['rowid'], info['expr'])
             extra = {'section': info['section']} if info.get('section') else {}
-            res.append(_src(rec(d), p, info.get('t'), excerpt, 900, cat=cat, found_by=e['ranks'], score=round(score * 1000, 2), **extra))
+            if info.get('sem') is not None:
+                extra['cosine'] = info['sem']
+            if info.get('z') is not None:
+                extra['z'] = info['z']
+            r_doc = rec(d)
+            if groups:
+                hay = ((r_doc.get('title') or '') + ' ' + (excerpt or '')).lower()
+                extra['word_coverage'] = round(sum(1 for g in groups if any(w in hay for w in g)) / len(groups), 3)
+            res.append(_src(r_doc, p, info.get('t'), excerpt, 900, cat=cat, found_by=e['ranks'], score=round(score * 1000, 2), **extra))
     take(out, k - 1 if articles and k >= 6 else k)
     take(articles, k)
     return res

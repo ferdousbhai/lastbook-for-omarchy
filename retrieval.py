@@ -352,6 +352,7 @@ class Index:
         self._loaded = self._indexing = False
         self._ident = None
         self._qcache = {}
+        self._last_scale = None
         self.status = {'state': 'loaded', 'chunks': 0, 'docs': 0, 'pending': None, 'rate': None}
         self._peek()
 
@@ -1096,6 +1097,8 @@ class Index:
         with self.lock:
             m, act = self.mat, self.active
         if not len(m) or m.shape[1] != len(qv):
+            if doc is None:
+                self._last_scale = None
             return []
         try:
             return self._semantic(qv, m, act, k, allowed, floor, doc, margin)
@@ -1159,6 +1162,7 @@ class Index:
         np = _np()
         db = self._ro()
         excl = self.excluded()
+        scale = None
         if doc:
             ids = np.array([i - 1 for (i,) in db.execute('SELECT id FROM chunk WHERE doc_id=? AND active=1 AND id<=?', (doc, len(m)))], dtype=np.int64)
             if not len(ids):
@@ -1176,12 +1180,18 @@ class Index:
             s = self._score_all(m, qv)
             live = act[:len(s)]
             if self._all_live and len(live) == len(s):
-                med = float(np.median(s))
+                vals = s
             else:
                 s[~live] = -2
                 if not live.any():
+                    self._last_scale = None
                     return []
-                med = float(np.median(s[live]))
+                vals = s[live]
+            med = float(np.median(vals))
+            mean = float(np.mean(vals))
+            std = max(float(np.std(vals)), 0.02)
+            scale = (mean, std)
+            self._last_scale = scale
             cand = np.flatnonzero(s >= max(floor, med + margin))
             order = cand[np.argsort(-s[cand])]
             score_at = lambda j: float(s[order[j]])
@@ -1196,7 +1206,11 @@ class Index:
                 row = rows.get(i)
                 if not row or row[1] in excl or (allowed and not allowed(row[1])):
                     continue
-                out.append({'doc_id': row[1], 'page': row[2], 't': row[3], 'text': row[4], 'sem': score_at(b + off)})
+                sc = score_at(b + off)
+                item = {'doc_id': row[1], 'page': row[2], 't': row[3], 'text': row[4], 'sem': sc}
+                if scale is not None:
+                    item['z'] = (sc - scale[0]) / scale[1]
+                out.append(item)
                 if len(out) >= k:
                     return out
         return out

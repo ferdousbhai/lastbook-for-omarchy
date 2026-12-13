@@ -86,7 +86,8 @@ def parser():
             p.add_argument(*names, **opts)
         return p
     cmd('search', (['query'], {'nargs': '?'}), (['--kind'], {'choices': KINDS, 'default': 'any'}), (['--limit'], {'type': bounded(1, 20), 'default': 8}),
-        (['--read'], {'action': 'store_true'}), (['--serve'], {'action': 'store_true'}), (['--idle'], {'type': bounded(1, 86400), 'default': 600}))
+        (['--read'], {'action': 'store_true'}), (['--scores'], {'action': 'store_true'}), (['--keyword-only'], {'action': 'store_true'}),
+        (['--serve'], {'action': 'store_true'}), (['--idle'], {'type': bounded(1, 86400), 'default': 600}))
     cmd('read', (['doc_id'], {}), (['--pages'], {'type': page_list}), (['--section'], {}))
     cmd('page', (['doc_id'], {}), (['page'], {'type': bounded(1, 100000)}), (['--out'], {}), (['--width'], {'type': bounded(160, 1600), 'default': 1200}))
     cmd('transcript', (['video_id'], {}), (['--query'], {}))
@@ -166,7 +167,9 @@ def document(S, doc_id):
 
 # -------------------------------------------------------------------------------------------------------------- commands --
 def search(S, a, served=False):
-    out = {'query': a.query, 'results': S.hybrid(a.query[:200], a.limit, a.kind)}
+    keyword_only = bool(getattr(a, 'keyword_only', False))
+    scores = bool(getattr(a, 'scores', False))
+    out = {'query': a.query, 'results': S.hybrid(a.query[:200], a.limit, a.kind, meaning=not keyword_only)}
     if a.read:
         # The whole page behind each of the best few, so one command is often enough to answer from: what the built-in
         # assistant was handed with every question. PDF pages only: a result elsewhere has no page to give.
@@ -178,17 +181,20 @@ def search(S, a, served=False):
                     hit['text'] = text
                     del hit['excerpt']   # a piece of that page
     # What the window's cards use and an agent does not, and where a result is not (no page, no moment), are left out:
-    # every search is read by a model, word by word.
-    out['results'] = [{k: v for k, v in hit.items() if k not in ('found_by', 'score', 'wiki', 'pages') and v not in (None, '')}
+    # every search is read by a model, word by word. `--scores` keeps relevance fields for federated callers like Recall.
+    hide = ('wiki', 'pages') if scores else ('found_by', 'score', 'cosine', 'z', 'word_coverage', 'wiki', 'pages')
+    out['results'] = [{k: v for k, v in hit.items() if k not in hide and v not in (None, '')}
                       for hit in out['results']]
     import retrieval
-    has_recall = retrieval.recall_socket().exists()
+    has_recall = not keyword_only and retrieval.recall_socket().exists()
     # Reuse coverage once when needed; in --serve mode avoid rescanning the whole catalog & VTTs on every keystroke.
     cov = None
     has_passages = bool(has_recall and S.INDEX.status.get('chunks'))
     if has_recall and not has_passages:
         cov = S.INDEX.coverage()
         has_passages = bool(cov['passages'])
+    if scores:
+        out['meaning'] = bool(has_passages)
     if not has_passages:
         out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
     if has_recall and not served:
@@ -219,8 +225,14 @@ def serve(S, a, out, fd=0):
         except Exception as e:   # this question's failure, not the end of the others
             return {'query': query, 'error': str(e) if isinstance(e, Failed) else f'search failed ({type(e).__name__}: {e})'}
     try:
-        nudge(S)
-        say({'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle})
+        if not getattr(a, 'keyword_only', False):
+            nudge(S)
+        ready = {'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle}
+        if getattr(a, 'scores', False):
+            ready['scores'] = True
+        if getattr(a, 'keyword_only', False):
+            ready['keyword_only'] = True
+        say(ready)
         held, long = b'', None   # the line being read; where it has outgrown SERVE_LINE, how it began (the rest is dropped)
         while True:
             if not select.select([fd], [], [], a.idle)[0]:

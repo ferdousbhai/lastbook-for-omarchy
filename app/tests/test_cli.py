@@ -105,11 +105,24 @@ class Shapes(unittest.TestCase):
         self.assertEqual((hit['doc_id'], hit['kind'], hit['page']), ('pdfsmall', 'pdf', 1))
         for k in ('title', 'publisher', 'excerpt', 'trust'):
             self.assertIn(k, hit)
-        for k in ('t', 'year', 'notes', 'score', 'found_by', 'pages'):   # what this result has none of, and the window's own fields
+        for k in ('t', 'year', 'notes', 'score', 'found_by', 'cosine', 'z', 'word_coverage', 'pages'):   # what this result has none of, and the window's own fields
             self.assertNotIn(k, hit)
+        self.assertNotIn('meaning', out)
         self.assertIn('words only', out['note'])        # no Recall here
         self.assertIn('boil', hit['excerpt'])
         self.assertNotIn('text', hit)
+
+    def test_search_scores_and_keyword_only(self):
+        out = self.ok('search', 'boil water', '--limit', '3', '--scores')
+        self.assertEqual(out['meaning'], False)
+        hit = out['results'][0]
+        self.assertEqual(hit['doc_id'], 'pdfsmall')
+        self.assertIsInstance(hit['score'], float)
+        self.assertEqual(hit['found_by'], {'keyword': 1})
+        self.assertGreater(hit['word_coverage'], 0.0)
+        kw = self.ok('search', 'boil water', '--limit', '3', '--scores', '--keyword-only')
+        self.assertEqual(kw['meaning'], False)
+        self.assertEqual(kw['results'][0]['doc_id'], 'pdfsmall')
 
     def test_search_read_brings_the_whole_page_of_the_best_results(self):
         hit = self.ok('search', 'boil', '--read', data=SMALL)['results'][0]
@@ -271,6 +284,17 @@ class Serving(unittest.TestCase):
         for _ in range(2):
             hit = self.ask(p, 'boil')['results'][0]
             self.assertEqual((hit['doc_id'], hit['page'], hit['text']), ('manual', 2, 'Page two: boil it for one minute.'))
+
+    def test_serve_scores_keeps_relevance_fields(self):
+        p = self.start('--scores', '--keyword-only', '--limit', '3', data=SMALL)
+        hello = json.loads(p.stdout.readline())
+        self.assertEqual((hello['serving'], hello['scores'], hello['keyword_only']), ('search', True, True))
+        out = self.ask(p, 'boil')
+        self.assertEqual(out['meaning'], False)
+        hit = out['results'][0]
+        self.assertEqual((hit['doc_id'], hit['word_coverage']), ('manual', 1.0))
+        self.assertIn('score', hit)
+        self.assertIn('found_by', hit)
 
     def test_a_line_is_a_question_whatever_it_holds(self):
         p = self.start(data=SMALL)

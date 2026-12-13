@@ -86,10 +86,13 @@ class Semantic(unittest.TestCase):
             hits = ix.semantic('how long do I boil cloudy water', k=3, floor=0.1, margin=-1)
             self.assertEqual(hits[0]['doc_id'], 'water')
             self.assertEqual(hits[0]['page'], 1)
+            self.assertIsInstance(hits[0]['z'], float)
+            self.assertIsNotNone(ix._last_scale)
             # One document's passages, even when the question matches other documents far better (searching inside a
             # document used to pick the best passages of the whole library first, and then keep only that document's).
             inside = ix.semantic('how long do I boil cloudy water', k=2, doc='fire')
             self.assertEqual([h['doc_id'] for h in inside], ['fire'])
+            self.assertNotIn('z', inside[0])
             # allowed filters without losing passages further down the ranking
             only = ix.semantic('how long do I boil cloudy water', k=5, floor=-1, margin=-1, allowed=lambda d: d == 'bleeding')
             self.assertEqual([h['doc_id'] for h in only], ['bleeding'])
