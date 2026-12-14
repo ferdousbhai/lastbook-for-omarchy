@@ -371,6 +371,18 @@ impl WebPage {
                 app.report_title("web", &t);
             }
         });
+        // If Find in this page was opened before the page finished loading (e.g. while the network-blocking content
+        // filter was still compiling on first load), re-run the search once the document is ready.
+        let p = Rc::downgrade(&page);
+        page.view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Finished
+                && let Some(p) = p.upgrade()
+                && p.find.bar.is_search_mode()
+                && !p.find.entry.text().trim().is_empty()
+            {
+                p.look();
+            }
+        });
         page
     }
 

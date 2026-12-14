@@ -17,7 +17,7 @@
 {"do":"click","role":"button","name":"Find in this page (Ctrl+F)"}
 {"do":"wait","role":"search-box","name":"Find in this page","focused":true}
 {"do":"type","text":"sunlight"}
-{"do":"wait","role":"label","name":"Match 1 of 1","visible":true}
+{"do":"wait","role":"label","name":"Match 1 of 1","visible":true,"timeout_ms":15000}
 {"do":"key","keys":"Escape"}
 {"do":"wait","role":"search-box","name":"Find in this page","visible":false}
 {"do":"shot","path":"appropedia.png"}
