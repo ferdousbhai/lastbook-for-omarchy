@@ -17,7 +17,7 @@ lastbook transcript VIDEO_ID --query "tinder"      # timed lines (`t` in seconds
 lastbook guides                              # list situation guides (hurt, water, power, ...)
 lastbook guide ID                            # cited pages and warnings for one guide
 lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors   # or "LAT,LON"
-lastbook ask "QUESTION" [--json] [--model ID] [--url URL]        # grounded answer via local OpenAI-compatible server
+lastbook ask "QUESTION" [--json] [--model ID] [--url URL]        # grounded answer via local model (or default Omarchy agent fallback)
 lastbook status                              # library counts, meaning search, installed maps
 lastbook open DOC_ID 38                      # open that page in the desktop window
 ```

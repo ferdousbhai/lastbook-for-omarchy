@@ -71,7 +71,7 @@ Or toggle from a script: `omarchy-shell shell toggle ferdousbhai.lastbook`. The 
 | | Lastbook (upstream) | Lastbook for Omarchy |
 |---|---|---|
 | Platform | macOS, Windows, iPad, browser | Native GTK 4 window on Omarchy and Arch Linux |
-| AI queries | Built-in local assistant | Your own agent via `lastbook` CLI + skill |
+| AI queries | Built-in local assistant | Local model first, else default Omarchy agent, or `lastbook` CLI + skill |
 | Meaning search | Bundled embedding model | Optional Recall for Omarchy (nothing bundled) |
 | Search scope | Manuals and videos | Manuals, videos, and ZIM encyclopedias |
 | Offline map | US maps bundled in packs | Worldwide OSM cut on-device (541 street-level regions) |

@@ -116,7 +116,8 @@ DATA = make_library()
 os.environ['LASTBOOK_DATA'] = str(DATA)
 os.environ['LASTBOOK_RECALL_SOCKET'] = str(TMP / 'no-recall.sock')
 os.environ['LASTBOOK_LLM_URL'] = 'none'
-for _k in ('LLAMA_BASE_URL', 'LASTBOOK_LLM_MODEL', 'LASTBOOK_LLM_API_KEY', 'LLAMA_API_KEY'):
+os.environ['LASTBOOK_DEFAULT_AGENT'] = 'none'
+for _k in ('LLAMA_BASE_URL', 'LASTBOOK_LLM_MODEL', 'LASTBOOK_LLM_API_KEY', 'LLAMA_API_KEY', 'LASTBOOK_DEFAULT_AGENT_CMD'):
     os.environ.pop(_k, None)
 
 import server  # noqa: E402
@@ -651,6 +652,114 @@ class CliAskTests(unittest.TestCase):
         self.assertEqual(r.stdout, '')
         self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
         self.assertTrue(r.stderr.startswith('lastbook: '), r.stderr)
+
+
+class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
+    def _write_script(self, name, body):
+        p = TMP / name
+        p.write_text(body, encoding='utf-8')
+        p.chmod(0o755)
+        return p
+
+    def test_discovers_omarchy_default_agent_when_no_local_server_and_redacts_status(self):
+        fake_home = TMP / 'omarchy-home'
+        cfg = fake_home / '.config' / 'omarchy' / 'defaults'
+        cfg.mkdir(parents=True, exist_ok=True)
+        cfg.joinpath('agent').write_text('agy\n', encoding='utf-8')
+        fake_bin = self._write_script('mock-agy-discover', '#!/bin/sh\nexit 0\n')
+
+        with mock.patch.dict(os.environ, {
+            'HOME': str(fake_home),
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_DEFAULT_AGENT': '',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(fake_bin),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            st = assistant.status()
+            self.assertEqual(st, {
+                'available': True,
+                'backend': 'omarchy_agent',
+                'agent': 'agy',
+                'model': 'Antigravity',
+                'url': 'omarchy-agent://agy',
+                'vision': False,
+            })
+
+            # `local` in defaults/agent does not recurse into omarchy_agent fallback.
+            cfg.joinpath('agent').write_text('local\n', encoding='utf-8')
+            self.assertFalse(assistant.status()['available'])
+
+            # Explicit LASTBOOK_LLM_URL=none disables fallback too.
+            cfg.joinpath('agent').write_text('agy\n', encoding='utf-8')
+            with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': 'none'}, clear=False):
+                self.assertFalse(assistant.status()['available'])
+
+    def test_chat_falls_back_to_omarchy_default_agent_and_cites_prefetched_sources(self):
+        fake_bin = self._write_script(
+            'mock-agy-chat',
+            '#!/bin/sh\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"RUNNING"}}\'\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"DONE"}}\'\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"Bring clear water to a rolling boil "}}\'\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"for 1 full minute [S1]."}}\'\n'
+            'echo \'{"event":"result","result":{"response":"Bring clear water to a rolling boil for 1 full minute [S1]."}}\'\n',
+        )
+        events = []
+        with mock.patch.dict(os.environ, {
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_DEFAULT_AGENT': 'agy',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(fake_bin),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            assistant.chat([{'role': 'user', 'content': 'How long do I boil water?'}], emit=events.append)
+
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertEqual(done['backend'], 'omarchy_agent')
+        self.assertEqual(done['model'], 'Antigravity')
+        self.assertIn('rolling boil for 1 full minute [S1].', done['answer'])
+        self.assertEqual(done['sources'][0]['doc_id'], 'manual')
+        self.assertEqual(done['sources'][0]['page'], 2)
+        self.assertTrue(any(e['type'] == 'tool' and e['phase'] == 'done' for e in events))
+
+    def test_chat_degrades_to_matching_pages_if_default_agent_fails_offline_and_supports_cancel(self):
+        fail_bin = self._write_script('mock-agy-offline', '#!/bin/sh\necho "offline: no network" >&2\nexit 1\n')
+        events = []
+        with mock.patch.dict(os.environ, {
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_DEFAULT_AGENT': 'agy',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(fail_bin),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            assistant.chat([{'role': 'user', 'content': 'How long do I boil water?'}], emit=events.append)
+
+        err = next(e for e in events if e['type'] == 'error')
+        self.assertEqual(err['error'], 'model_unavailable')
+        self.assertTrue(err.get('sources'), 'prefetched matching pages must still be returned offline')
+
+        slow_bin = self._write_script(
+            'mock-agy-slow',
+            '#!/bin/sh\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"Working..."}}\'\n'
+            'sleep 10\n',
+        )
+        cancel_flag = {'stop': False}
+        cancel_events = []
+
+        def on_ev(ev):
+            cancel_events.append(ev)
+            if ev.get('type') == 'delta':
+                cancel_flag['stop'] = True
+
+        with mock.patch.dict(os.environ, {
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_DEFAULT_AGENT': 'agy',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(slow_bin),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            t0 = time.time()
+            assistant.chat([{'role': 'user', 'content': 'How long do I boil water?'}], emit=on_ev, cancelled=lambda: cancel_flag['stop'])
+            self.assertLess(time.time() - t0, 3.0)
+        self.assertEqual(cancel_events[-1], {'type': 'status', 'status': 'stopped'})
 
 
 def tearDownModule():

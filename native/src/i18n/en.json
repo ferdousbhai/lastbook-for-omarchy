@@ -381,6 +381,7 @@
   "Asking about the guide you were reading": "Asking about the guide you were reading",
   "Asking about the page you were reading": "Asking about the page you were reading",
   "Asking about: {} · page {}": "Asking about: {} · page {}",
+  "Default agent: {}": "Default agent: {}",
   "Don't use this page as context": "Don't use this page as context",
   "Listed the situation guides": "Listed the situation guides",
   "Local model: {}": "Local model: {}",

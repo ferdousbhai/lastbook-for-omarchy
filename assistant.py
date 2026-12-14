@@ -1,7 +1,7 @@
-"""Source-grounded offline assistant over a shared local OpenAI-compatible server.
+"""Source-grounded assistant over a shared local OpenAI-compatible server, with fallback to Omarchy's default agent.
 
 Used by server.py (GET /api/assistant/status, POST /api/chat) and app/cli.py (`lastbook ask`).
-Runs no bundled model and starts no daemon: connects only to a local OpenAI-compatible HTTP server
+Runs no bundled model and starts no daemon: connects first to a local OpenAI-compatible HTTP server
 discovered in order:
   1. explicit --url / request url
   2. LASTBOOK_LLM_URL
@@ -9,19 +9,28 @@ discovered in order:
   4. http://127.0.0.1:9931/v1 (Ghost & Omarchy llama-server default)
   5. http://127.0.0.1:8080/v1 (upstream llama-server fallback)
 Decision-only servers (whose /v1/models reports output_modalities without text/chat) are skipped.
+If no local model server is running (and no explicit URL/disable override is set), falls back to
+Omarchy's configured default agent (`~/.config/omarchy/defaults/agent`: agy, claude, codex, opencode,
+or pi) running headlessly against the local `lastbook` CLI; if that agent is absent or offline,
+degrades cleanly to matching library pages.
 
-Tools are strictly read-only over the public survival library (hybrid search, document pages,
+Local-model tools are strictly read-only over the public survival library (hybrid search, document pages,
 encyclopedia articles, video transcripts, offline map places, situation guides): no file paths,
-URLs, or shell commands are accepted from the model. Opens no socket on import or init().
+URLs, or shell commands are accepted from the local model. Opens no socket on import or init().
 """
 import base64
 import json
 import os
 import re
+import select
+import signal
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import encyclopedia
 
@@ -38,6 +47,19 @@ MAX_PAGE_IMAGES = 2
 SPARSE_PAGE_CHARS = 40
 DEFAULT_URLS = ('http://127.0.0.1:9931/v1', 'http://127.0.0.1:8080/v1')
 DISABLED_VALUES = {'none', 'off', 'false', '0', 'disabled'}
+OMARCHY_AGENT_ALIASES = {
+    'agy': ('agy', 'Antigravity'),
+    'antigravity': ('agy', 'Antigravity'),
+    'antigravity-cli': ('agy', 'Antigravity'),
+    'gemini': ('agy', 'Antigravity'),
+    'gemini-cli': ('agy', 'Antigravity'),
+    'claude': ('claude', 'Claude Code'),
+    'claude-code': ('claude', 'Claude Code'),
+    'codex': ('codex', 'Codex'),
+    'opencode': ('opencode', 'OpenCode'),
+    'open-code': ('opencode', 'OpenCode'),
+    'pi': ('pi', 'Pi'),
+}
 
 S = None  # server module, set by init()
 
@@ -157,14 +179,89 @@ def _probe_models(base_url, api_key='', timeout=0.6):
     return chat_models, None
 
 
-def discover(url=None, model=None, api_key=None, timeout=0.6):
-    """Discover a reachable local OpenAI-compatible chat model server.
+def _find_agent_binary(name, home):
+    explicit = os.environ.get('LASTBOOK_DEFAULT_AGENT_CMD', '').strip()
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p)
+        name = explicit
+    dirs = [
+        home / '.local' / 'state' / 'omarchy' / 'agent-accounts' / 'bin',
+        Path('/usr/share/omarchy/bin'),
+        *(Path(d) for d in os.environ.get('PATH', '').split(os.pathsep) if d),
+    ]
+    for d in dirs:
+        cand = d / name
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return None
 
-    Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool} or {'available': False, 'reason': ...}.
+
+def _omarchy_account_home(agent_id):
+    helper = Path('/usr/share/omarchy/bin/omarchy-agent-account-home')
+    if agent_id not in ('claude', 'codex') or not helper.is_file():
+        return None
+    try:
+        out = subprocess.run([str(helper), agent_id], capture_output=True, text=True, timeout=2)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _discover_omarchy_default_agent(home=None):
+    """Discover Omarchy's configured default agent (~/.config/omarchy/defaults/agent) as fallback."""
+    home_dir = Path(home) if home is not None else Path.home()
+    env_override = os.environ.get('LASTBOOK_DEFAULT_AGENT', '').strip()
+    if env_override:
+        if env_override.lower() in DISABLED_VALUES:
+            return None
+        raw = env_override
+    else:
+        cfg = home_dir / '.config' / 'omarchy' / 'defaults' / 'agent'
+        try:
+            raw = cfg.read_text(encoding='utf-8').strip()
+        except OSError:
+            return None
+    if not raw or raw.lower() == 'local':
+        return None
+    mapped = OMARCHY_AGENT_ALIASES.get(raw.lower())
+    if not mapped:
+        return None
+    agent_id, display = mapped
+    binary = _find_agent_binary(agent_id, home_dir)
+    if not binary:
+        return None
+    return {
+        'available': True,
+        'backend': 'omarchy_agent',
+        'agent': agent_id,
+        'model': display,
+        'url': f'omarchy-agent://{agent_id}',
+        'vision': False,
+        '_binary': binary,
+        '_account_home': _omarchy_account_home(agent_id),
+    }
+
+
+def _public_discovery(info):
+    return {k: v for k, v in info.items() if not k.startswith('_')}
+
+
+def discover(url=None, model=None, api_key=None, timeout=0.6):
+    """Discover a reachable local OpenAI-compatible chat model server, else Omarchy's default agent.
+
+    Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool, ...} or {'available': False, 'reason': ...}.
     """
-    candidates = _candidate_urls(url)
-    if not candidates:
+    env_lastbook = os.environ.get('LASTBOOK_LLM_URL', '').strip()
+    if not url and env_lastbook.lower() in DISABLED_VALUES:
         return {'available': False, 'reason': 'Local assistant discovery is disabled.'}
+    candidates = _candidate_urls(url)
     key = _api_key(api_key)
     want_model = (model or os.environ.get('LASTBOOK_LLM_MODEL') or '').strip()
     saw_decision_only = False
@@ -184,6 +281,12 @@ def discover(url=None, model=None, api_key=None, timeout=0.6):
             else:
                 chosen, has_vision = want_model, False
         return {'available': True, 'url': base, 'model': chosen, 'vision': bool(has_vision)}
+
+    if not url and not env_lastbook:
+        fallback = _discover_omarchy_default_agent()
+        if fallback:
+            return fallback
+
     if url:
         reason = f'Could not reach a chat model at {_normalize_base_url(url)}' + (f' ({last_reason}).' if last_reason else '.')
     elif saw_decision_only:
@@ -194,7 +297,7 @@ def discover(url=None, model=None, api_key=None, timeout=0.6):
 
 
 def status(url=None, model=None, api_key=None):
-    return discover(url=url, model=model, api_key=api_key, timeout=0.5)
+    return _public_discovery(discover(url=url, model=model, api_key=api_key, timeout=0.5))
 
 
 def _is_inkling(model_name):
@@ -886,6 +989,341 @@ def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrot
         return res
 
 
+def _lastbook_cli_hint():
+    data = getattr(S, 'DATA', None) or os.environ.get('LASTBOOK_DATA') or ''
+    bin_path = os.environ.get('LASTBOOK_BIN', '').strip()
+    if bin_path and Path(bin_path).is_file():
+        cmd = f'"{bin_path}"'
+    else:
+        cli_py = Path(__file__).resolve().parent / 'app' / 'cli.py'
+        cmd = f'"{sys.executable}" -B "{cli_py}"' if cli_py.is_file() else 'lastbook'
+    if data:
+        cmd += f' --data "{data}"'
+    return cmd
+
+
+def _omarchy_agent_command(agent_info, prompt):
+    kind = agent_info['agent']
+    binary = agent_info['_binary']
+    env = dict(os.environ)
+    extra_dirs = ['/usr/share/omarchy/bin', str(Path(binary).parent)]
+    env['PATH'] = os.pathsep.join([*extra_dirs, env.get('PATH', '')])
+    account_home = agent_info.get('_account_home')
+    if kind == 'agy':
+        return [binary, '--dangerously-skip-permissions', '--print', prompt, '--output-format', 'stream-json'], env
+    if kind == 'claude':
+        if account_home:
+            env['CLAUDE_CONFIG_DIR'] = account_home
+        return [binary, '--permission-mode', 'auto', '--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--', prompt], env
+    if kind == 'codex':
+        if account_home:
+            env['CODEX_HOME'] = account_home
+        return [binary, 'exec', '--dangerously-bypass-approvals-and-sandbox', '--json', '--', prompt], env
+    if kind == 'opencode':
+        return [binary, 'run', '--format', 'json', prompt], env
+    return [binary, '--print', '--mode', 'json', prompt], env
+
+
+def _kill_pgroup(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    deadline = time.time() + 0.25
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.025)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _parse_omarchy_stream_line(kind, line, state, set_status, wrote, emit, tool_log):
+    if not line:
+        return
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(obj, dict):
+        return
+
+    def emit_tool(phase, name, summary=None):
+        if phase == 'start':
+            set_status('searching')
+            emit({'type': 'tool', 'name': name, 'args': {}, 'phase': 'start'})
+        else:
+            tool_log.append({'name': name, 'args': {}, 'summary': summary or {}})
+            emit({'type': 'tool', 'name': name, 'args': {}, 'phase': 'done', 'summary': summary or {}})
+
+    if kind == 'agy':
+        if obj.get('event') == 'step_update' and isinstance(obj.get('step_update'), dict):
+            s = obj['step_update']
+            if s.get('step_type') == 'agent_response':
+                delta = s.get('text_delta')
+                if isinstance(delta, str) and delta:
+                    idx = s.get('step_index')
+                    if idx is not None and idx != state['last_agy_step']:
+                        if state['last_agy_step'] is not None and state['answer']:
+                            wrote('\n\n')
+                            state['answer'] += '\n\n'
+                        state['last_agy_step'] = idx
+                    state['saw_delta'] = True
+                    state['answer'] += delta
+                    wrote(delta)
+            elif s.get('tool_name'):
+                tname = str(s.get('tool_name'))
+                emit_tool('done' if s.get('state') == 'DONE' else 'start', tname)
+        elif obj.get('event') == 'result' and isinstance(obj.get('result'), dict):
+            resp = obj['result'].get('response')
+            if isinstance(resp, str) and resp and not state['saw_delta']:
+                state['answer'] += resp
+                wrote(resp)
+        return
+
+    if kind == 'claude':
+        ty = obj.get('type')
+        if ty == 'stream_event' and isinstance(obj.get('event'), dict):
+            ev = obj['event']
+            if ev.get('type') == 'message_start':
+                state['saw_msg_text'] = False
+            elif ev.get('type') == 'content_block_start' and isinstance(ev.get('content_block'), dict):
+                if ev['content_block'].get('type') == 'tool_use':
+                    emit_tool('start', str(ev['content_block'].get('name') or 'tool'))
+            elif ev.get('type') == 'content_block_delta' and isinstance(ev.get('delta'), dict):
+                txt = ev['delta'].get('text')
+                if isinstance(txt, str) and txt:
+                    state['saw_delta'] = True
+                    state['saw_msg_text'] = True
+                    state['answer'] += txt
+                    wrote(txt)
+        elif ty == 'assistant' and isinstance((obj.get('message') or {}).get('content'), list):
+            for b in obj['message']['content']:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'text' and isinstance(b.get('text'), str) and b['text'] and not state['saw_msg_text']:
+                    state['saw_delta'] = True
+                    state['answer'] += b['text']
+                    wrote(b['text'])
+                elif b.get('type') == 'tool_use':
+                    emit_tool('start', str(b.get('name') or 'tool'))
+            state['saw_msg_text'] = False
+        elif ty == 'user' and isinstance((obj.get('message') or {}).get('content'), list):
+            for b in obj['message']['content']:
+                if isinstance(b, dict) and b.get('type') == 'tool_result':
+                    emit_tool('done', 'tool')
+        elif ty == 'result' and isinstance(obj.get('result'), str) and obj['result'] and not state['saw_delta']:
+            state['answer'] += obj['result']
+            wrote(obj['result'])
+        return
+
+    if kind == 'codex':
+        item = obj.get('item')
+        if not isinstance(item, dict):
+            return
+        ity = item.get('type')
+        if ity == 'agent_message' and isinstance(item.get('text'), str) and item['text']:
+            txt = item['text']
+            if txt != state['answer']:
+                delta = txt[len(state['answer']):] if txt.startswith(state['answer']) else txt
+                state['saw_delta'] = True
+                state['answer'] = txt
+                if delta:
+                    wrote(delta)
+        elif ity == 'command_execution':
+            emit_tool('done' if obj.get('type') == 'item.completed' else 'start', 'command')
+        return
+
+    if kind == 'opencode':
+        part = obj.get('part') if isinstance(obj.get('part'), dict) else {}
+        ty = obj.get('type') or part.get('type')
+        if ty in ('tool_use', 'tool'):
+            st = (part.get('state') or {}).get('status') if isinstance(part.get('state'), dict) else ''
+            emit_tool('done' if st in ('completed', 'error') else 'start', str(part.get('tool') or obj.get('tool') or 'tool'))
+        elif ty != 'reasoning':
+            txt = obj.get('delta') or obj.get('text') or part.get('text')
+            if isinstance(txt, str) and txt:
+                state['saw_delta'] = True
+                state['answer'] += txt
+                wrote(txt)
+        return
+
+    if kind == 'pi':
+        ty = obj.get('type')
+        if ty == 'message_update' and isinstance(obj.get('assistantMessageEvent'), dict):
+            ev = obj['assistantMessageEvent']
+            if ev.get('type') == 'text_delta' and isinstance(ev.get('delta'), str) and ev['delta']:
+                state['saw_delta'] = True
+                state['answer'] += ev['delta']
+                wrote(ev['delta'])
+        elif ty == 'tool_execution_start':
+            emit_tool('start', str(obj.get('toolName') or obj.get('name') or 'tool'))
+        elif ty == 'tool_execution_end':
+            emit_tool('done', str(obj.get('toolName') or obj.get('name') or 'tool'))
+
+
+def _chat_via_omarchy_agent(agent_info, msgs, sess, emit, cancelled, t0):
+    """Tier 2 fallback: run Omarchy's default agent headlessly with prefetched passages + `lastbook` CLI access."""
+    cli_hint = _lastbook_cli_hint()
+    sections = [
+        SYSTEM,
+        (
+            'No local model server is running, so you are answering on behalf of Lastbook as the user\'s '
+            'default Omarchy agent. Prefer the prefetched library passages below and cite them with their '
+            'exact bracketed keys like [S1], [S2], or [M1] so citations link directly inside Lastbook. '
+            f'If you need additional pages, guides, or offline map lookups from the library, run `{cli_hint} search ... --read`, '
+            f'`{cli_hint} read DOC_ID --pages ...`, `{cli_hint} guide ID`, or `{cli_hint} place "TOWN" --nearby hospital,clinic`. '
+            'Never open a window (`lastbook open`) and never invent pages, doses, or quantities.'
+        ),
+    ]
+    for m in msgs[1:]:
+        role = m.get('role')
+        content = m.get('content')
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if role == 'system':
+            sections.append(content)
+        elif role == 'user':
+            sections.append(f'User: {content}')
+        elif role == 'assistant':
+            sections.append(f'Assistant: {content}')
+    prompt = '\n\n'.join(sections)
+
+    cmd, env = _omarchy_agent_command(agent_info, prompt)
+    cur_status = [None]
+    tool_log = []
+
+    def set_status(st):
+        if st != cur_status[0]:
+            cur_status[0] = st
+            emit({'type': 'status', 'status': st})
+
+    def wrote(piece):
+        set_status('writing')
+        emit({'type': 'delta', 'text': piece})
+
+    set_status('thinking')
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as e:
+        emit({'type': 'error', 'error': 'model_unavailable', 'text': f"Could not start {agent_info['model']}: {e}",
+              'sources': list(sess.sources.values())})
+        return
+
+    state = {'answer': '', 'saw_delta': False, 'saw_msg_text': False, 'last_agy_step': None}
+    buf = b''
+    fd = proc.stdout.fileno()
+    try:
+        while True:
+            if cancelled():
+                _kill_pgroup(proc)
+                emit({'type': 'status', 'status': 'stopped'})
+                return
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                raw_line, buf = buf.split(b'\n', 1)
+                _parse_omarchy_stream_line(
+                    agent_info['agent'],
+                    raw_line.decode('utf-8', 'replace').strip(),
+                    state,
+                    set_status,
+                    wrote,
+                    emit,
+                    tool_log,
+                )
+        if buf.strip():
+            _parse_omarchy_stream_line(
+                agent_info['agent'],
+                buf.decode('utf-8', 'replace').strip(),
+                state,
+                set_status,
+                wrote,
+                emit,
+                tool_log,
+            )
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        err_bytes = b''
+        if proc.stderr:
+            try:
+                err_bytes = proc.stderr.read(4096)
+            except OSError:
+                pass
+            proc.stderr.close()
+        if proc.poll() is None:
+            _kill_pgroup(proc)
+        rc = proc.wait()
+
+    if cancelled():
+        emit({'type': 'status', 'status': 'stopped'})
+        return
+
+    answer = state['answer'].strip()
+    if rc != 0 or not answer:
+        detail = err_bytes.decode('utf-8', 'replace').strip().splitlines()
+        why = detail[0][:180] if detail else f"{agent_info['model']} could not answer (offline or unavailable)."
+        emit({'type': 'error', 'error': 'model_unavailable', 'text': why, 'sources': list(sess.sources.values())})
+        return
+
+    _emit_done(answer, sess, tool_log, agent_info['model'], agent_info['url'], t0, emit, backend='omarchy_agent')
+
+
+def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend=None):
+    # Normalize grouped citations ([S1, S3] -> [S1][S3]) and validate against sources gathered in this turn.
+    answer = GROUPED.sub(lambda m: ''.join(f'[{k}]' for k in re.findall(r'[SM]\d+', m.group(0))), answer)
+    used = list(dict.fromkeys(CITE.findall(answer)))
+    valid = []
+    for k in used:
+        s = sess.sources.get(k)
+        if not s:
+            continue
+        if s.get('kind') in ('place', 'guide'):
+            valid.append(k)
+            continue
+        if s.get('doc_id'):
+            r = S.record(s['doc_id'])
+            if r and not (s.get('page') and r.get('pages') and not 1 <= s['page'] <= r['pages']):
+                valid.append(k)
+    valid_set = set(valid)
+    payload = {
+        'type': 'done',
+        'answer': answer,
+        'sources': [sess.sources[k] for k in valid],
+        'consulted': [v for k, v in sess.sources.items() if k not in valid_set],
+        'tools': tool_log,
+        'model': chosen_model,
+        'url': base_url,
+        'latency': {'total_s': round(time.time() - t0, 2)},
+    }
+    if backend:
+        payload['backend'] = backend
+    emit(payload)
+
+
 def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, api_key=None, context=None):
     """Run one source-grounded assistant turn, emitting SSE-friendly event dicts.
 
@@ -928,6 +1366,9 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
     if not found_srv.get('available'):
         emit({'type': 'error', 'error': 'model_unavailable', 'text': found_srv.get('reason') or 'No local model server is available.',
               'sources': list(sess.sources.values())})
+        return
+    if found_srv.get('backend') == 'omarchy_agent':
+        _chat_via_omarchy_agent(found_srv, msgs, sess, emit, cancelled, t0)
         return
 
     base_url = found_srv['url']
@@ -1012,29 +1453,4 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
               'sources': list(sess.sources.values())})
         return
 
-    # Normalize grouped citations ([S1, S3] -> [S1][S3]) and validate against sources gathered in this turn.
-    answer = GROUPED.sub(lambda m: ''.join(f'[{k}]' for k in re.findall(r'[SM]\d+', m.group(0))), answer)
-    used = list(dict.fromkeys(CITE.findall(answer)))
-    valid = []
-    for k in used:
-        s = sess.sources.get(k)
-        if not s:
-            continue
-        if s.get('kind') in ('place', 'guide'):
-            valid.append(k)
-            continue
-        if s.get('doc_id'):
-            r = S.record(s['doc_id'])
-            if r and not (s.get('page') and r.get('pages') and not 1 <= s['page'] <= r['pages']):
-                valid.append(k)
-    valid_set = set(valid)
-    emit({
-        'type': 'done',
-        'answer': answer,
-        'sources': [sess.sources[k] for k in valid],
-        'consulted': [v for k, v in sess.sources.items() if k not in valid_set],
-        'tools': tool_log,
-        'model': chosen_model,
-        'url': base_url,
-        'latency': {'total_s': round(time.time() - t0, 2)},
-    })
+    _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit)

@@ -334,7 +334,11 @@ impl ChatPage {
         };
         if s["available"].as_bool().unwrap_or(false) {
             let model = s["model"].as_str().unwrap_or("local model");
-            self.status.set_text(&tr!("Local model: {}", model));
+            if s["backend"].as_str() == Some("omarchy_agent") {
+                self.status.set_text(&tr!("Default agent: {}", model));
+            } else {
+                self.status.set_text(&tr!("Local model: {}", model));
+            }
         } else if self.current.borrow().is_some() {
             self.status.set_text(&tr("No local model server is running: questions show matching library pages instead."));
         } else {
