@@ -163,7 +163,7 @@ struct RequestLine<'a> {
 }
 
 #[derive(Debug, Clone)]
-enum Piece {
+pub enum Piece {
     Head(u16, String),
     Bytes(Vec<u8>),
     /// False: the answer stopped short, or never came (the engine ended).
@@ -376,7 +376,7 @@ impl Engine {
     }
 
     /// Sends a request; its answer arrives on the returned channel, piece by piece.
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> chan::Receiver<Piece> {
+    pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u64, chan::Receiver<Piece>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = chan::unbounded();
         self.waiters.lock().unwrap().insert(id, tx);
@@ -388,7 +388,17 @@ impl Engine {
         {
             let _ = tx.send(Piece::End(false));
         }
-        rx
+        (id, rx)
+    }
+
+    /// Stops request `id`. The engine sends nothing more for it, so its answer ends here.
+    pub fn cancel(&self, id: u64) {
+        if let Some(s) = self.stdin.lock().unwrap().as_mut() {
+            let _ = s.write_all(format!("{{\"cancel\":{id}}}\n").as_bytes());
+        }
+        if let Some(tx) = self.waiters.lock().unwrap().remove(&id) {
+            let _ = tx.send(Piece::End(false));
+        }
     }
 
     /// The whole answer to a GET, read as JSON.
@@ -423,7 +433,7 @@ impl Engine {
     /// The whole answer to a request: its status, content type and body. An answer that stopped short has status 0,
     /// as one that never came does: a cut page must not be shown as if it were whole.
     async fn collect(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
-        let rx = self.request(method, path, body);
+        let (_, rx) = self.request(method, path, body);
         let (mut status, mut ctype, mut bytes) = (0, String::new(), Vec::new());
         while let Ok(piece) = rx.recv().await {
             match piece {

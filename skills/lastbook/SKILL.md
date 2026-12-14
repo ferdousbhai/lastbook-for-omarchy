@@ -5,7 +5,7 @@ description: Answer from Lastbook, the offline survival library on this computer
 
 # Offline library with Lastbook
 
-Lastbook has no AI of its own; you answer from it. Assume the user may be stressed, hurt, or offline: answer fast in short, calm, plain words. All commands are offline and read-only, print JSON to stdout, and emit a 1-line error on stderr (exit `0` on success including no matches, `1` on error).
+Lastbook bundles no model of its own; you answer from it directly via the read/search commands below (or users can run `lastbook ask` against a local OpenAI-compatible server). Assume the user may be stressed, hurt, or offline: answer fast in short, calm, plain words. Commands are offline and read-only, print JSON to stdout (except `ask`, which streams text unless `--json` is given), and emit a 1-line error on stderr (exit `0` on success including no matches, `1` on error).
 
 ```bash
 lastbook search "QUESTION" --read            # ranked passages; --read adds full page text for top 4 PDF hits
@@ -17,6 +17,7 @@ lastbook transcript VIDEO_ID --query "tinder"      # timed lines (`t` in seconds
 lastbook guides                              # list situation guides (hurt, water, power, ...)
 lastbook guide ID                            # cited pages and warnings for one guide
 lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors   # or "LAT,LON"
+lastbook ask "QUESTION" [--json] [--model ID] [--url URL]        # grounded answer via local OpenAI-compatible server
 lastbook status                              # library counts, meaning search, installed maps
 lastbook open DOC_ID 38                      # open that page in the desktop window
 ```

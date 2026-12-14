@@ -444,11 +444,14 @@ impl Reader {
         omui::i18n::bind_tooltip(&find_button, "Find in this document (Ctrl+F)");
         let copy = icon_button(name::COPY, "");
         omui::i18n::bind_tooltip(&copy, "Copy this page's text");
+        let ask = icon_button(name::CHAT, "");
+        omui::i18n::bind_tooltip(&ask, "Ask about this page");
         bar.append(&meta);
         for w in [
             related.button.upcast_ref::<gtk::Widget>(),
             find_button.upcast_ref(),
             copy.upcast_ref(),
+            ask.upcast_ref(),
             prev.upcast_ref(),
             entry.upcast_ref(),
             total.upcast_ref(),
@@ -521,6 +524,12 @@ impl Reader {
             r.find();
         });
         on_click(&copy, &reader, |r| r.copy_page());
+        on_click(&ask, &reader, |r| {
+            let doc = r.doc.borrow().as_ref().map(|d| d.id.clone());
+            if let (Some(app), Some(doc)) = (r.app.upgrade(), doc) {
+                app.navigate(crate::ui::Route::Chat { id: None, about: Some(format!("doc:{doc}:{}", r.page.get())) });
+            }
+        });
         let look = weak(&reader, |r| r.look());
         reader.find.entry.connect_search_changed(move |_| look());
         let r = Rc::downgrade(&reader);

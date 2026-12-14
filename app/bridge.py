@@ -26,11 +26,12 @@ MiB = 1024 * 1024
 CHUNK = MiB                         # largest piece handed to a stream Sink
 VIDEO_PIECE = 8 * MiB               # all of a video an answer holds: its start. A memory guard for a page that names one; the window plays the library's videos from disk.
 BIG_BODY = 64 * MiB                 # the largest answer handed over whole. The largest real saved page is 44 MB.
-MAX_POST = 256 * 1024               # only setup is posted to, and its own limit is smaller (engine/setup/api.py MAX_BODY)
+MAX_POST = 256 * 1024               # setup and /api/chat (the engine's own limit on chat is 200,000 bytes)
 
 LANES = {           # name: most workers
     'small': 48,    # /api/
     'render': 2,    # PDF page images: PDFium runs one at a time anyway, so more would only sit waiting
+    'chat': 8,      # long-lived SSE streams: must not hold a small worker for the length of an answer
     'large': 6,     # video, PDF, saved pages, encyclopedia entries
 }
 
@@ -114,11 +115,12 @@ def _make_handler(base):
 
 
 class Exchange:
-    """One request."""
+    """One request. `stopped` is safe to read from any thread; cancel() may be called from any thread."""
 
-    def __init__(self, bridge, method, target, raw, sink):
-        self.b, self.method, self.target, self.raw, self.sink = bridge, method, target, raw, sink
+    def __init__(self, bridge, method, target, raw, sink, lane=None):
+        self.b, self.method, self.target, self.raw, self.sink, self.lane = bridge, method, target, raw, sink, lane
         self.path = urllib.parse.unquote(target.split('?', 1)[0])
+        self.stopped = False
         self.hbuf = bytearray()
         self.head_done = False
         self.status = None
@@ -146,7 +148,12 @@ class Exchange:
         short = self.announced is not None and not self.swallow and self.sent < self.announced and self.status not in (204, 304)
         self.sink.finish(not (short or self.cut))
 
+    def cancel(self):
+        self.stopped = True
+
     def write(self, b):
+        if self.stopped:
+            raise BrokenPipeError
         if self.head_done:
             return self._body(b)
         self.hbuf += b
@@ -226,10 +233,13 @@ class Exchange:
             self._body(b)
 
     def _body(self, b):
+        if self.stopped:
+            raise BrokenPipeError
         if self.swallow or not b:
             return
         self.sent += len(b)
-        if self.announced is None and self.sent > BIG_BODY:   # a body that never said how long it was
+        unknown_limit = None if self.lane is self.b.lanes['chat'] else BIG_BODY
+        if self.announced is None and unknown_limit and self.sent > unknown_limit:   # a body that never said how long it was
             self.cut = True
             raise BrokenPipeError
         self._send(b)
@@ -261,9 +271,11 @@ class Bridge:
             sink.head(status, reason, hs)
             sink.data(text)
             sink.finish(True)
-            return
+            return None
         target, raw, lane = prepared
-        lane.submit(Exchange(self, method, target, raw, sink))
+        ex = Exchange(self, method, target, raw, sink, lane=lane)
+        lane.submit(ex)
+        return ex
 
     # ---- PDFs, as pictures
     def pdf_page(self, path, real, n):
@@ -321,14 +333,16 @@ class Bridge:
         if method == 'POST':
             lines.append(f'Content-Length: {len(body or b"")}')
         raw = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1', 'replace') + (body or b'' if method == 'POST' else b'')
-        return None, (target, raw, self.lanes[_lane_for(path, target)])
+        return None, (target, raw, self.lanes[_lane_for(method, path, target)])
 
 
 def _plain(status, reason, text):
     return status, reason, [('Content-Type', 'text/plain'), ('Content-Length', str(len(text)))], text
 
 
-def _lane_for(path, target=''):
+def _lane_for(method, path, target=''):
+    if method == 'POST' and path == '/api/chat':
+        return 'chat'
     if PDF_PAGE.search(target):
         return 'render'
     if path.startswith('/api/') or path == '/reader.css':

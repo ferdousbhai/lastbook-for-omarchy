@@ -14,6 +14,7 @@ use omui::{ShortcutSection, Theme, icon_button, icons::name, tr};
 
 use crate::{
     cards::encyclopedia_name,
+    chat::ChatPage,
     encyclopedias::Encyclopedias,
     engine::Engine,
     guides::Guides,
@@ -29,6 +30,7 @@ use crate::{
 pub enum Route {
     Search { q: String, kind: String },
     Read { doc: String, page: i32 },
+    Chat { id: Option<String>, about: Option<String> },
     Guide(String),
     Watch { video: String, t: f64 },
     Wiki { path: String },
@@ -78,6 +80,7 @@ impl Route {
             "guide" => Route::Guide(rest.to_owned()),
             "web" => Route::Web { path: rest.to_owned(), meta: String::new() },
             "search" => Route::Search { q: rest.to_owned(), kind: "any".into() },
+            "chat" => Route::Chat { id: None, about: None },
             "shelf" => Route::Shelf(rest.to_owned()),
             "manage" => Route::Section("manage"),
             "map" => {
@@ -98,6 +101,7 @@ impl Route {
 /// The label is English, translated where it is shown.
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("search", n_!("Search"), name::SEARCH),
+    ("chat", n_!("Ask"), name::CHAT),
     ("guides", n_!("Guides"), name::INFO),
     ("library", n_!("Library"), name::DOCUMENT),
     ("encyclopedias", n_!("Encyclopedias"), name::BOOK),
@@ -208,6 +212,7 @@ pub struct App {
     section: RefCell<String>,
     search: Rc<SearchPage>,
     reader: Rc<Reader>,
+    chat: Rc<ChatPage>,
     guides: Rc<Guides>,
     videos: Rc<Videos>,
     web: Rc<WebPage>,
@@ -297,6 +302,8 @@ impl App {
             stack.add_named(&search.root, Some("search"));
             let reader = Reader::build(app);
             stack.add_named(&reader.root, Some("reader"));
+            let chat = ChatPage::build(app);
+            stack.add_named(&chat.root, Some("chat"));
             let guides = Guides::build(app, engine.clone());
             stack.add_named(&guides.list_root, Some("guides"));
             stack.add_named(&guides.page_root, Some("guide"));
@@ -340,6 +347,7 @@ impl App {
                 section: RefCell::new(String::new()),
                 search,
                 reader,
+                chat,
                 guides,
                 videos,
                 web,
@@ -382,6 +390,8 @@ impl App {
                 let route = if id == "search" {
                     let s = a.search.current();
                     Route::Search { q: s.0, kind: s.1 }
+                } else if id == "chat" {
+                    Route::Chat { id: None, about: None }
                 } else {
                     Route::Section(SECTIONS.iter().find(|s| s.0 == id.as_str()).map(|s| s.0).unwrap_or("guides"))
                 };
@@ -407,7 +417,7 @@ impl App {
         // sidebar, the screen then takes its place.
         let a = app.clone();
         app.sidebar.connect_row_activated(move |_, row| {
-            if let Some(s) = SECTIONS.iter().find(|s| s.0 == row.widget_name().as_str() && s.0 != "search")
+            if let Some(s) = SECTIONS.iter().find(|s| s.0 == row.widget_name().as_str() && !matches!(s.0, "search" | "chat"))
                 && a.current() != Some(Route::Section(s.0))   // a click on another row has just gone there (row-selected)
             {
                 a.navigate(Route::Section(s.0));
@@ -418,11 +428,17 @@ impl App {
         // A language switch: what was written from text is written again, and the screen on show drawn anew.
         omui::i18n::on_change(&app.window, crate::cards::weak(&app, |a| a.retranslate()));
         app.navigate(Route::Section("guides"));
-        // LASTBOOK_OPEN opens a screen at start: it is how `lastbook open` works (app/cli.py). Any Route::from_key form.
-        if let Ok(open) = std::env::var("LASTBOOK_OPEN")
-            && let Some(r) = Route::from_key(&open)
-        {
-            app.navigate(r);
+        // LASTBOOK_OPEN opens a screen at start: it is how `lastbook open` works (app/cli.py). Any Route::from_key form,
+        // or chat:<question>.
+        if let Ok(open) = std::env::var("LASTBOOK_OPEN") {
+            if let Some(q) = open.strip_prefix("chat:") {
+                app.navigate(Route::Chat { id: None, about: None });
+                if !q.is_empty() {
+                    app.chat.ask_text(q);
+                }
+            } else if let Some(r) = Route::from_key(&open) {
+                app.navigate(r);
+            }
         }
         app
     }
@@ -458,6 +474,7 @@ impl App {
             row.update_property(&[gtk::accessible::Property::Label(&text)]);
         }
         self.search.retranslate();
+        self.chat.retranslate();
         self.guides.retranslate();
         self.videos.retranslate();
         self.browse.retranslate();
@@ -614,6 +631,10 @@ impl App {
             Route::Read { doc, page } => {
                 self.reader.open(doc, *page);
                 ("reader", "library", String::new())
+            }
+            Route::Chat { id, about } => {
+                self.chat.show(id.as_deref(), about.as_deref());
+                ("chat", "chat", tr("Ask"))
             }
             Route::Guide(id) => {
                 let title = self.guides.show(id).unwrap_or_else(|| tr("Guides"));

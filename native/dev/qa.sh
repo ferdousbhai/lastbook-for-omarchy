@@ -80,8 +80,8 @@ fi
 status=0
 (
   cd "$shots"
-  exec env -u LASTBOOK_DATA -u LASTBOOK_ENGINE -u LASTBOOK_OPEN -u XDG_DOCUMENTS_DIR \
-    LASTBOOK_DEV=1 PYTHONPATH="$deps" LASTBOOK_RECALL_SOCKET="$root/no-recall.sock" LASTBOOK_MAP_OFFER=0 "${engine[@]}" \
+  exec env -u LASTBOOK_DATA -u LASTBOOK_ENGINE -u LASTBOOK_OPEN -u XDG_DOCUMENTS_DIR -u LLAMA_BASE_URL \
+    LASTBOOK_DEV=1 PYTHONPATH="$deps" LASTBOOK_RECALL_SOCKET="$root/no-recall.sock" LASTBOOK_MAP_OFFER=0 LASTBOOK_LLM_URL=none "${engine[@]}" \
     WEBKIT_DISABLE_DMABUF_RENDERER=1 "${sandbox[@]}" \
     OMUI_QA_ROOT="$root" OMUI_QA_TIMEOUT="${LASTBOOK_QA_TIMEOUT:-120}" \
     "$runner" "$binary" "$script" open --data "$root/library"

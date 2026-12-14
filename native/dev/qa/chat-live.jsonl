@@ -1,0 +1,29 @@
+# Ask screen against a local mock OpenAI-compatible server: shows model status, streams a grounded
+# Markdown answer with clickable [S1] citation opening the exact PDF page in the Reader, and
+# "Ask about this guide" starts a guide-context chat.
+# native/dev/qa.sh native/dev/qa/chat-live.jsonl [shots-dir]
+
+{"do":"wait","role":"window","name":"Guides — Lastbook","timeout_ms":30000}
+{"do":"select","role":"list-item","name":"Ask"}
+{"do":"wait","role":"window","name":"Ask — Lastbook"}
+{"do":"wait","role":"label","name":"Local model: inkling-2-mini-mock","visible":true}
+{"do":"click","role":"button","name":"How do I make water safe to drink?"}
+{"do":"wait","role":"label","name":"Sources","visible":true}
+{"do":"wait","role":"generic","name":"2  Safe water at home, Preview Press · page 1 of 2","visible":true}
+{"do":"shot","path":"chat-live-answer.png"}
+
+# Open the cited source card in the Reader at page 1.
+{"do":"focus","role":"generic","name":"2  Safe water at home, Preview Press · page 1 of 2"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Safe water at home — Lastbook"}
+{"do":"wait","role":"text-box","name":"Page number","text":"1"}
+
+# Guide screen -> "Ask about this guide" opens Ask with guide context.
+{"do":"select","role":"list-item","name":"Guides"}
+{"do":"wait","role":"window","name":"Guides — Lastbook"}
+{"do":"click","role":"grid-cell","name":"Get safe drinking water"}
+{"do":"wait","role":"window","name":"Get safe drinking water — Lastbook"}
+{"do":"click","role":"button","name":"Ask about this guide"}
+{"do":"wait","role":"window","name":"Ask — Lastbook"}
+{"do":"wait","role":"label","name":"Asking about the guide you were reading","visible":true}
+{"do":"quit"}

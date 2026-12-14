@@ -38,6 +38,7 @@ sys.stdout = sys.stderr          # anything the engine prints goes to the log, n
 _out_lock = threading.Lock()
 _open = threading.Condition()
 _running = 0     # requests still being answered. Under _open.
+_active = {}     # rid -> bridge.Exchange for in-flight requests (cancel support). Under _open.
 
 
 def send(obj):
@@ -53,13 +54,14 @@ class PipeSink:
     def __init__(self, rid):
         global _running
         self.rid = rid
-        self.text = None     # for a JSON answer: its decoder, which keeps a character cut between two chunks whole
+        self.text = None     # for JSON / SSE answers: decoder keeping a character cut between two chunks whole
+        self.done = False
         with _open:
             _running += 1
 
     def head(self, status, reason, headers):
         ctype = next((v for k, v in headers if k.lower() == 'content-type'), '')
-        if ctype.split(';')[0].strip() == 'application/json':
+        if ctype.split(';')[0].strip() in ('application/json', 'text/event-stream'):
             self.text = codecs.getincrementaldecoder('utf-8')('replace')
         send({'id': self.rid, 'head': status, 'type': ctype})
 
@@ -79,22 +81,39 @@ class PipeSink:
             send({'id': self.rid, 'end': bool(ok)})
         finally:     # also when the window has gone and the pipe is closed: the request is over, and main() is waiting to leave
             with _open:
+                self.done = True
+                _active.pop(self.rid, None)
                 _running -= 1
                 _open.notify_all()
 
 
 def answer(bridge, line):
-    """One line from the window: a request, handed to the bridge. A line that is not one (not JSON, not an object, no
-    id that can be answered) carries no id an answer could name, so it is passed over."""
+    """One line from the window: a request handed to the bridge, or {"cancel": id} to stop an active request.
+    A line that is not one (not JSON, not an object, no id that can be answered) is passed over."""
     try:
         req = json.loads(line)
     except ValueError:      # UnicodeDecodeError too: the line's bytes are not UTF-8
         return
-    rid = req.get('id') if isinstance(req, dict) else None
+    if not isinstance(req, dict):
+        return
+    if 'cancel' in req and 'id' not in req:
+        cid = req.get('cancel')
+        if isinstance(cid, (int, str)) and not isinstance(cid, bool):
+            with _open:
+                ex = _active.get(cid)
+            if ex is not None:
+                ex.cancel()
+        return
+    rid = req.get('id')
     if not isinstance(rid, (int, str)) or isinstance(rid, bool):
         return
     body = req.get('body')
-    bridge.start(req.get('method', 'GET'), req.get('path', '/'), json.dumps(body).encode() if body is not None else None, PipeSink(req['id']))
+    sink = PipeSink(rid)
+    ex = bridge.start(req.get('method', 'GET'), req.get('path', '/'), json.dumps(body).encode() if body is not None else None, sink)
+    if ex is not None:
+        with _open:
+            if not sink.done:
+                _active[rid] = ex
 
 
 def open_library(setup_api, settings_dir, note):

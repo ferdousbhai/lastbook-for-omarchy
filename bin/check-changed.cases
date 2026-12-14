@@ -26,6 +26,7 @@ engine/setup/roots.pem                                  => window engine
 server.py                                               => window engine
 retrieval.py                                            => window engine
 encyclopedia.py                                         => window engine
+assistant.py                                            => window engine
 content/gaps.json                                       => window engine
 content/topics/water.json                               => window engine
 

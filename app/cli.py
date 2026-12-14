@@ -31,7 +31,7 @@ if (HERE.parent / 'lib').is_dir():   # the installed package: its lib/ before th
     sys.path.insert(2, str(HERE.parent / 'lib'))
 
 KINDS = ('any', 'manual', 'video', 'encyclopedia')
-ROUTES = ('read', 'wiki', 'watch', 'guide', 'web', 'search', 'shelf', 'map', 'section', 'manage')   # native/src/ui.rs Route::from_key
+ROUTES = ('read', 'wiki', 'watch', 'guide', 'web', 'search', 'shelf', 'map', 'section', 'manage', 'chat')   # native/src/ui.rs Route::from_key
 MAX_PAGES = 10
 READ_FIRST = 4       # search --read: the best results whose whole page comes with them
 SERVE_LINE = 65536   # search --serve: the bytes of one question's line; a longer one is refused, not kept in memory
@@ -94,6 +94,7 @@ def parser():
     cmd('place', (['query'], {}), (['--nearby'], {}))
     cmd('guides')
     cmd('guide', (['id'], {}))
+    cmd('ask', (['question'], {}), (['--json'], {'action': 'store_true', 'dest': 'as_json'}), (['--model'], {}), (['--url'], {}))
     cmd('status')
     cmd('index', (['--wait'], {'type': bounded(0, 86400), 'default': 0}), (['--pause'], {'type': bounded(0, 3600), 'default': 15}))
     cmd('open', (['target'], {}), (['at'], {'nargs': '?'}), (['--dry-run'], {'action': 'store_true'}))
@@ -430,6 +431,94 @@ def guide(S, a):
     return out
 
 
+def _format_source_line(s):
+    key = s.get('key') or '?'
+    title = s.get('title') or s.get('doc_id') or 'Source'
+    pub = s.get('encyclopedia') or s.get('publisher') or ''
+    year = f", {s['year']}" if s.get('year') else ''
+    where = ''
+    if s.get('page'):
+        where = f"p. {s['page']}"
+    elif s.get('t') is not None:
+        t = int(s['t'])
+        where = f"at {t // 60}:{t % 60:02d}"
+    elif s.get('section'):
+        where = s['section']
+    elif s.get('kind') == 'place' and s.get('excerpt'):
+        where = s['excerpt']
+    meta = ' · '.join(x for x in (f'{pub}{year}'.strip(), where) if x)
+    doc = f" ({s['doc_id']})" if s.get('doc_id') else ''
+    return f'  [{key}] {title}' + (f' — {meta}' if meta else '') + doc
+
+
+def ask(S, a, out=None):
+    """Answer a question from the library using a local OpenAI-compatible server."""
+    question = (a.question or '').strip()
+    if not question:
+        raise Failed('Provide a question to ask.')
+    stream_text = not a.as_json and out is not None
+    state = {'done': None, 'error': None, 'streamed': False, 'ended_nl': True}
+
+    def on_event(ev):
+        kind = ev.get('type')
+        if kind == 'delta' and stream_text:
+            if ev.get('reset'):
+                if state['streamed']:
+                    out.write('\n\n')
+                    out.flush()
+                    state['ended_nl'] = True
+                return
+            piece = ev.get('text') or ''
+            if piece:
+                out.write(piece)
+                out.flush()
+                state['streamed'] = True
+                state['ended_nl'] = piece.endswith('\n')
+        elif kind == 'done':
+            state['done'] = ev
+        elif kind == 'error':
+            state['error'] = ev
+
+    S.assistant.chat([{'role': 'user', 'content': question}], emit=on_event, url=a.url, model=a.model)
+    if state['error']:
+        if stream_text and state['streamed'] and not state['ended_nl']:
+            out.write('\n')
+            out.flush()
+        raise Failed(state['error'].get('text') or 'The local assistant could not answer.')
+    done = state['done']
+    if not done:
+        raise Failed('The local assistant stopped without producing an answer.')
+
+    payload = {
+        'question': question,
+        'answer': done.get('answer') or '',
+        'sources': done.get('sources') or [],
+        'consulted': done.get('consulted') or [],
+        'tools': done.get('tools') or [],
+        'model': done.get('model'),
+        'url': done.get('url'),
+        'latency': done.get('latency'),
+    }
+    if out is None:
+        return payload
+    if a.as_json:
+        out.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        out.flush()
+    else:
+        if not state['streamed'] and payload['answer']:
+            out.write(payload['answer'])
+            state['ended_nl'] = payload['answer'].endswith('\n')
+        if not state['ended_nl']:
+            out.write('\n')
+        if payload['sources']:
+            out.write('\nSources:\n')
+            for s in payload['sources']:
+                out.write(_format_source_line(s) + '\n')
+        out.flush()
+    say_shown('ask', payload)
+    return 0
+
+
 # ------------------------------------------------------------------------------------------------- what a command showed --
 # Said to an agent's harness that asked: where GHOST_SOURCES names a file, each page, article, video, place or guide a
 # command shows is a line added to it, one JSON object an item, which Ghost draws as cards under its answer (its
@@ -487,6 +576,21 @@ def shown(command, out):
         items = [source('listed', f"guide:{g['id']}", g.get('title'), 'Guides', g.get('short')) for g in out['guides']]
     elif command == 'guide':
         items.append(source('read', f"guide:{out['id']}", out.get('title'), 'Guides', out.get('short') or out.get('intro')))
+    elif command == 'ask':
+        for s in out.get('sources') or []:
+            kind = s.get('kind')
+            if kind == 'place' and s.get('lat') is not None and s.get('lon') is not None:
+                items.append(source('read', f"map:{s['lat']},{s['lon']},{s.get('title') or ''}", s.get('title'), 'Map', s.get('excerpt')))
+            elif kind == 'guide' and s.get('doc_id'):
+                items.append(source('read', f"guide:{s['doc_id']}", s.get('title'), 'Guides', s.get('excerpt')))
+            elif s.get('doc_id'):
+                sid, title = s['doc_id'], s.get('title')
+                if kind == 'pdf' and s.get('page'):
+                    sid, title = page_of(sid, title, s['page'])
+                elif s.get('t') is not None:
+                    t = int(s['t'])
+                    sid, title = f'watch:{sid}:{t}', f'{title} ({t // 60}:{t % 60:02})'
+                items.append(source('read', sid, title, s.get('encyclopedia') or s.get('publisher'), s.get('excerpt')))
     return [i for i in items if i['title']][:SOURCES_MOST]
 
 
@@ -633,7 +737,7 @@ def open_window(S, a):
 
 
 COMMANDS = {'search': search, 'read': read, 'page': page, 'transcript': transcript, 'place': place, 'guides': guides, 'guide': guide,
-            'status': status, 'index': index, 'open': open_window}
+            'ask': ask, 'status': status, 'index': index, 'open': open_window}
 
 
 def main(argv=None):
@@ -660,6 +764,8 @@ def main(argv=None):
         S = engine(data)
         if a.command == 'search' and a.serve:
             return serve(S, a, out)
+        if a.command == 'ask':
+            return ask(S, a, out)
         result = COMMANDS[a.command](S, a)
     except Failed as e:
         print(f'lastbook: {e}', file=sys.stderr)

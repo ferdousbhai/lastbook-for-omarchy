@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Offline local assistant tests (assistant.py, /api/assistant/status, POST /api/chat, `lastbook ask`).
+
+All tests run against an in-process mock OpenAI-compatible HTTP server on 127.0.0.1:0 — zero real model calls,
+zero external network, isolated from any live llama-server on 9931 or 8080.
+
+  PYTHONPATH=$(bin/test-deps) python3 -B -m unittest app.tests.test_assistant [-v]
+"""
+import http.server
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / 'app'), str(HERE)]
+import fixture  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix='lastbook-assistant-'))
+
+
+def make_library():
+    """Small offline library with PDF, saved page, video captions, ZIM article, gazetteer, and street map."""
+    from libzim.writer import Creator, Hint, Item, StringProvider
+
+    data = TMP / 'LastbookData'
+    lib = data / 'library-data'
+    for d in ('text', 'videos', 'documents', 'pages', 'collections'):
+        (lib / d).mkdir(parents=True)
+    (data / 'derived' / 'geo').mkdir(parents=True)
+    (lib / 'text' / 'manual.txt').write_text(
+        'Page one: clean water starts with settling cloudy water.\n\f\n'
+        'Page two: bring clear water to a rolling boil for 1 full minute before drinking.\n\f\n'
+        'Page three: store boiled water in a covered clean container.',
+        encoding='utf-8',
+    )
+    (lib / 'text' / 'web.txt').write_text('A saved page about tying a bowline knot.', encoding='utf-8')
+    (lib / 'videos' / 'a.en.vtt').write_text(
+        'WEBVTT\n\n00:00:05.000 --> 00:00:10.000\nGather dry tinder before lighting the spark.\n\n'
+        '00:01:15.000 --> 00:01:22.000\nStrike the ferro rod sharply toward the tinder.\n',
+        encoding='utf-8',
+    )
+    for f in ('documents/m.pdf', 'pages/w.html', 'videos/a.mp4'):
+        (lib / f).write_bytes(b'x')
+
+    class _Item(Item):
+        def __init__(self, path, title, body):
+            super().__init__()
+            self._p, self._t, self._b = path, title, body
+
+        def get_path(self):
+            return self._p
+
+        def get_title(self):
+            return self._t
+
+        def get_mimetype(self):
+            return 'text/html'
+
+        def get_contentprovider(self):
+            return StringProvider(self._b)
+
+        def get_hints(self):
+            return {Hint.FRONT_ARTICLE: True}
+
+    article = (
+        '<!doctype html><html><head><title>Hypothermia</title></head><body>'
+        '<h1>Hypothermia</h1><div id="mw-content-text">'
+        '<p>Hypothermia happens when core body temperature falls below 35 C.</p>'
+        '<h2>Treatment</h2><p>Move the person out of wind and wet clothing and rewarm gradually.</p>'
+        '<h2>Prevention</h2><p>Wear dry layered insulation.</p></div></body></html>'
+    )
+    with Creator(lib / 'collections' / 'mdwiki_test.zim').config_indexing(True, 'eng') as creator:
+        creator.add_item(_Item('A/Hypothermia', 'Hypothermia', article))
+
+    recs = [
+        {'id': 'manual', 'kind': 'pdf', 'path': 'documents/m.pdf', 'title': 'Water Manual 2019', 'publisher': 'CDC', 'pages': 3},
+        {'id': 'web', 'kind': 'html', 'path': 'pages/w.html', 'title': 'Bowline Knot', 'publisher': 'Test'},
+        {'id': 'video-a', 'kind': 'video', 'path': 'videos/a.mp4', 'title': 'Fire Starting', 'publisher': 'Test', 'duration': 95, 'captions': ['videos/a.en.vtt']},
+        {'id': 'zim-mdwiki', 'kind': 'zim', 'path': 'collections/mdwiki_test.zim', 'title': 'MDWiki Test', 'publisher': 'Kiwix'},
+    ]
+    (lib / 'catalog.json').write_text(json.dumps(recs), encoding='utf-8')
+    (lib / 'summary.json').write_text('{"resources": 4, "pdfs": 1, "pdf_pages": 3, "web_pages": 1, "videos": 1}', encoding='utf-8')
+    fixture.search_db(lib / 'search.sqlite', [
+        ('manual', 'Water Manual 2019', 'CDC', 'water', 'documents/m.pdf', 2, 'bring clear water to a rolling boil for 1 full minute'),
+        ('manual', 'Water Manual 2019', 'CDC', 'water', 'documents/m.pdf', 3, 'store boiled water in a covered clean container'),
+    ])
+    con = sqlite3.connect(data / 'derived' / 'geo' / 'world-places.sqlite')
+    con.executescript('''PRAGMA user_version = 2;
+        CREATE TABLE place(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, detail TEXT, lat REAL, lon REAL, rank INTEGER, source TEXT);
+        CREATE VIRTUAL TABLE place_fts USING fts5(name, detail, content='place', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+        INSERT INTO place VALUES (1, 'Mapton', 'town', 'Somewhere', -8.5, 115.25, 1, 'made up');
+        INSERT INTO place_fts(rowid, name, detail) VALUES (1, 'Mapton', 'Somewhere');
+        INSERT INTO place VALUES (2, 'Testville', 'town', 'Nowhere', 12.5, 34.25, 1, 'made up');
+        INSERT INTO place_fts(rowid, name, detail) VALUES (2, 'Testville', 'Nowhere');''')
+    con.commit()
+    con.close()
+    fixture.region_file(data / 'derived' / 'geo' / 'regions-testland.mbtiles', {
+        15: [('hospital', 'RS Mapton', -8.5 + 0.004, 115.25), ('pharmacy', 'Apotek Satu', -8.5, 115.25 + 0.002)],
+    })
+    return data
+
+
+DATA = make_library()
+os.environ['LASTBOOK_DATA'] = str(DATA)
+os.environ['LASTBOOK_RECALL_SOCKET'] = str(TMP / 'no-recall.sock')
+os.environ['LASTBOOK_LLM_URL'] = 'none'
+for _k in ('LLAMA_BASE_URL', 'LASTBOOK_LLM_MODEL', 'LASTBOOK_LLM_API_KEY', 'LLAMA_API_KEY'):
+    os.environ.pop(_k, None)
+
+import server  # noqa: E402
+import assistant  # noqa: E402
+import bridge as B  # noqa: E402
+
+server.init(no_index=True)
+
+
+class MockOpenAI:
+    """In-process OpenAI-compatible HTTP server supporting /v1/models and streaming /v1/chat/completions."""
+
+    def __init__(self, models, chat_fn=None):
+        self.models = models
+        self.chat_fn = chat_fn
+        self.requests = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.requests.append(('GET', self.path, dict(self.headers), None))
+                if self.path.rstrip('/') == '/v1/models':
+                    body = json.dumps(outer.models).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length) or b'{}')
+                outer.requests.append(('POST', self.path, dict(self.headers), body))
+                if not outer.chat_fn:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                result = outer.chat_fn(body, self.headers)
+                status = result.get('status', 200)
+                if status != 200:
+                    err = json.dumps({'error': result.get('error', 'bad request')}).encode('utf-8')
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if 'sse' in result:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    for chunk in result['sse']:
+                        if isinstance(chunk, str):
+                            line = f'data: {chunk}\n\n'.encode('utf-8')
+                        else:
+                            line = b'data: ' + json.dumps(chunk).encode('utf-8') + b'\n\n'
+                        try:
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        if result.get('delay'):
+                            time.sleep(result['delay'])
+                    try:
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    return
+                payload = json.dumps(result['json']).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}/v1'
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+def sse_text(pieces, reasoning=()):
+    chunks = [{'choices': [{'delta': {'reasoning_content': r}}]} for r in reasoning]
+    chunks += [{'choices': [{'delta': {'content': p}}]} for p in pieces]
+    return {'sse': chunks}
+
+
+def sse_tool_calls(calls, preamble=''):
+    chunks = []
+    if preamble:
+        chunks.append({'choices': [{'delta': {'content': preamble}}]})
+    for idx, (cid, name, args) in enumerate(calls):
+        raw_args = json.dumps(args)
+        half = max(1, len(raw_args) // 2)
+        chunks.append({'choices': [{'delta': {'tool_calls': [{'index': idx, 'id': cid, 'type': 'function', 'function': {'name': name, 'arguments': raw_args[:half]}}]}}]})
+        chunks.append({'choices': [{'delta': {'tool_calls': [{'index': idx, 'function': {'arguments': raw_args[half:]}}]}}]})
+    return {'sse': chunks}
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_default_urls_prefer_9931_then_8080(self):
+        self.assertEqual(assistant.DEFAULT_URLS, ('http://127.0.0.1:9931/v1', 'http://127.0.0.1:8080/v1'))
+
+    def test_skips_decision_only_server_and_falls_back_in_order(self):
+        decision_srv = MockOpenAI({
+            'object': 'list',
+            'data': [{'id': 'ghost-decision-0.8b', 'architecture': {'input_modalities': ['text'], 'output_modalities': ['decisions']}}],
+        })
+        chat_srv = MockOpenAI({
+            'object': 'list',
+            'data': [{'id': 'inkling-2-mini', 'architecture': {'input_modalities': ['text'], 'output_modalities': ['text']}}],
+        })
+        self.addCleanup(decision_srv.close)
+        self.addCleanup(chat_srv.close)
+
+        # Decision-only at LASTBOOK_LLM_URL -> skipped -> LLAMA_BASE_URL chat server chosen.
+        with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': decision_srv.url, 'LLAMA_BASE_URL': chat_srv.url, 'LLAMA_API_KEY': 'secret-key'}, clear=False), \
+             mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            st = assistant.discover()
+            self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'inkling-2-mini'})
+            self.assertEqual(chat_srv.requests[0][2].get('Authorization'), 'Bearer secret-key')
+
+        # Only decision-only reachable -> unavailable with clear reason.
+        with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': decision_srv.url, 'LLAMA_BASE_URL': ''}, clear=False), \
+             mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            st = assistant.discover()
+            self.assertFalse(st['available'])
+            self.assertIn('decision-only', st['reason'])
+
+        # Disabled env var -> immediately unavailable without probing anything.
+        with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': 'none', 'LLAMA_BASE_URL': chat_srv.url}, clear=False):
+            st = assistant.discover()
+            self.assertFalse(st['available'])
+
+    def test_url_normalization_and_model_override(self):
+        chat_srv = MockOpenAI({'data': [{'id': 'model-a'}, {'id': 'model-b'}]})
+        self.addCleanup(chat_srv.close)
+        bare = chat_srv.url.removesuffix('/v1')
+        st = assistant.discover(url=bare, model='model-b')
+        self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'model-b'})
+
+
+class ReasoningAndPrefetchTests(unittest.TestCase):
+    def test_inkling_reasoning_effort_and_http_400_fallback_and_reasoning_filter(self):
+        calls = []
+
+        def reply(body, _headers):
+            calls.append(body)
+            if 'chat_template_kwargs' in body:
+                return {'status': 400, 'error': 'unknown field chat_template_kwargs'}
+            return sse_text(['Bring clear water to a rolling boil ', 'for 1 minute [S1, S99].'], reasoning=['internal thought ', 'should not leak'])
+
+        srv = MockOpenAI({'data': [{'id': 'Inkling-2-Mini-Q4_0'}]}, reply)
+        self.addCleanup(srv.close)
+
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'How long should I boil water?'}], emit=events.append, url=srv.url)
+
+        # First call included reasoning_effort=none; after HTTP 400 it retried cleanly without it.
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].get('chat_template_kwargs'), {'reasoning_effort': 'none'})
+        self.assertNotIn('chat_template_kwargs', calls[1])
+
+        # Prefetch included full page text for top PDF hit in system context, before user turn.
+        self.assertEqual(calls[0]['messages'][-1]['role'], 'user')
+        sys_text = '\n'.join(m['content'] for m in calls[0]['messages'] if m['role'] == 'system')
+        self.assertIn('<<SOURCE S1:', sys_text)
+        self.assertIn('rolling boil for 1 full minute', sys_text)
+
+        # Reasoning tokens never leaked into deltas or final answer; invalid [S99] not in validated sources.
+        deltas = ''.join(e['text'] for e in events if e['type'] == 'delta')
+        self.assertNotIn('internal thought', deltas)
+        self.assertIn('rolling boil', deltas)
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertEqual(done['answer'], 'Bring clear water to a rolling boil for 1 minute [S1][S99].')
+        self.assertEqual([s['key'] for s in done['sources']], ['S1'])
+        self.assertEqual(done['sources'][0]['doc_id'], 'manual')
+        self.assertEqual(done['sources'][0]['page'], 2)
+
+    def test_non_inkling_model_omits_reasoning_effort(self):
+        seen = []
+
+        def reply(body, _headers):
+            seen.append(body)
+            return sse_text(['Boil water for 1 minute [S1].'])
+
+        srv = MockOpenAI({'data': [{'id': 'gemma-4-e4b'}]}, reply)
+        self.addCleanup(srv.close)
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=events.append, url=srv.url)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn('chat_template_kwargs', seen[0])
+        self.assertTrue(any(e['type'] == 'done' for e in events))
+
+
+class ToolsetTests(unittest.TestCase):
+    def test_all_six_read_only_tools(self):
+        sess = assistant.Session()
+
+        # 1. search_library
+        txt, summ = assistant.run_tool('search_library', {'query': 'rolling boil', 'limit': 3}, sess)
+        self.assertGreaterEqual(summ['count'], 1)
+        self.assertIn('[S1]', txt)
+
+        # 2. read_pages (also resolves citation key alias S1 -> manual)
+        txt, summ = assistant.run_tool('read_pages', {'doc_id': 'S1', 'pages': [1, 3, 99]}, sess)
+        self.assertEqual(summ['doc_id'], 'manual')
+        self.assertIn('settling cloudy water', txt)
+        self.assertIn('covered clean container', txt)
+        self.assertIn('page 99 does not exist', txt)
+
+        # 3. read_article (section filter + unknown section headings list)
+        art_id = 'zim:mdwiki_test.zim/A/Hypothermia'
+        txt, summ = assistant.run_tool('read_article', {'doc_id': art_id, 'section': 'Treatment'}, sess)
+        self.assertIn('rewarm gradually', txt)
+        self.assertEqual(summ['title'], 'Hypothermia')
+        bad_sec, summ_bad = assistant.run_tool('read_article', {'doc_id': art_id, 'section': 'Nonexistent'}, sess)
+        self.assertEqual(summ_bad['error'], 'section')
+        self.assertIn('Treatment', bad_sec)
+
+        # 4. get_timed_transcript
+        txt, summ = assistant.run_tool('get_timed_transcript', {'video_id': 'video-a', 'query': 'ferro rod'}, sess)
+        self.assertIn('at 1:15', txt)
+        self.assertIn('Strike the ferro rod', txt)
+        self.assertEqual(summ['title'], 'Fire Starting')
+
+        # 5. lookup_place (with installed street map vs uncovered town)
+        txt, summ = assistant.run_tool('lookup_place', {'query': 'Mapton', 'nearby': 'hospital,pharmacy'}, sess)
+        self.assertIn('[M1] Mapton', txt)
+        self.assertIn('RS Mapton', txt)
+        self.assertIn('Apotek Satu', txt)
+        txt_uncov, _ = assistant.run_tool('lookup_place', {'query': 'Testville', 'nearby': 'hospital'}, sess)
+        self.assertIn('No offline street map is installed for Testville', txt_uncov)
+
+        # 6. get_guide (list + specific guide)
+        listed, lsumm = assistant.run_tool('get_guide', {}, sess)
+        self.assertGreater(lsumm['count'], 5)
+        self.assertIn('hurt:', listed)
+        guide_txt, gsumm = assistant.run_tool('get_guide', {'id': 'hurt'}, sess)
+        self.assertEqual(gsumm['id'], 'hurt')
+        self.assertIn('When to stop and get help:', guide_txt)
+        self.assertTrue(any(s.get('kind') == 'guide' and s.get('doc_id') == 'hurt' for s in sess.sources.values()))
+
+    def test_multi_round_streaming_tool_loop(self):
+        turn = [0]
+
+        def reply(body, _headers):
+            turn[0] += 1
+            if turn[0] == 1:
+                return sse_tool_calls([
+                    ('call_1', 'read_pages', {'doc_id': 'manual', 'pages': [3]}),
+                    ('call_2', 'lookup_place', {'query': 'Mapton', 'nearby': 'hospital'}),
+                ], preamble='Let me check page 3 and Mapton...')
+            # Verify tool outputs were fed back to the model.
+            tool_msgs = [m['content'] for m in body['messages'] if m.get('role') == 'tool']
+            self.assertEqual(len(tool_msgs), 2)
+            self.assertIn('covered clean container', tool_msgs[0])
+            self.assertIn('RS Mapton', tool_msgs[1])
+            # Grab the assigned keys from tool output.
+            m_key = next(k for k in ('M2', 'M3') if f'[{k}] Hospital: RS Mapton' in tool_msgs[1])
+            s_key = [line for line in tool_msgs[0].splitlines() if line.startswith('[S')][0].split(']', 1)[0][1:]
+            return sse_text([f'Store boiled water in a covered clean container [{s_key}]. Nearest hospital is RS Mapton [{m_key}].'])
+
+        srv = MockOpenAI({'data': [{'id': 'inkling-2-mini'}]}, reply)
+        self.addCleanup(srv.close)
+
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'How do I store boiled water, and where is the nearest hospital in Mapton?'}],
+                       emit=events.append, url=srv.url)
+
+        tool_done = [e for e in events if e['type'] == 'tool' and e['phase'] == 'done']
+        self.assertEqual([e['name'] for e in tool_done], ['read_pages', 'lookup_place'])
+        self.assertTrue(any(e['type'] == 'delta' and e.get('reset') for e in events))
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertIn('covered clean container', done['answer'])
+        self.assertIn('RS Mapton', done['answer'])
+        kinds = {s['kind'] for s in done['sources']}
+        self.assertEqual(kinds, {'pdf', 'place'})
+
+
+class ServerBridgePipeTests(unittest.TestCase):
+    def setUp(self):
+        self.b = B.Bridge(server)
+
+    def _call(self, method, path, body=None):
+        got = {'status': None, 'hs': {}, 'chunks': [], 'done': threading.Event()}
+
+        class Sink(B.Sink):
+            def head(self, status, _reason, headers):
+                got['status'] = status
+                got['hs'] = {k.lower(): v for k, v in headers}
+
+            def data(self, chunk):
+                got['chunks'].append(chunk)
+
+            def finish(self, ok):
+                got['ok'] = ok
+                got['done'].set()
+
+        self.b.start(method, path, json.dumps(body).encode('utf-8') if body is not None else None, Sink())
+        self.assertTrue(got['done'].wait(15))
+        return got
+
+    def test_status_and_chat_sse_and_context_over_bridge(self):
+        # Unavailable when disabled.
+        r = self._call('GET', '/api/assistant/status')
+        self.assertEqual(r['status'], 200)
+        st = json.loads(b''.join(r['chunks']))
+        self.assertFalse(st['available'])
+
+        # Available and streaming over /api/chat with context.
+        srv = MockOpenAI({'data': [{'id': 'inkling-2-mini'}]}, lambda body, _h: sse_text(['Boil water 1 minute [S1].']))
+        self.addCleanup(srv.close)
+        with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': srv.url}, clear=False):
+            r = self._call('GET', '/api/assistant/status')
+            st = json.loads(b''.join(r['chunks']))
+            self.assertEqual(st, {'available': True, 'url': srv.url, 'model': 'inkling-2-mini'})
+
+            r = self._call('POST', '/api/chat', {
+                'messages': [{'role': 'user', 'content': 'What does this page say?'}],
+                'context': {'doc': 'manual', 'page': 2},
+            })
+            self.assertEqual(r['status'], 200)
+            self.assertIn('text/event-stream', r['hs'].get('content-type', ''))
+            raw = b''.join(r['chunks']).decode('utf-8')
+            evs = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith('data: ')]
+            self.assertTrue(any(e['type'] == 'delta' for e in evs))
+            done = next(e for e in evs if e['type'] == 'done')
+            self.assertEqual(done['sources'][0]['doc_id'], 'manual')
+            self.assertEqual(done['sources'][0]['page'], 2)
+
+            # Guide context also works.
+            r_guide = self._call('POST', '/api/chat', {
+                'messages': [{'role': 'user', 'content': 'Summarize warnings'}],
+                'context': {'guide': 'hurt'},
+            })
+            self.assertEqual(r_guide['status'], 200)
+            req_msgs = srv.requests[-1][3]['messages']
+            self.assertTrue(any('Someone is hurt or sick' in m['content'] for m in req_msgs if m['role'] == 'system'))
+
+    def test_pipe_streams_sse_chunks_and_cancels_in_flight_chat(self):
+        srv = MockOpenAI(
+            {'data': [{'id': 'gemma-4-e4b'}]},
+            lambda _b, _h: {**sse_text([f'word{i} ' for i in range(40)]), 'delay': 0.05},
+        )
+        self.addCleanup(srv.close)
+        env = {**os.environ, 'LASTBOOK_DATA': str(DATA), 'LASTBOOK_LLM_URL': srv.url,
+               'LASTBOOK_RECALL_SOCKET': str(TMP / 'no-recall.sock'), 'PYTHONDONTWRITEBYTECODE': '1'}
+        with subprocess.Popen(
+            [sys.executable, '-B', str(ROOT / 'app' / 'engine_pipe.py'), '--data', str(DATA)],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as proc:
+            ready = json.loads(proc.stdout.readline())
+            self.assertIn('ready', ready)
+            req = {'id': 42, 'method': 'POST', 'path': '/api/chat',
+                   'body': {'messages': [{'role': 'user', 'content': 'boil water'}]}}
+            proc.stdin.write((json.dumps(req) + '\n').encode('utf-8'))
+            proc.stdin.flush()
+
+            saw_chunk = False
+            ended = False
+            for _ in range(100):
+                msg = json.loads(proc.stdout.readline())
+                if msg.get('id') != 42:
+                    continue
+                if 'chunk' in msg and '"delta"' in msg['chunk'] and not saw_chunk:
+                    saw_chunk = True
+                    proc.stdin.write(b'{"cancel":42}\n')
+                    proc.stdin.flush()
+                if 'end' in msg:
+                    ended = True
+                    break
+            self.assertTrue(saw_chunk, 'SSE chunks arrived incrementally as UTF-8 text chunks')
+            self.assertTrue(ended, 'cancelled chat stream terminated promptly')
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=15), 0)
+
+
+class CliAskTests(unittest.TestCase):
+    def _run(self, *args, env_extra=None):
+        env = {**os.environ, 'HOME': str(TMP / 'home'), 'XDG_CONFIG_HOME': str(TMP / 'home/config'),
+               'XDG_DATA_HOME': str(TMP / 'home/data'), 'XDG_CACHE_HOME': str(TMP / 'home/cache'),
+               'LASTBOOK_RECALL_SOCKET': str(TMP / 'no-recall.sock'), 'LASTBOOK_MAP_OFFER': '0',
+               'LASTBOOK_LLM_URL': 'none'}
+        for k in ('LASTBOOK_DATA', 'LASTBOOK_DEV', 'LASTBOOK_OPEN', 'GHOST_SOURCES', 'LLAMA_BASE_URL'):
+            env.pop(k, None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'app' / 'cli.py'), '--data', str(DATA), *args],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+
+    def test_cli_ask_streams_text_and_sources_and_json_mode(self):
+        srv = MockOpenAI(
+            {'data': [{'id': 'inkling-2-mini'}]},
+            lambda _b, _h: sse_text(['Bring water to a ', 'rolling boil for 1 minute [S1].']),
+        )
+        self.addCleanup(srv.close)
+
+        # Default streaming text mode with resolved Sources footer.
+        r = self._run('ask', 'How long do I boil water?', '--url', srv.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Bring water to a rolling boil for 1 minute [S1].', r.stdout)
+        self.assertIn('Sources:', r.stdout)
+        self.assertIn('[S1] Water Manual 2019', r.stdout)
+        self.assertIn('p. 2', r.stdout)
+
+        # JSON mode + GHOST_SOURCES reporting.
+        ghost_file = TMP / 'ask-sources.jsonl'
+        r_json = self._run('ask', 'How long do I boil water?', '--json', '--url', srv.url, '--model', 'inkling-2-mini',
+                           env_extra={'GHOST_SOURCES': str(ghost_file)})
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+        data = json.loads(r_json.stdout)
+        self.assertEqual(data['model'], 'inkling-2-mini')
+        self.assertEqual(data['url'], srv.url)
+        self.assertIn('rolling boil', data['answer'])
+        self.assertEqual(data['sources'][0]['doc_id'], 'manual')
+        self.assertEqual(data['sources'][0]['page'], 2)
+        ghost_rows = [json.loads(ln) for ln in ghost_file.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(ghost_rows[0]['id'], 'read:manual:2')
+
+    def test_cli_ask_fails_cleanly_when_no_server_available(self):
+        r = self._run('ask', 'How long do I boil water?')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, '')
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertTrue(r.stderr.startswith('lastbook: '), r.stderr)
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

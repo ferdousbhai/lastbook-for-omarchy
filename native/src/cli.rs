@@ -23,6 +23,7 @@ Commands:
   transcript VIDEO_ID [--query TEXT]  timed lines of a video: all, or those nearest the query
   place QUERY|LAT,LON [--nearby hospital,pharmacy,…]   places on the offline map, or a point, and help points near the first
   guides | guide ID                   the situation guides; one guide's branches and the pages they point to
+  ask QUESTION [--json] [--model ID] [--url URL]   answer a question from the library via a local OpenAI-compatible model server
   status                              library folder and counts, meaning search, map files
   index [--wait SECONDS] [--pause SECONDS]   build the meaning-search index until nothing is pending (the lastbook-index user service runs this)
   open                                the window (as lastbook alone does)
@@ -34,7 +35,7 @@ Exit codes: 0 success (including no matches), 1 any failure (invalid arguments t
 Only `open` starts a window. Errors are one line on standard error.";
 
 /// The commands app/cli.py answers.
-const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guides", "guide", "status", "open", "index"];
+const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guides", "guide", "ask", "status", "open", "index"];
 const SKILL: &str = include_str!("../../skills/lastbook/SKILL.md");
 /// Beside the skill, saying whose it is, as other tools' skills do: what syncs a person's own skills between their
 /// computers leaves a marked folder to the Lastbook installed on each.

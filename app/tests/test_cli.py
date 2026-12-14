@@ -18,8 +18,8 @@ DATA = fixture.ensure()
 TMP = Path(tempfile.mkdtemp(prefix='lastbook-cli-'))
 ENV = {**os.environ, 'HOME': str(TMP / 'home'), 'XDG_CONFIG_HOME': str(TMP / 'home/config'), 'XDG_DATA_HOME': str(TMP / 'home/data'),
        'XDG_CACHE_HOME': str(TMP / 'home/cache'), 'LASTBOOK_RECALL_SOCKET': str(TMP / 'no-recall.sock'),
-       'LASTBOOK_MAP_OFFER': '0'}   # what the computer running the tests knows of where it is stays out of them (test_here.py)
-for k in ('LASTBOOK_DATA', 'LASTBOOK_DEV', 'LASTBOOK_OPEN', 'GHOST_SOURCES'):
+       'LASTBOOK_MAP_OFFER': '0', 'LASTBOOK_LLM_URL': 'none'}   # what the computer running the tests knows of where it is stays out of them (test_here.py)
+for k in ('LASTBOOK_DATA', 'LASTBOOK_DEV', 'LASTBOOK_OPEN', 'GHOST_SOURCES', 'LLAMA_BASE_URL', 'LASTBOOK_LLM_MODEL', 'LASTBOOK_LLM_API_KEY', 'LLAMA_API_KEY'):
     ENV.pop(k, None)
 
 

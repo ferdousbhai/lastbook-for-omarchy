@@ -18,6 +18,7 @@ over in-memory streams. The routes the window uses:
   /api/near?lat=&lon=[&to=LAT,LON]  the Map screen's nearest help around a point (or, where no street map covers it, the
                               regions that would), or how far another point is from it
   /api/encyclopedias, /api/encyclopedia/random?file=  the encyclopedias with their front pages, and a random article
+  /api/assistant/status, POST /api/chat               offline local assistant over a shared OpenAI-compatible server
   /api/library, /api/setup/*
 
 The command line (app/cli.py) calls the helpers here directly (hybrid, places, near, page_texts, transcript).
@@ -35,7 +36,7 @@ LIB = lastbook_paths.LIB
 CACHE = HERE / 'derived' / 'cache'
 WORLD_PLACEDB = HERE / 'derived' / 'geo' / 'world-places.sqlite'   # GeoNames: countries, regions, places of 500+ (engine/setup/maps.py builds it in setup)
 import engine.library as library  # noqa: E402  (the Handler base, the search index's path, the ZIM reader)
-import retrieval, encyclopedia  # noqa: E402
+import retrieval, encyclopedia, assistant  # noqa: E402
 INDEX = None  # retrieval.Index, created in init()
 ENC = None    # encyclopedia.Encyclopedias (ZIM articles as passages), created in init()
 
@@ -1322,7 +1323,51 @@ def _build_handler():
             rpath = urllib.parse.urlsplit(self.path).path
             if rpath.startswith('/api/setup/'):  # Library and downloads: engine/setup/api.py
                 return _setup_api().handle(self, 'POST', rpath)
+            if rpath == '/api/chat':
+                return self._handle_chat()
             return self.send_json({'error': 'not found'}, 404)
+
+        def _handle_chat(self):
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                if n < 0:
+                    raise ValueError
+                if n > 200_000:
+                    return self.send_json({'error': 'request too large'}, 413)
+                req = json.loads(self.rfile.read(n) or b'{}')
+                if not isinstance(req, dict):
+                    raise ValueError
+            except ValueError:
+                return self.send_json({'error': 'bad request'}, 400)
+            msgs = [m for m in (req.get('messages') or []) if isinstance(m, dict)][-12:]
+            about = str(req.get('about') or '')[:200] or None
+            context = req.get('context') if isinstance(req.get('context'), dict) else None
+            url = str(req.get('url') or '').strip() or None
+            model = str(req.get('model') or '').strip() or None
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            gone = [False]
+            ex = getattr(getattr(self, 'connection', None), 'ex', None)
+
+            def is_cancelled():
+                return gone[0] or bool(ex and ex.stopped)
+
+            def emit(ev):
+                if is_cancelled():
+                    return
+                try:
+                    self.wfile.write(b'data: ' + json.dumps(ev, ensure_ascii=False).encode('utf-8') + b'\n\n')
+                    self.wfile.flush()
+                except library.CLIENT_GONE:
+                    gone[0] = True
+            try:
+                assistant.chat(msgs, about=about, context=context, emit=emit, cancelled=is_cancelled, url=url, model=model)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                emit({'type': 'error', 'error': 'internal', 'text': f'The assistant stopped on an internal error ({type(e).__name__}).'})
 
         def do_GET(self):
             try:
@@ -1381,6 +1426,8 @@ def _build_handler():
                 if path == '/api/encyclopedia/random':
                     a = ENC.random(qs.get('file'))
                     return self.send_json(a or {'error': 'No article with text was found in the encyclopedias.'}, 200 if a else 404)
+                if path == '/api/assistant/status':
+                    return self.send_json(assistant.status())
                 if path == '/api/library':
                     s = json.loads((LIB / 'summary.json').read_text(encoding='utf-8'))
                     sources = (catalog()['by_path'].get(SOURCES_PAGE) or {}).get('id')
@@ -1416,5 +1463,6 @@ def init(no_index=False):
     # Without the indexer this process only reads the index (the command line, beside a window that may be indexing).
     INDEX = retrieval.Index(catalog, trust, library.DB, excluded_fn=excluded_videos)
     ENC = encyclopedia.Encyclopedias(LIB, catalog, library.open_zim, INDEX)
+    assistant.init(sys.modules[__name__])
     if not no_index:
         threading.Thread(target=INDEX.run_forever, daemon=True).start()

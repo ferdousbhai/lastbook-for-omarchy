@@ -21,7 +21,7 @@ TEST_MARKERS = [b'TEST-STUB']
 P = 'usr/lib/lastbook-for-omarchy/'
 GUIDES = re.compile(r'^usr/lib/lastbook-for-omarchy/content/(gaps|topics/[^/]+)\.json$')   # all of content/ that ships
 USER_PATH = re.compile(rb'/Users/[A-Za-z0-9._-]+|/home/(?!runner\b|user\b)[a-z_][a-z0-9_.-]*')   # one-letter names too
-OUR_PY = re.compile(r'^usr/lib/lastbook-for-omarchy/(server|retrieval|encyclopedia)\.py$|^usr/lib/lastbook-for-omarchy/(app|engine)/.*\.py$')
+OUR_PY = re.compile(r'^usr/lib/lastbook-for-omarchy/(server|retrieval|encyclopedia|assistant)\.py$|^usr/lib/lastbook-for-omarchy/(app|engine)/.*\.py$')
 FIRST_PARTY = re.compile(r'^usr/lib/lastbook-for-omarchy/(content|app|engine|setup)/|^usr/lib/lastbook-for-omarchy/[^/]+\.py$')
 NET_MODULES = {'socket', 'ssl', 'http.client', 'urllib.request', 'http.server', 'socketserver', 'asyncio', 'ftplib', 'smtplib', 'xmlrpc', 'requests', 'urllib3'}
 NET_ALLOWED = {
@@ -29,6 +29,7 @@ NET_ALLOWED = {
     P + 'engine/setup/api.py',        # BaseHTTPRequestHandler for setup's routes, run the same way
     P + 'engine/library.py',          # http.server's handler base, the same
     P + 'retrieval.py',               # Recall's owner-only Unix socket (checked below: AF_UNIX only)
+    P + 'assistant.py',               # local OpenAI-compatible model server (loopback by default, or user-configured URL)
 }
 ARCH = {'x86_64': 'X86-64', 'aarch64': 'AArch64'}
 # The package is built once, against the newest libraries, and installed on machines whose libraries are older. A library
@@ -135,7 +136,7 @@ def main():
             if u.startswith('/Users/') or any(FIRST_PARTY.search(w) or w == WINDOW for w in where):
                 problems.append(f'path of a person\'s folder {u} in {where[:3]}')
         for need in [P + f for f in ('engine/setup/roots.pem', 'app/engine_pipe.py', 'app/main.py', 'app/bridge.py', 'app/cli.py', 'setup/manifest-v1.json',
-                                      'VERSION', 'encyclopedia.py', 'server.py')] + [ZIM, PDFIUM, WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
+                                      'VERSION', 'encyclopedia.py', 'assistant.py', 'server.py')] + [ZIM, PDFIUM, WINDOW, f'usr/share/applications/{APP_ID}.desktop']:
             if need not in packaged:
                 problems.append(f'missing from the package: {need}')
         if WINDOW in packaged and (root / WINDOW).read_bytes()[:4] != b'\x7fELF':

@@ -211,6 +211,7 @@ pub fn route_of(s: &Value) -> Option<Route> {
         }),
         "video" => Some(Route::Watch { video: id, t: s["t"].as_f64().unwrap_or(-1.0) }),   // no moment given: no seek
         "article" => Some(Route::Wiki { path: s["wiki"].as_str()?.to_owned() }),
+        "guide" if !id.is_empty() => Some(Route::Guide(id)),
         "zim" => None,
         "" => s["zim"].as_str().map(|z| Route::Wiki { path: z.trim_start_matches('/').trim_start_matches("zim/").to_owned() }),
         _ if !id.is_empty() => Some(Route::Read { doc: id, page: s["page"].as_i64().unwrap_or(1) as i32 }),

@@ -372,5 +372,50 @@
   "_Download {}": "_Download {}",
   "No street-level map on this computer covers {}. Nearest help needs one.": "No street-level map on this computer covers {}. Nearest help needs one.",
   "Your town, for the right map": "Your town, for the right map",
-  "No street map yet for {}.": "No street map yet for {}."
+  "No street map yet for {}.": "No street map yet for {}.",
+  "Answered in {} s": "Answered in {} s",
+  "Ask": "Ask",
+  "Ask about this guide": "Ask about this guide",
+  "Ask about this page": "Ask about this page",
+  "Ask the library": "Ask the library",
+  "Asking about the guide you were reading": "Asking about the guide you were reading",
+  "Asking about the page you were reading": "Asking about the page you were reading",
+  "Asking about: {} · page {}": "Asking about: {} · page {}",
+  "Don't use this page as context": "Don't use this page as context",
+  "Listed the situation guides": "Listed the situation guides",
+  "Local model: {}": "Local model: {}",
+  "Looked up “{}” on the offline map": "Looked up “{}” on the offline map",
+  "Matched {n} passages for your question": {
+    "one": "Matched {n} passage for your question",
+    "other": "Matched {n} passages for your question"
+  },
+  "Matching pages": "Matching pages",
+  "New chat": "New chat",
+  "No local model server answered: here are the matching pages.": "No local model server answered: here are the matching pages.",
+  "No local model server is reachable right now. Start an OpenAI-compatible server on this computer for grounded answers, or ask below to see matching pages.": "No local model server is reachable right now. Start an OpenAI-compatible server on this computer for grounded answers, or ask below to see matching pages.",
+  "No local model server is running: questions show matching library pages instead.": "No local model server is running: questions show matching library pages instead.",
+  "Read the encyclopedia article “{}”": "Read the encyclopedia article “{}”",
+  "Read the guide “{}”": "Read the guide “{}”",
+  "Read the transcript of {}": "Read the transcript of {}",
+  "Read {}, page {}": "Read {}, page {}",
+  "Reading the sources…": "Reading the sources…",
+  "Searched “{}” — {}": "Searched “{}” — {}",
+  "Searching the library…": "Searching the library…",
+  "Sources": "Sources",
+  "Stop": "Stop",
+  "Stopped.": "Stopped.",
+  "The assistant stopped.": "The assistant stopped.",
+  "The engine refused the question ({}).": "The engine refused the question ({}).",
+  "Thinking…": "Thinking…",
+  "Writing…": "Writing…",
+  "Your question": "Your question",
+  "{n} passages": {
+    "one": "{n} passage",
+    "other": "{n} passages"
+  },
+  "{n} questions": {
+    "one": "{n} question",
+    "other": "{n} questions"
+  },
+  "{} (nothing found)": "{} (nothing found)"
 }

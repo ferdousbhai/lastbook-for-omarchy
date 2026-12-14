@@ -17,12 +17,14 @@ macro_rules! n_ {
 }
 
 mod cards;
+mod chat;
 mod cli;
 mod encyclopedias;
 mod engine;
 mod guides;
 mod library;
 mod map;
+mod md;
 mod mvt;
 mod pdf;
 mod reader;
