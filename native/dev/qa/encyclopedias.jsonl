@@ -45,7 +45,8 @@
 # Library and downloads has a row of its own in the sidebar.
 {"do":"select","role":"list-item","name":"Library and downloads"}
 {"do":"wait","role":"window","name":"Library and downloads — Lastbook"}
-{"do":"wait","role":"radio","name":"Keep the library as it is","checked":true}
+{"do":"wait","role":"radio","name":"Small · 7.7 GB","checked":true}
+{"do":"wait","role":"radio","name":"Keep the library as it is","visible":false}
 {"do":"wait","role":"list-item","name":"Library and downloads","selected":true}
 {"do":"shot","path":"manage-sidebar.png"}
 {"do":"quit"}

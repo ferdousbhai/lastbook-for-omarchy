@@ -134,7 +134,8 @@
 {"do":"focus","role":"generic","name":"Library and downloads"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Library and downloads — Lastbook"}
-{"do":"wait","role":"radio","name":"Keep the library as it is","checked":true}
+{"do":"wait","role":"radio","name":"Small · 7.7 GB","checked":true}
+{"do":"wait","role":"radio","name":"Keep the library as it is","visible":false}
 {"do":"shot","path":"manage.png"}
 
 # Streets for an area: the drop-down opens with Enter, Down and Enter pick the first area, which becomes a chip that a

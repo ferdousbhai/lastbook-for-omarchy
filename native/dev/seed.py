@@ -179,6 +179,7 @@ def main(data):
         for name, value in (('Title', 'Preview encyclopedia'), ('Language', 'eng'), ('Name', 'mdwiki_preview'),
                             ('Description', 'Made-up health articles for the preview')):
             zim.add_metadata(name, value)
+    (data / 'pack.json').write_text(json.dumps({'name': 'small'}), encoding='utf-8')
     maps(data)
 
 

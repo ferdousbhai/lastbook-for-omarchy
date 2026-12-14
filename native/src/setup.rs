@@ -379,26 +379,18 @@ impl SetupPage {
         clear(&self.body);
         let first = st["mode"] == "first-run";
         let rec = &st["recommend"];
+        let current_pack = current_pack_id(&st);
         if !self.chosen.replace(true) {
-            // Only first-run setup suggests downloads; managing a library starts from "keep it as it is", so adding a
-            // map never swaps the library for another size.
-            self.pack.replace(if first { rec["pack"].as_str().map(str::to_owned) } else { None });
+            // First-run setup suggests the recommended pack; managing a library selects the pack already
+            // installed (so adding a map leaves it untouched) or falls back to "Keep the library as it is"
+            // only when the open library does not match any pack in the manifest.
+            self.pack.replace(if first { rec["pack"].as_str().map(str::to_owned) } else { current_pack.map(str::to_owned) });
             self.world.set(first);
         }
         if self.folder.borrow().is_none() {
             self.folder.replace(rec["folder"].as_str().map(str::to_owned));
         }
         self.body.append(&label(&if first { tr("Set up Lastbook") } else { tr("Library and downloads") }, "page-title"));
-        if let Some(c) = st["current"].as_object() {
-            self.body.append(&label(
-                &tr!(
-                    "This library: {} · {}",
-                    c.get("pack").and_then(Value::as_str).map(engine_says).unwrap_or_else(|| "—".to_owned()),
-                    c.get("folder").and_then(Value::as_str).unwrap_or_default()
-                ),
-                "meta",
-            ));
-        }
 
         // Packs
         self.body.append(&crate::cards::section(&tr("Library")));
@@ -409,24 +401,25 @@ impl SetupPage {
             self.body.append(&l);
         }
         let need = &rec["need_bytes"];
-        // Each pack, then (managing a library) keeping it as it is: one choice of them.
+        // Each pack; when managing a custom library that matches no pack, also an option to keep it as it is.
         let mut choices: Vec<(Option<String>, gtk::CheckButton)> = Vec::new();
         for p in st["manifest"]["packs"].as_array().into_iter().flatten() {
             let id = p["id"].as_str().unwrap_or_default().to_owned();
+            let is_current = current_pack == Some(id.as_str());
             let row = gtk::CheckButton::new();
             let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let (title, size) = (engine_says(p["title"].as_str().unwrap_or(&id)), gb(p["installed_bytes"].as_f64().unwrap_or(0.0)));
-            let head = if rec["pack"] == id.as_str() { tr!("{} · {} (recommended)", title, size) } else { tr!("{} · {}", title, size) };
+            let head = if first && rec["pack"] == id.as_str() { tr!("{} · {} (recommended)", title, size) } else { tr!("{} · {}", title, size) };
             text.append(&label(&head, "result-title"));
             text.append(&label(&engine_says(p["summary"].as_str().unwrap_or_default()), "dim-label"));
-            if let Some(n) = need[&id].as_f64() {
+            if !is_current && let Some(n) = need[&id].as_f64() {
                 text.append(&label(&tr!("Needs {} free while it downloads and unpacks", gb(n)), "meta"));
             }
             row.set_child(Some(&text));
             row.set_sensitive(p["available"].as_bool().unwrap_or(true));
             choices.push((Some(id), row));
         }
-        if !first {
+        if !first && current_pack.is_none() {
             let none = gtk::CheckButton::with_label(&tr("Keep the library as it is"));
             crate::cards::wrap_check(&none);
             choices.push((None, none));
@@ -1131,6 +1124,19 @@ pub fn follow(app: &gtk::Application, engine: &Arc<Engine>, page: &Rc<SetupPage>
     });
 }
 
+/// The installed pack's id when managing a library that matches an available pack in the manifest.
+fn current_pack_id(st: &Value) -> Option<&str> {
+    if st["mode"] == "first-run" {
+        return None;
+    }
+    let id = st["current"]["pack"].as_str()?;
+    st["manifest"]["packs"]
+        .as_array()?
+        .iter()
+        .any(|p| p["id"].as_str() == Some(id) && p["available"].as_bool().unwrap_or(true))
+        .then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,5 +1214,18 @@ mod tests {
         // Another window's engine sends no word here: its job is read until it has ended.
         assert!(moves(&json!({"state": "paused", "elsewhere": true})));
         assert!(!moves(&json!({"state": "done", "elsewhere": true})));
+    }
+
+    #[test]
+    fn installed_pack_is_recognized_only_in_manage_mode() {
+        let packs = json!([
+            {"id": "small", "available": true},
+            {"id": "medium", "available": true},
+            {"id": "all", "available": false}
+        ]);
+        assert_eq!(current_pack_id(&json!({"mode": "manage", "current": {"pack": "small"}, "manifest": {"packs": packs}})), Some("small"));
+        assert_eq!(current_pack_id(&json!({"mode": "manage", "current": {"pack": "all"}, "manifest": {"packs": packs}})), None);
+        assert_eq!(current_pack_id(&json!({"mode": "manage", "current": {"pack": null}, "manifest": {"packs": packs}})), None);
+        assert_eq!(current_pack_id(&json!({"mode": "first-run", "current": {"pack": "small"}, "manifest": {"packs": packs}})), None);
     }
 }
