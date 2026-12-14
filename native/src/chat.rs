@@ -3,7 +3,7 @@
 //! live with clickable [S#] / [M#] citations opening the exact document page, article, video moment, guide, or map point.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
     time::Duration,
@@ -20,6 +20,31 @@ use crate::{
     md,
     ui::{App, Route},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Backend {
+    #[default]
+    Auto,
+    Local,
+    Cloud,
+}
+
+impl Backend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AssistantPrefs {
+    #[serde(default)]
+    backend: Backend,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Msg {
@@ -75,11 +100,13 @@ pub struct ChatPage {
     input: gtk::TextView,
     send: gtk::Button,
     status: gtk::Label,
+    backend_btns: [gtk::Button; 3],
     about_bar: gtk::Box,
     about_label: gtk::Label,
     chats: RefCell<Vec<Conversation>>,
     current: RefCell<Option<String>>,
     pending_about: RefCell<Option<String>>,
+    backend: Cell<Backend>,
     /// Latest `/api/assistant/status` response, used for quiet empty-state guidance.
     server_status: RefCell<Option<Value>>,
     live: RefCell<Option<Live>>,
@@ -87,6 +114,10 @@ pub struct ChatPage {
 
 fn store_path() -> PathBuf {
     glib::user_data_dir().join("Lastbook").join("chats.json")
+}
+
+fn prefs_path() -> PathBuf {
+    glib::user_data_dir().join("Lastbook").join("assistant.json")
 }
 
 fn now() -> i64 {
@@ -155,12 +186,38 @@ impl ChatPage {
         let status = gtk::Label::new(None);
         status.add_css_class("meta");
         status.set_xalign(0.0);
+        status.set_hexpand(true);
         status.set_wrap(true);
+
+        let backend_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        backend_box.add_css_class("backend-tabs");
+        backend_box.set_valign(gtk::Align::Center);
+        let btn_auto = gtk::Button::new();
+        btn_auto.add_css_class("flat");
+        omui::i18n::bind_label(&btn_auto, "Auto");
+        omui::i18n::bind_tooltip(&btn_auto, "Use local model when running, else default Omarchy agent");
+        let btn_local = gtk::Button::new();
+        btn_local.add_css_class("flat");
+        omui::i18n::bind_label(&btn_local, "Local");
+        omui::i18n::bind_tooltip(&btn_local, "Use local model only");
+        let btn_cloud = gtk::Button::new();
+        btn_cloud.add_css_class("flat");
+        omui::i18n::bind_label(&btn_cloud, "Cloud");
+        omui::i18n::bind_tooltip(&btn_cloud, "Use default Omarchy cloud agent");
+        backend_box.append(&btn_auto);
+        backend_box.append(&btn_local);
+        backend_box.append(&btn_cloud);
+        let backend_btns = [btn_auto, btn_local, btn_cloud];
+
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        footer.append(&status);
+        footer.append(&backend_box);
+
         let composer = gtk::Box::new(gtk::Orientation::Vertical, 6);
         composer.add_css_class("composer-bar");
         composer.append(&about_bar);
         composer.append(&row);
-        composer.append(&status);
+        composer.append(&footer);
 
         let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
         right.set_hexpand(true);
@@ -171,6 +228,7 @@ impl ChatPage {
         root.append(&right);
 
         let chats: Vec<Conversation> = crate::engine::load_json(&store_path());
+        let prefs: AssistantPrefs = crate::engine::load_json(&prefs_path());
         let page = Rc::new(Self {
             root: root.upcast(),
             app: app.clone(),
@@ -182,14 +240,25 @@ impl ChatPage {
             input,
             send,
             status,
+            backend_btns,
             about_bar,
             about_label,
             chats: RefCell::new(chats),
             current: RefCell::new(None),
             pending_about: RefCell::new(None),
+            backend: Cell::new(prefs.backend),
             server_status: RefCell::new(None),
             live: RefCell::new(None),
         });
+        page.sync_backend_tabs();
+        for (idx, target) in [Backend::Auto, Backend::Local, Backend::Cloud].into_iter().enumerate() {
+            let p = Rc::downgrade(&page);
+            page.backend_btns[idx].connect_clicked(move |_| {
+                if let Some(p) = p.upgrade() {
+                    p.set_backend(target);
+                }
+            });
+        }
 
         let p = Rc::downgrade(&page);
         page.new_btn.connect_clicked(move |_| {
@@ -311,13 +380,38 @@ impl ChatPage {
         });
     }
 
+    fn sync_backend_tabs(&self) {
+        let active = self.backend.get();
+        for (idx, kind) in [Backend::Auto, Backend::Local, Backend::Cloud].into_iter().enumerate() {
+            omui::set_class(&self.backend_btns[idx], "active-tab", active == kind);
+        }
+    }
+
+    fn set_backend(self: &Rc<Self>, target: Backend) {
+        if self.backend.get() == target {
+            return;
+        }
+        self.backend.set(target);
+        let _ = crate::engine::store_json(&prefs_path(), &AssistantPrefs { backend: target });
+        self.sync_backend_tabs();
+        self.refresh_status();
+    }
+
     fn refresh_status(self: &Rc<Self>) {
         let Some(app) = self.app.upgrade() else { return };
         let engine = app.engine.clone();
+        let requested = self.backend.get();
+        let endpoint = match requested {
+            Backend::Auto => "/api/assistant/status".to_owned(),
+            _ => format!("/api/assistant/status?backend={}", requested.as_str()),
+        };
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let Ok(s) = engine.get("/api/assistant/status").await else { return };
+            let Ok(s) = engine.get(&endpoint).await else { return };
             let Some(me) = me.upgrade() else { return };
+            if me.backend.get() != requested {
+                return;
+            }
             me.server_status.replace(Some(s));
             me.update_status_line();
             if me.current.borrow().is_none() && me.live.borrow().is_none() {
@@ -340,7 +434,12 @@ impl ChatPage {
                 self.status.set_text(&tr!("Local model: {}", model));
             }
         } else if self.current.borrow().is_some() {
-            self.status.set_text(&tr("No local model server is running: questions show matching library pages instead."));
+            let text = if self.backend.get() == Backend::Cloud {
+                tr("No default Omarchy agent is configured.")
+            } else {
+                tr("No local model server is running: questions show matching library pages instead.")
+            };
+            self.status.set_text(&text);
         } else {
             self.status.set_text("");
         }
@@ -400,9 +499,12 @@ impl ChatPage {
             if let Some(s) = self.server_status.borrow().as_ref()
                 && !s["available"].as_bool().unwrap_or(false)
             {
-                let note = gtk::Label::new(Some(&tr(
-                    "No local model server is reachable right now. Start an OpenAI-compatible server on this computer for grounded answers, or ask below to see matching pages.",
-                )));
+                let text = if self.backend.get() == Backend::Cloud {
+                    tr("No default Omarchy agent is configured.")
+                } else {
+                    tr("No local model server is reachable right now. Start an OpenAI-compatible server on this computer for grounded answers, or ask below to see matching pages.")
+                };
+                let note = gtk::Label::new(Some(&text));
                 note.add_css_class("dim-label");
                 note.set_xalign(0.0);
                 note.set_wrap(true);
@@ -558,7 +660,8 @@ impl ChatPage {
         self.scroll_to_end();
         self.send.set_label(&tr("Stop"));
 
-        let (request, rx) = app.engine.request("POST", "/api/chat", Some(&json!({"messages": history, "about": about})));
+        let backend = self.backend.get().as_str();
+        let (request, rx) = app.engine.request("POST", "/api/chat", Some(&json!({"messages": history, "about": about, "backend": backend})));
         self.live.replace(Some(Live { request, chat: id, shown, text: String::new(), dirty: false }));
 
         let me = Rc::downgrade(self);

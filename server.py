@@ -1344,6 +1344,7 @@ def _build_handler():
             context = req.get('context') if isinstance(req.get('context'), dict) else None
             url = str(req.get('url') or '').strip() or None
             model = str(req.get('model') or '').strip() or None
+            backend = str(req.get('backend') or '').strip() or None
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.send_header('Cache-Control', 'no-cache')
@@ -1363,7 +1364,7 @@ def _build_handler():
                 except library.CLIENT_GONE:
                     gone[0] = True
             try:
-                assistant.chat(msgs, about=about, context=context, emit=emit, cancelled=is_cancelled, url=url, model=model)
+                assistant.chat(msgs, about=about, context=context, emit=emit, cancelled=is_cancelled, url=url, model=model, backend=backend)
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -1427,7 +1428,7 @@ def _build_handler():
                     a = ENC.random(qs.get('file'))
                     return self.send_json(a or {'error': 'No article with text was found in the encyclopedias.'}, 200 if a else 404)
                 if path == '/api/assistant/status':
-                    return self.send_json(assistant.status())
+                    return self.send_json(assistant.status(backend=qs.get('backend') or None))
                 if path == '/api/library':
                     s = json.loads((LIB / 'summary.json').read_text(encoding='utf-8'))
                     sources = (catalog()['by_path'].get(SOURCES_PAGE) or {}).get('id')

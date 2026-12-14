@@ -118,6 +118,31 @@ entry.page-entry { min-width: 48px; min-height: 26px; padding: 0 6px; }
   padding: 4px 6px 4px 12px;
 }
 .about-bar image { color: @om_accent; }
+.backend-tabs {
+  background: alpha(@om_text, 0.045);
+  border-radius: var(--om-radius-small);
+  padding: 2px;
+}
+.backend-tabs button {
+  background: transparent;
+  border-color: transparent;
+  color: @om_dim_text;
+  min-height: 22px;
+  padding: 1px 8px;
+  font-size: 0.78em;
+  font-weight: 500;
+}
+.backend-tabs button:hover {
+  background: alpha(@om_text, 0.05);
+  color: @om_text;
+}
+.backend-tabs button.active-tab {
+  background: @om_raised;
+  border-color: transparent;
+  color: @om_text;
+  font-weight: 600;
+  box-shadow: 0 1px 2px alpha(@om_shadow, 0.4);
+}
 
 /* ------------------------------------------------------------------------------------------------------- guides -- */
 .guide-card { min-height: 76px; }

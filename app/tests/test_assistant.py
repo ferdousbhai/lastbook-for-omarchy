@@ -877,6 +877,54 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
             self.assertLess(time.time() - t0, 3.0)
         self.assertEqual(cancel_events[-1], {'type': 'status', 'status': 'stopped'})
 
+    def test_explicit_cloud_and_local_backend_selection(self):
+        # Even when a local OpenAI server is reachable, backend='cloud' routes straight to the
+        # default Omarchy agent without touching the local server.
+        srv = MockOpenAI({'data': [{'id': 'inkling-2-mini'}]}, lambda body, _h: sse_text(['from local']))
+        self.addCleanup(srv.close)
+        mock_bin = self._write_script(
+            'mock-agy-cloud',
+            '#!/bin/sh\n'
+            'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"Boil 1 minute [S1]."}}\'\n',
+        )
+        with mock.patch.dict(os.environ, {
+            'HOME': str(TMP / 'empty-home'),
+            'LASTBOOK_LLM_URL': srv.url,
+            'LASTBOOK_DEFAULT_AGENT': 'agy',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(mock_bin),
+        }, clear=False):
+            # Auto picks local server first.
+            st_auto = assistant.status(backend='auto')
+            self.assertEqual(st_auto['model'], 'inkling-2-mini')
+            self.assertNotIn('backend', st_auto)
+            reqs_before_cloud = len(srv.requests)
+
+            # Cloud skips the local server completely.
+            st_cloud = assistant.status(backend='cloud')
+            self.assertTrue(st_cloud['available'])
+            self.assertEqual(st_cloud['backend'], 'omarchy_agent')
+            self.assertEqual(st_cloud['model'], 'Antigravity')
+
+            events = []
+            assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=events.append, backend='cloud')
+            done = next(e for e in events if e['type'] == 'done')
+            self.assertEqual(done['backend'], 'omarchy_agent')
+            self.assertEqual(len(srv.requests), reqs_before_cloud, 'cloud backend must never hit the local model server')
+
+        # backend='local' never falls back to the cloud agent when no local server is running.
+        with mock.patch.dict(os.environ, {
+            'HOME': str(TMP / 'empty-home'),
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_DEFAULT_AGENT': 'agy',
+            'LASTBOOK_DEFAULT_AGENT_CMD': str(mock_bin),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            st_local = assistant.status(backend='local')
+            self.assertFalse(st_local['available'])
+            st_cloud2 = assistant.status(backend='cloud')
+            self.assertTrue(st_cloud2['available'])
+            self.assertEqual(st_cloud2['backend'], 'omarchy_agent')
+
 
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)

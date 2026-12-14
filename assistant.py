@@ -441,8 +441,31 @@ def _public_discovery(info):
     return {k: v for k, v in info.items() if not k.startswith('_')}
 
 
-def _discover_internal(url=None, model=None, api_key=None, timeout=0.6):
-    """Discover a reachable local OpenAI-compatible chat model server, else `omarchy-local-ai`, else Omarchy's default agent."""
+VALID_BACKENDS = ('auto', 'local', 'cloud')
+
+
+def _normalize_backend(backend=None):
+    raw = str(backend if backend is not None else os.environ.get('LASTBOOK_LLM_BACKEND', '')).strip().lower()
+    if raw in ('cloud', 'agent', 'omarchy_agent', 'default_agent'):
+        return 'cloud'
+    if raw in ('local', 'local_ai'):
+        return 'local'
+    return 'auto'
+
+
+def _discover_internal(url=None, model=None, api_key=None, timeout=0.6, backend=None):
+    """Discover a reachable local OpenAI-compatible chat model server, `omarchy-local-ai`, or Omarchy's default agent.
+
+    `backend`: 'auto' (default: local then default agent), 'local' (local only), or 'cloud' (default Omarchy agent
+    directly without probing or starting local models).
+    """
+    mode = _normalize_backend(backend)
+    if mode == 'cloud' and not url:
+        fallback = _discover_omarchy_default_agent()
+        if fallback:
+            return fallback
+        return {'available': False, 'reason': 'No default Omarchy cloud agent is configured. Run `omarchy default agent`.'}
+
     env_lastbook = os.environ.get('LASTBOOK_LLM_URL', '').strip()
     env_llama = os.environ.get('LLAMA_BASE_URL', '').strip()
     if not url and env_lastbook.lower() in DISABLED_VALUES:
@@ -486,7 +509,7 @@ def _discover_internal(url=None, model=None, api_key=None, timeout=0.6):
             '_api_key': key,
         }
 
-    if not url and not env_lastbook:
+    if mode != 'local' and not url and not env_lastbook:
         fallback = _discover_omarchy_default_agent()
         if fallback:
             return fallback
@@ -500,16 +523,16 @@ def _discover_internal(url=None, model=None, api_key=None, timeout=0.6):
     return {'available': False, 'reason': reason}
 
 
-def discover(url=None, model=None, api_key=None, timeout=0.6):
+def discover(url=None, model=None, api_key=None, timeout=0.6, backend=None):
     """Discover a reachable local OpenAI-compatible chat model server, else Omarchy's default agent.
 
     Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool, ...} or {'available': False, 'reason': ...}.
     """
-    return _public_discovery(_discover_internal(url=url, model=model, api_key=api_key, timeout=timeout))
+    return _public_discovery(_discover_internal(url=url, model=model, api_key=api_key, timeout=timeout, backend=backend))
 
 
-def status(url=None, model=None, api_key=None):
-    return discover(url=url, model=model, api_key=api_key, timeout=0.5)
+def status(url=None, model=None, api_key=None, backend=None):
+    return discover(url=url, model=model, api_key=api_key, timeout=0.5, backend=backend)
 
 
 def _is_inkling(model_name):
@@ -1658,7 +1681,7 @@ def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend
     emit(payload)
 
 
-def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, api_key=None, context=None):
+def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, api_key=None, context=None, backend=None):
     """Run one source-grounded assistant turn, emitting SSE-friendly event dicts.
 
     Events emitted:
@@ -1708,7 +1731,7 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         emit({'type': 'status', 'status': 'stopped'})
         return
 
-    found_srv = _discover_internal(url=url, model=model, api_key=api_key, timeout=1.5)
+    found_srv = _discover_internal(url=url, model=model, api_key=api_key, timeout=1.5, backend=backend)
     if not found_srv.get('available'):
         emit({'type': 'error', 'error': 'model_unavailable', 'text': found_srv.get('reason') or 'No local model server is available.',
               'sources': list(sess.sources.values())})

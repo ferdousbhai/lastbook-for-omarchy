@@ -7,6 +7,9 @@
 {"do":"select","role":"list-item","name":"Ask"}
 {"do":"wait","role":"window","name":"Ask — Lastbook"}
 {"do":"wait","role":"label","name":"Local model: inkling-2-mini-mock","visible":true}
+{"do":"click","role":"button","name":"Local"}
+{"do":"wait","role":"label","name":"Local model: inkling-2-mini-mock","visible":true}
+{"do":"click","role":"button","name":"Auto"}
 {"do":"click","role":"button","name":"How do I make water safe to drink?"}
 {"do":"wait","role":"label","name":"Sources","visible":true}
 {"do":"wait","role":"generic","name":"2  Safe water at home, Preview Press · page 1 of 2","visible":true}

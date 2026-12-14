@@ -94,7 +94,8 @@ def parser():
     cmd('place', (['query'], {}), (['--nearby'], {}))
     cmd('guides')
     cmd('guide', (['id'], {}))
-    cmd('ask', (['question'], {}), (['--json'], {'action': 'store_true', 'dest': 'as_json'}), (['--model'], {}), (['--url'], {}))
+    cmd('ask', (['question'], {}), (['--json'], {'action': 'store_true', 'dest': 'as_json'}), (['--model'], {}), (['--url'], {}),
+        (['--backend'], {'choices': ('auto', 'local', 'cloud')}))
     cmd('status')
     cmd('index', (['--wait'], {'type': bounded(0, 86400), 'default': 0}), (['--pause'], {'type': bounded(0, 3600), 'default': 15}))
     cmd('open', (['target'], {}), (['at'], {'nargs': '?'}), (['--dry-run'], {'action': 'store_true'}))
@@ -479,7 +480,7 @@ def ask(S, a, out=None):
         elif kind == 'error':
             state['error'] = ev
 
-    S.assistant.chat([{'role': 'user', 'content': question}], emit=on_event, url=a.url, model=a.model)
+    S.assistant.chat([{'role': 'user', 'content': question}], emit=on_event, url=a.url, model=a.model, backend=a.backend)
     if state['error']:
         if stream_text and state['streamed'] and not state['ended_nl']:
             out.write('\n')

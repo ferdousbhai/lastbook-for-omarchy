@@ -23,7 +23,7 @@ Commands:
   transcript VIDEO_ID [--query TEXT]  timed lines of a video: all, or those nearest the query
   place QUERY|LAT,LON [--nearby hospital,pharmacy,…]   places on the offline map, or a point, and help points near the first
   guides | guide ID                   the situation guides; one guide's branches and the pages they point to
-  ask QUESTION [--json] [--model ID] [--url URL]   answer a question from the library via a local OpenAI-compatible model server
+  ask QUESTION [--json] [--backend auto|local|cloud] [--model ID] [--url URL]   answer a question from the library via a local model or default Omarchy agent
   status                              library folder and counts, meaning search, map files
   index [--wait SECONDS] [--pause SECONDS]   build the meaning-search index until nothing is pending (the lastbook-index user service runs this)
   open                                the window (as lastbook alone does)
