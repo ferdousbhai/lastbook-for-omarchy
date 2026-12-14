@@ -41,7 +41,8 @@ def make_library():
     (lib / 'text' / 'manual.txt').write_text(
         'Page one: clean water starts with settling cloudy water.\n\f\n'
         'Page two: bring clear water to a rolling boil for 1 full minute before drinking.\n\f\n'
-        'Page three: store boiled water in a covered clean container.',
+        'Page three: store boiled water in a covered clean container.\n\f\n'
+        'Fig. 4',
         encoding='utf-8',
     )
     (lib / 'text' / 'web.txt').write_text('A saved page about tying a bowline knot.', encoding='utf-8')
@@ -84,7 +85,7 @@ def make_library():
         creator.add_item(_Item('A/Hypothermia', 'Hypothermia', article))
 
     recs = [
-        {'id': 'manual', 'kind': 'pdf', 'path': 'documents/m.pdf', 'title': 'Water Manual 2019', 'publisher': 'CDC', 'pages': 3},
+        {'id': 'manual', 'kind': 'pdf', 'path': 'documents/m.pdf', 'title': 'Water Manual 2019', 'publisher': 'CDC', 'pages': 4},
         {'id': 'web', 'kind': 'html', 'path': 'pages/w.html', 'title': 'Bowline Knot', 'publisher': 'Test'},
         {'id': 'video-a', 'kind': 'video', 'path': 'videos/a.mp4', 'title': 'Fire Starting', 'publisher': 'Test', 'duration': 95, 'captions': ['videos/a.en.vtt']},
         {'id': 'zim-mdwiki', 'kind': 'zim', 'path': 'collections/mdwiki_test.zim', 'title': 'MDWiki Test', 'publisher': 'Kiwix'},
@@ -247,7 +248,7 @@ class DiscoveryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': decision_srv.url, 'LLAMA_BASE_URL': chat_srv.url, 'LLAMA_API_KEY': 'secret-key'}, clear=False), \
              mock.patch.object(assistant, 'DEFAULT_URLS', ()):
             st = assistant.discover()
-            self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'inkling-2-mini'})
+            self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'inkling-2-mini', 'vision': False})
             self.assertEqual(chat_srv.requests[0][2].get('Authorization'), 'Bearer secret-key')
 
         # Only decision-only reachable -> unavailable with clear reason.
@@ -263,11 +264,11 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(st['available'])
 
     def test_url_normalization_and_model_override(self):
-        chat_srv = MockOpenAI({'data': [{'id': 'model-a'}, {'id': 'model-b'}]})
+        chat_srv = MockOpenAI({'data': [{'id': 'model-a'}, {'id': 'model-b', 'architecture': {'input_modalities': ['text', 'image']}}]})
         self.addCleanup(chat_srv.close)
         bare = chat_srv.url.removesuffix('/v1')
         st = assistant.discover(url=bare, model='model-b')
-        self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'model-b'})
+        self.assertEqual(st, {'available': True, 'url': chat_srv.url, 'model': 'model-b', 'vision': True})
 
 
 class ReasoningAndPrefetchTests(unittest.TestCase):
@@ -407,6 +408,68 @@ class ToolsetTests(unittest.TestCase):
         kinds = {s['kind'] for s in done['sources']}
         self.assertEqual(kinds, {'pdf', 'place'})
 
+    def test_read_pages_vision_auto_scanned_visual_cap_about_and_http_400_fallback(self):
+        tiny_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
+
+        with mock.patch.object(server, 'render_page', return_value=tiny_png) as render_mock:
+            # 1. Text-only mode keeps 6 tools without visual flag and never renders PNGs.
+            self.assertEqual(len(assistant._tools_for(False)), 6)
+            self.assertNotIn('visual', assistant._tools_for(False)[1]['function']['parameters']['properties'])
+            sess = assistant.Session()
+            res_text, summ_text = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [4], 'visual': True}, sess, vision=False)
+            self.assertIsInstance(res_text, str)
+            self.assertNotIn('images', summ_text)
+            render_mock.assert_not_called()
+
+            # 2. Vision mode still keeps 6 tools (no 7th tool), exposes visual on read_pages,
+            # auto-renders sparse page 4, and caps explicit visual=True at MAX_PAGE_IMAGES (2).
+            vtools = assistant._tools_for(True)
+            self.assertEqual(len(vtools), 6)
+            self.assertIn('visual', vtools[1]['function']['parameters']['properties'])
+
+            res_auto, summ_auto = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [4]}, sess, vision=True)
+            self.assertIsInstance(res_auto, list)
+            self.assertEqual(summ_auto['images'], 1)
+            self.assertEqual(res_auto[0]['type'], 'text')
+            self.assertTrue(res_auto[1]['image_url']['url'].startswith('data:image/png;base64,'))
+
+            res_cap, summ_cap = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [1, 2, 3], 'visual': True}, sess, vision=True)
+            self.assertIsInstance(res_cap, list)
+            self.assertEqual(summ_cap['images'], 2)
+            self.assertEqual(len([p for p in res_cap if p.get('type') == 'image_url']), 2)
+
+            # 3. Ask about sparse page 4 attaches image to user message (never system), and
+            # HTTP 400 fallback strips multimodal content cleanly on a server that rejects images.
+            seen_bodies = []
+
+            def reject_images(body, _headers):
+                seen_bodies.append(body)
+                if any(isinstance(m.get('content'), list) for m in body['messages']):
+                    return {'status': 400, 'error': 'images not supported'}
+                return sse_text(['Figure 4 is on page 4 [S1].'])
+
+            srv = MockOpenAI({
+                'data': [{'id': 'vision-local', 'architecture': {'input_modalities': ['text', 'image'], 'output_modalities': ['text']}}],
+            }, reject_images)
+            self.addCleanup(srv.close)
+
+            events = []
+            assistant.chat(
+                [{'role': 'user', 'content': 'What does this diagram show?'}],
+                about='doc:manual:4',
+                emit=events.append,
+                url=srv.url,
+            )
+            self.assertEqual(len(seen_bodies), 2)
+            self.assertIsInstance(seen_bodies[0]['messages'][-1]['content'], list)
+            self.assertEqual(seen_bodies[0]['messages'][-1]['role'], 'user')
+            self.assertTrue(all(isinstance(m.get('content'), str) for m in seen_bodies[0]['messages'] if m.get('role') == 'system'))
+            self.assertIn('read_pages` with `visual: true`', seen_bodies[0]['messages'][0]['content'])
+            # Retry downgraded to plain string content and succeeded cleanly.
+            self.assertIsInstance(seen_bodies[1]['messages'][-1]['content'], str)
+            done = next(e for e in events if e['type'] == 'done')
+            self.assertIn('Figure 4', done['answer'])
+
 
 class ServerBridgePipeTests(unittest.TestCase):
     def setUp(self):
@@ -444,7 +507,7 @@ class ServerBridgePipeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': srv.url}, clear=False):
             r = self._call('GET', '/api/assistant/status')
             st = json.loads(b''.join(r['chunks']))
-            self.assertEqual(st, {'available': True, 'url': srv.url, 'model': 'inkling-2-mini'})
+            self.assertEqual(st, {'available': True, 'url': srv.url, 'model': 'inkling-2-mini', 'vision': False})
 
             r = self._call('POST', '/api/chat', {
                 'messages': [{'role': 'user', 'content': 'What does this page say?'}],

@@ -14,6 +14,7 @@ Tools are strictly read-only over the public survival library (hybrid search, do
 encyclopedia articles, video transcripts, offline map places, situation guides): no file paths,
 URLs, or shell commands are accepted from the model. Opens no socket on import or init().
 """
+import base64
 import json
 import os
 import re
@@ -32,6 +33,9 @@ PAGE_CHARS = 3200
 TOOL_PAGE_CHARS = 3500
 ARTICLE_CHARS = 12000
 MAX_HISTORY = 12
+PAGE_IMAGE_WIDTH = 900
+MAX_PAGE_IMAGES = 2
+SPARSE_PAGE_CHARS = 40
 DEFAULT_URLS = ('http://127.0.0.1:9931/v1', 'http://127.0.0.1:8080/v1')
 DISABLED_VALUES = {'none', 'off', 'false', '0', 'disabled'}
 
@@ -115,8 +119,20 @@ def _model_id(entry):
     return str(entry.get('id') or entry.get('name') or entry.get('model') or '').strip()
 
 
+def _has_vision(entry):
+    """True when /v1/models advertises image input support for this model."""
+    if not isinstance(entry, dict):
+        return False
+    for container in (entry.get('architecture'), entry.get('meta'), entry):
+        if isinstance(container, dict):
+            mods = container.get('input_modalities')
+            if isinstance(mods, list) and any(str(m).lower() == 'image' for m in mods):
+                return True
+    return False
+
+
 def _probe_models(base_url, api_key='', timeout=0.6):
-    """Probe GET <base_url>/models. Returns (chat_model_ids, skip_reason)."""
+    """Probe GET <base_url>/models. Returns ([(model_id, has_vision), ...], skip_reason)."""
     req = urllib.request.Request(base_url.rstrip('/') + '/models', headers=_headers(api_key))
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
@@ -135,16 +151,16 @@ def _probe_models(base_url, api_key='', timeout=0.6):
     items = payload.get('data') if isinstance(payload.get('data'), list) and payload.get('data') else payload.get('models')
     if not isinstance(items, list) or not items:
         return [], 'no models reported'
-    chat_ids = [_model_id(e) for e in items if _is_chat_model(e)]
-    if not chat_ids:
+    chat_models = [(_model_id(e), _has_vision(e)) for e in items if _is_chat_model(e)]
+    if not chat_models:
         return [], 'decision-only model server'
-    return chat_ids, None
+    return chat_models, None
 
 
 def discover(url=None, model=None, api_key=None, timeout=0.6):
     """Discover a reachable local OpenAI-compatible chat model server.
 
-    Returns {'available': True, 'url': ..., 'model': ...} or {'available': False, 'reason': ...}.
+    Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool} or {'available': False, 'reason': ...}.
     """
     candidates = _candidate_urls(url)
     if not candidates:
@@ -154,17 +170,20 @@ def discover(url=None, model=None, api_key=None, timeout=0.6):
     saw_decision_only = False
     last_reason = None
     for base in candidates:
-        ids, why = _probe_models(base, api_key=key, timeout=timeout)
-        if not ids:
+        models, why = _probe_models(base, api_key=key, timeout=timeout)
+        if not models:
             if why == 'decision-only model server':
                 saw_decision_only = True
             last_reason = why
             continue
-        chosen = ids[0]
+        chosen, has_vision = models[0]
         if want_model:
-            matched = next((m for m in ids if m == want_model), None) or next((m for m in ids if m.lower() == want_model.lower()), None)
-            chosen = matched or want_model
-        return {'available': True, 'url': base, 'model': chosen}
+            matched = next(((m, v) for m, v in models if m == want_model), None) or next(((m, v) for m, v in models if m.lower() == want_model.lower()), None)
+            if matched:
+                chosen, has_vision = matched
+            else:
+                chosen, has_vision = want_model, False
+        return {'available': True, 'url': base, 'model': chosen, 'vision': bool(has_vision)}
     if url:
         reason = f'Could not reach a chat model at {_normalize_base_url(url)}' + (f' ({last_reason}).' if last_reason else '.')
     elif saw_decision_only:
@@ -290,6 +309,44 @@ TOOLS = [
 ]
 
 
+def _tools_for(vision=False):
+    if not vision:
+        return TOOLS
+    out = []
+    for t in TOOLS:
+        if t['function']['name'] == 'read_pages':
+            fn = dict(t['function'])
+            fn['description'] = (
+                'Read up to 3 pages of one library document (PDF page numbers as used in citations). '
+                'Pages without extractable text are rendered as images automatically; set `visual: true` to also inspect '
+                'diagrams, tables, or illustrations (up to 2 images per call).'
+            )
+            params = dict(fn['parameters'])
+            props = dict(params['properties'])
+            props['visual'] = {
+                'type': 'boolean',
+                'description': 'Render requested PDF pages as images to inspect diagrams, schematics, or tables',
+            }
+            params['properties'] = props
+            fn['parameters'] = params
+            out.append({'type': 'function', 'function': fn})
+        else:
+            out.append(t)
+    return out
+
+
+def _render_page_part(r, page_num):
+    if not r or r.get('kind') != 'pdf':
+        return None
+    try:
+        png = S.render_page(r, page_num, PAGE_IMAGE_WIDTH)
+    except Exception:
+        return None
+    if not isinstance(png, (bytes, bytearray)) or not png.startswith(b'\x89PNG\r\n\x1a\n'):
+        return None
+    return {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')}}
+
+
 def _format_guide(t):
     lines = [f"Guide: {t.get('title', t['id'])} (id={t['id']})"]
     if t.get('intro'):
@@ -338,7 +395,7 @@ def _format_guide(t):
     return '\n'.join(lines)
 
 
-def run_tool(name, args, sess):
+def run_tool(name, args, sess, vision=False):
     if not isinstance(args, dict):
         args = {}
     cat = S.catalog()['by_id']
@@ -400,15 +457,33 @@ def run_tool(name, args, sess):
             except (TypeError, ValueError):
                 pass
         pages = pages or [1]
-        out = []
+        want_visual = bool(vision and args.get('visual'))
+        out, img_parts = [], []
         for p in pages:
             if not 1 <= p <= max(1, len(texts)):
                 out.append(f'(page {p} does not exist; the document has {len(texts)} pages)')
                 continue
-            body = _page_body(texts, p, TOOL_PAGE_CHARS) or '(no text on this page — it may be a picture or scan)'
-            src = _src(r, p, None, body)
+            raw_body = _page_body(texts, p, TOOL_PAGE_CHARS)
+            attached_img = False
+            if vision and r['kind'] == 'pdf' and len(img_parts) < MAX_PAGE_IMAGES and (want_visual or len(raw_body) < SPARSE_PAGE_CHARS):
+                part = _render_page_part(r, p)
+                if part:
+                    img_parts.append(part)
+                    attached_img = True
+            if raw_body:
+                body = raw_body + ('\n(rendered page image attached)' if attached_img else '')
+            elif attached_img:
+                body = '(no extractable text on this page; rendered page image attached)'
+            else:
+                body = '(no text on this page — it may be a picture or scan)'
+            src = _src(r, p, None, raw_body or body)
             out.append(_src_block(sess.add(src), src, body))
-        return '\n\n'.join(out), {'doc_id': d, 'title': S.public(r)['title'], 'pages': pages}
+        text_out = '\n\n'.join(out)
+        summary = {'doc_id': d, 'title': S.public(r)['title'], 'pages': pages}
+        if img_parts:
+            summary['images'] = len(img_parts)
+            return [{'type': 'text', 'text': text_out}, *img_parts], summary
+        return text_out, summary
 
     if name == 'get_timed_transcript':
         v = str(args.get('video_id') or '')
@@ -501,6 +576,21 @@ How to answer:
 Keep answers short and calm. Use simple markdown: **bold**, numbered or bulleted lists, and short headings. When a source gives a table that answers the question (such as temperatures, amounts or times), you may copy the rows needed as a markdown table, exactly as the source gives them, with the source key at the end of the line just before the table and no blank line between them."""
 
 
+SYSTEM_VISION_NOTE = (
+    '9. You can inspect PDF diagrams, tables, and scanned pages by calling `read_pages` with `visual: true` '
+    '(pages without text are rendered as images automatically). You still cannot see what happens in videos without captions; say so when it matters.'
+)
+
+
+def _system_prompt(vision=False):
+    if not vision:
+        return SYSTEM
+    return SYSTEM.replace(
+        '9. You cannot see pictures, diagrams or scanned pages without text, or what happens in videos without captions. Say so when it matters.',
+        SYSTEM_VISION_NOTE,
+    )
+
+
 def normalize_about(about=None, context=None):
     """Accept either an `about` string ('doc:ID:PAGE', 'guide:ID', 'topic:ID', 'video:ID:T')
     or a `context` dict ({'guide': ...} or {'doc': ..., 'page': ...} or {'video': ..., 't': ...})."""
@@ -521,6 +611,16 @@ def normalize_about(about=None, context=None):
     return None
 
 
+def _parse_about_doc(about):
+    if not about or not about.startswith('doc:'):
+        return None, 1
+    rest = about[4:]
+    d, _, p = rest.rpartition(':')
+    if not d or not p.isdigit():
+        return rest, 1
+    return d, int(p)
+
+
 def context_for(about, sess):
     """Register the open page, video moment, or guide as citable context for 'ask about this'."""
     if not about:
@@ -528,14 +628,11 @@ def context_for(about, sess):
     cat = S.catalog()['by_id']
     kind, _, rest = about.partition(':')
     if kind == 'doc':
-        d, _, p = rest.rpartition(':')
-        if not d or not p.isdigit():
-            d, p = rest, '1'
+        d, p = _parse_about_doc(about)
         r = cat.get(d)
         if not r:
             return None
         texts = S.page_texts(r)
-        p = int(p)
         body = _page_body(texts, p, 4000)
         src = _src(r, p, None, body)
         k = sess.add(src)
@@ -707,6 +804,36 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
 
 
 # -------------------------------------------------------------------- chat --
+def _context_page_image(about):
+    """When asking about a sparse/scanned PDF page on a vision server, return an image_url part for the user turn."""
+    d, page_num = _parse_about_doc(about)
+    if not d:
+        return None
+    r = S.catalog()['by_id'].get(d)
+    if not r or r.get('kind') != 'pdf':
+        return None
+    texts = S.page_texts(r)
+    if not 1 <= page_num <= max(1, len(texts)):
+        return None
+    if len(_page_body(texts, page_num, 4000)) >= SPARSE_PAGE_CHARS:
+        return None
+    return _render_page_part(r, page_num)
+
+
+def _strip_images(messages):
+    """Downgrade multimodal content arrays to plain text if a server rejects image parts."""
+    changed, out = False, []
+    for m in messages:
+        c = m.get('content')
+        if isinstance(c, list):
+            parts = [p.get('text', '') for p in c if isinstance(p, dict) and p.get('type') == 'text']
+            out.append(dict(m, content='\n'.join(p for p in parts if p) or '(image omitted)'))
+            changed = True
+        else:
+            out.append(m)
+    return out, changed
+
+
 def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrote):
     """Run one completion round with Inkling reasoning_effort calibration and HTTP 400 fallbacks."""
     while True:
@@ -728,6 +855,12 @@ def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrot
             if state['use_reasoning_effort']:
                 state['use_reasoning_effort'] = False
                 continue
+            if state.get('use_vision'):
+                stripped, changed = _strip_images(msgs)
+                if changed:
+                    state['use_vision'] = False
+                    msgs[:] = stripped
+                    continue
             if tools and state['use_tools']:
                 state['use_tools'] = False
                 continue
@@ -780,8 +913,17 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
 
     base_url = found_srv['url']
     chosen_model = found_srv['model']
+    has_vision = bool(found_srv.get('vision'))
+    if has_vision:
+        msgs[0]['content'] = _system_prompt(vision=True)
+        img_part = _context_page_image(about_str)
+        if img_part:
+            for idx in range(len(msgs) - 1, -1, -1):
+                if msgs[idx].get('role') == 'user' and isinstance(msgs[idx].get('content'), str):
+                    msgs[idx] = {'role': 'user', 'content': [{'type': 'text', 'text': msgs[idx]['content']}, img_part]}
+                    break
     key = _api_key(api_key)
-    req_state = {'use_reasoning_effort': _is_inkling(chosen_model), 'use_tools': True}
+    req_state = {'use_reasoning_effort': _is_inkling(chosen_model), 'use_tools': True, 'use_vision': has_vision}
 
     answer = ''
     tool_log = []
@@ -801,7 +943,7 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         if last:
             msgs.append({'role': 'system', 'content': 'Stop calling tools now. Write the final answer using only the sources already retrieved, with their keys. If they are not enough, say what is missing under "Not found in the library:".'})
         set_status('thinking' if rnd == 0 else 'reading')
-        outcome = _round_request(base_url, key, chosen_model, msgs, None if last else TOOLS, req_state, cancelled, wrote)
+        outcome = _round_request(base_url, key, chosen_model, msgs, None if last else _tools_for(req_state['use_vision']), req_state, cancelled, wrote)
         if outcome[0] == 'stopped':
             emit({'type': 'status', 'status': 'stopped'})
             return
@@ -836,7 +978,7 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
             set_status('searching')
             emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'start'})
             try:
-                result, summary = run_tool(c['name'], c['args'], sess)
+                result, summary = run_tool(c['name'], c['args'], sess, vision=req_state['use_vision'])
             except Exception as e:
                 result, summary = f'Tool failed: {type(e).__name__}', {'error': type(e).__name__}
             tool_log.append({'name': c['name'], 'args': c['args'], 'summary': summary})
