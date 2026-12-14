@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A small made-up library for dev/preview.sh: two manuals (one real two-page PDF), one saved page and one encyclopedia
-article. Nothing here comes from a real library.
+"""A small made-up library for dev/preview.sh: two manuals (one real two-page PDF), one saved page and two
+encyclopedias. Nothing here comes from a real library.
 
   PYTHONPATH=$(bin/test-deps) python3 -B native/dev/seed.py <data folder>"""
 import gzip, json, math, sqlite3, sys
@@ -22,6 +22,10 @@ reliable way: <a href="Boiling">a rolling boil</a> for one minute kills the germ
 <table class="wikitable"><tr><th>Method</th><th>Kills germs</th><th>Removes dirt</th></tr>
 <tr><td>Boiling</td><td>Yes</td><td>No</td></tr><tr><td>Cloth filter</td><td>No</td><td>Some</td></tr></table>
 <h2>Storage</h2><p>Keep treated water in a clean container with a lid.</p></div></body></html>'''
+APPROPEDIA_ARTICLE = '''<!doctype html><html><head><meta charset="utf-8"><title>Solar cooking</title></head><body>
+<h1>Solar cooking</h1><div id="mw-content-text">
+<p><b>Solar cooking</b> uses focused sunlight to heat food without firewood or fuel.</p>
+</div></body></html>'''
 
 
 def pdf(pages):
@@ -164,7 +168,7 @@ def main(data):
                {'id': 'rope', 'kind': 'html', 'path': 'pages/rope.html', 'title': 'Rope', 'publisher': 'Preview Press',
                 'category': 'skills', 'collection': 'Manuals'}]
     (lib / 'catalog.json').write_text(json.dumps(records))
-    (lib / 'summary.json').write_text('{"pdfs": 2, "pdf_pages": 4, "web_pages": 1, "videos": 0, "collections": 1, "document_bytes": 0}')
+    (lib / 'summary.json').write_text('{"pdfs": 2, "pdf_pages": 4, "web_pages": 1, "videos": 0, "collections": 2, "document_bytes": 0}')
     con = sqlite3.connect(lib / 'search.sqlite')
     con.execute('CREATE VIRTUAL TABLE pages USING fts5(doc_id UNINDEXED,title,collection,category,path UNINDEXED,'
                 'page UNINDEXED,body,tokenize="unicode61")')
@@ -173,6 +177,12 @@ def main(data):
                     ('safe-water', 'Safe water at home', 'Manuals', 'water', 'documents/safe-water.pdf', n, body))
     con.commit()
     con.close()
+    with Creator(lib / 'collections' / 'appropedia_preview.zim').config_indexing(True, 'eng') as zim:
+        zim.set_mainpath('Solar_cooking')
+        zim.add_item(Page('Solar_cooking', 'Solar cooking', APPROPEDIA_ARTICLE))
+        for name, value in (('Title', 'Appropedia'), ('Language', 'eng'), ('Name', 'appropedia_preview'),
+                            ('Description', 'Made-up appropriate technology articles for the preview')):
+            zim.add_metadata(name, value)
     with Creator(lib / 'collections' / 'mdwiki_preview.zim').config_indexing(True, 'eng') as zim:
         zim.set_mainpath('Water_purification')
         zim.add_item(Page('Water_purification', 'Water purification', ARTICLE))

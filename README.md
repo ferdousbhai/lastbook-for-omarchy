@@ -121,7 +121,7 @@ Matches the in-app overlay (`?`, `F1`, defined in `native/src/ui.rs`). Single-le
 
 | Path | Ownership |
 |---|---|
-| `native/src/` | Rust + GTK 4 + WebKitGTK 6 binary (`lastbook`, also app ID/desktop/icon): window chrome (`ui.rs`, `cards.rs`), pipe client (`engine.rs`), CLI/skill dispatcher (`cli.rs`), screens (`search.rs`, `guides.rs`, `library.rs`, `encyclopedias.rs`, `videos.rs`, `setup.rs`), PDFium renderer (`pdf.rs`, `reader.rs`), sandboxed web view (`web.rs`), Cairo vector map (`map.rs`, `mvt.rs`), UI strings (`i18n/en.json`). |
+| `native/src/` | Rust + GTK 4 + WebKitGTK 6 binary (`lastbook`, also app ID/desktop/icon): window chrome (`ui.rs`, `cards.rs`), pipe client (`engine.rs`), CLI/skill dispatcher (`cli.rs`), screens (`search.rs`, `guides.rs`, `library.rs`, `videos.rs`, `setup.rs`), PDFium renderer (`pdf.rs`, `reader.rs`), sandboxed web view (`web.rs`), Cairo vector map (`map.rs`, `mvt.rs`), UI strings (`i18n/en.json`). |
 | `app/` | Engine entry points: pipe daemon (`engine_pipe.py`), CLI (`cli.py`), data-folder resolution & logging (`main.py`), no-port bridge (`bridge.py`), unit/integration tests (`tests/`). |
 | `engine/` | Path resolution (`paths.py`), file security & ZIM handler (`library.py`), HTML sanitizer (`saved_pages.py`), MVT POI decoder (`map_pois.py`), downloader/installer/map builder (`setup/`). |
 | `server.py`, `retrieval.py`, `encyclopedia.py` | HTTP handler + RRF hybrid search (`server.hybrid`), Recall semantic indexer/querying, ZIM passage extraction/reranking. |

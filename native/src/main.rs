@@ -19,7 +19,6 @@ macro_rules! n_ {
 mod cards;
 mod chat;
 mod cli;
-mod encyclopedias;
 mod engine;
 mod guides;
 mod library;

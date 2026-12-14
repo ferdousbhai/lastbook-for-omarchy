@@ -13,9 +13,8 @@ use gtk::{gdk, glib, prelude::*};
 use omui::{ShortcutSection, Theme, icon_button, icons::name, tr};
 
 use crate::{
-    cards::encyclopedia_name,
+    cards::{encyclopedia_name, encyclopedia_sidebar_name},
     chat::ChatPage,
-    encyclopedias::Encyclopedias,
     engine::Engine,
     guides::Guides,
     library::{Browse, Saved, is_saved, load_saved, put_back, store_saved},
@@ -104,13 +103,23 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("chat", n_!("Ask"), name::CHAT),
     ("guides", n_!("Guides"), name::INFO),
     ("library", n_!("Library"), name::DOCUMENT),
-    ("encyclopedias", n_!("Encyclopedias"), name::BOOK),
     ("videos", n_!("Videos"), name::VIDEO),
     ("map", n_!("Map"), name::LOCATION),
     ("saved", n_!("Saved"), name::STARRED),
     ("manage", n_!("Library and downloads"), name::DRIVE),
     ("about", n_!("About"), name::SETTINGS),
 ];
+
+/// Sidebar section id for articles belonging to ZIM `file` (or `path` starting with `<file>/...`).
+fn wiki_section(path: &str) -> String {
+    format!("wiki:{}", path.split('/').next().unwrap_or_default())
+}
+
+struct EncyclopediaNav {
+    id: String,
+    main: String,
+    display: String,
+}
 
 /// Every key of the window, for the shortcuts overlay (`?`, F1), in the language of the moment. Setup (`library`
 /// false) has the general keys alone. README.md's table lists the same.
@@ -217,7 +226,8 @@ pub struct App {
     videos: Rc<Videos>,
     web: Rc<WebPage>,
     browse: Rc<Browse>,
-    encyclopedias: Rc<Encyclopedias>,
+    encyclopedias_heading: RefCell<Option<gtk::Label>>,
+    encyclopedias: RefCell<Vec<EncyclopediaNav>>,
     map: Rc<MapPage>,
     pub manage: Rc<crate::setup::SetupPage>,
 }
@@ -317,8 +327,6 @@ impl App {
             stack.add_named(&browse.shelf_root, Some("shelf"));
             stack.add_named(&browse.saved_root, Some("saved"));
             stack.add_named(&browse.about_root, Some("about"));
-            let encyclopedias = Encyclopedias::build(app);
-            stack.add_named(&encyclopedias.root, Some("encyclopedias"));
             let map = MapPage::build(app, &theme);
             stack.add_named(&map.root, Some("map"));
             let manage = crate::setup::SetupPage::build(engine.clone());
@@ -352,7 +360,8 @@ impl App {
                 videos,
                 web,
                 browse,
-                encyclopedias,
+                encyclopedias_heading: RefCell::new(None),
+                encyclopedias: RefCell::new(Vec::new()),
                 map,
                 manage,
             }
@@ -392,6 +401,8 @@ impl App {
                     Route::Search { q: s.0, kind: s.1 }
                 } else if id == "chat" {
                     Route::Chat { id: None, about: None }
+                } else if let Some(main) = a.encyclopedia_main(id.as_str()) {
+                    Route::Wiki { path: main }
                 } else {
                     Route::Section(SECTIONS.iter().find(|s| s.0 == id.as_str()).map(|s| s.0).unwrap_or("guides"))
                 };
@@ -417,7 +428,13 @@ impl App {
         // sidebar, the screen then takes its place.
         let a = app.clone();
         app.sidebar.connect_row_activated(move |_, row| {
-            if let Some(s) = SECTIONS.iter().find(|s| s.0 == row.widget_name().as_str() && !matches!(s.0, "search" | "chat"))
+            let id = row.widget_name();
+            if let Some(main) = a.encyclopedia_main(id.as_str()) {
+                let home = Route::Wiki { path: main };
+                if a.current() != Some(home.clone()) {
+                    a.navigate(home);
+                }
+            } else if let Some(s) = SECTIONS.iter().find(|s| s.0 == id.as_str() && !matches!(s.0, "search" | "chat"))
                 && a.current() != Some(Route::Section(s.0))   // a click on another row has just gone there (row-selected)
             {
                 a.navigate(Route::Section(s.0));
@@ -425,6 +442,16 @@ impl App {
             a.screen_in_view();
         });
         app.keys();
+        // Installed encyclopedias sit in their own sidebar group after Map (hidden when none are installed),
+        // each opening straight to its front page.
+        let a = Rc::downgrade(&app);
+        let engine = app.engine.clone();
+        glib::spawn_future_local(async move {
+            let Ok(v) = engine.get("/api/encyclopedias").await else { return };
+            if let Some(app) = a.upgrade() {
+                app.populate_encyclopedias(v.as_array().map(Vec::as_slice).unwrap_or_default());
+            }
+        });
         // A language switch: what was written from text is written again, and the screen on show drawn anew.
         omui::i18n::on_change(&app.window, crate::cards::weak(&app, |a| a.retranslate()));
         app.navigate(Route::Section("guides"));
@@ -473,12 +500,14 @@ impl App {
             label.set_text(&text);
             row.update_property(&[gtk::accessible::Property::Label(&text)]);
         }
+        if let Some(heading) = self.encyclopedias_heading.borrow().as_ref() {
+            heading.set_text(&tr("Encyclopedias"));
+        }
         self.search.retranslate();
         self.chat.retranslate();
         self.guides.retranslate();
         self.videos.retranslate();
         self.browse.retranslate();
-        self.encyclopedias.retranslate();
         self.map.retranslate();
         self.manage.retranslate();
         self.reader.retranslate();
@@ -619,6 +648,90 @@ impl App {
         self.revisiting.set(false);
     }
 
+    fn populate_encyclopedias(&self, all: &[serde_json::Value]) {
+        let items: Vec<(&str, &str, &str)> = all
+            .iter()
+            .filter_map(|e| {
+                let file = e["file"].as_str().filter(|s| !s.is_empty())?;
+                let main = e["main"].as_str().filter(|s| !s.is_empty())?;
+                Some((file, main, e["title"].as_str().unwrap_or_default()))
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let mut pos = 0;
+        let mut idx = 0;
+        while let Some(row) = self.sidebar.row_at_index(idx) {
+            idx += 1;
+            if row.widget_name() == "map" {
+                pos = idx;
+                break;
+            }
+        }
+        self.syncing.set(true);
+        let mut navs = self.encyclopedias.borrow_mut();
+        for (file, main, title) in items {
+            let display = encyclopedia_sidebar_name(file, title);
+            let id = wiki_section(file);
+            let row = omui::sidebar_row(&id, Some(name::BOOK), &display, None);
+            if let Some(text) = row.child().and_then(|c| c.first_child()).and_then(|i| i.next_sibling()).and_downcast::<gtk::Label>() {
+                text.set_ellipsize(gtk::pango::EllipsizeMode::None);
+                text.set_wrap(true);
+            }
+            self.sidebar.insert(&row, pos);
+            pos += 1;
+            navs.push(EncyclopediaNav { id, main: main.to_owned(), display });
+        }
+        let first_id = navs[0].id.clone();
+        drop(navs);
+        let heading = gtk::Label::builder()
+            .label(&tr("Encyclopedias"))
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["sidebar-heading"])
+            .accessible_role(gtk::AccessibleRole::Heading)
+            .build();
+        self.encyclopedias_heading.replace(Some(heading.clone()));
+        self.sidebar.set_header_func(move |row, _| {
+            row.set_header((row.widget_name() == first_id).then_some(&heading));
+        });
+        let current_section = self.section.borrow().clone();
+        self.select_sidebar_section(&current_section);
+        // If LASTBOOK_OPEN opened a front page before the list arrived, give the header the encyclopedia's own name.
+        if let Some(Route::Wiki { path }) = self.current()
+            && let Some(title) = self.encyclopedia_front_title(&path)
+        {
+            self.set_title(&title);
+        }
+    }
+
+    fn encyclopedia_main(&self, id: &str) -> Option<String> {
+        self.encyclopedias.borrow().iter().find(|e| e.id == id).map(|e| e.main.clone())
+    }
+
+    fn encyclopedia_front_title(&self, path: &str) -> Option<String> {
+        self.encyclopedias.borrow().iter().find(|e| e.main == path).map(|e| e.display.clone())
+    }
+
+    fn select_sidebar_section(&self, section: &str) {
+        self.syncing.set(true);
+        let mut i = 0;
+        let mut matched = false;
+        while let Some(row) = self.sidebar.row_at_index(i) {
+            if row.widget_name() == section {
+                self.sidebar.select_row(Some(&row));
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+        if !matched {
+            self.sidebar.unselect_all();
+        }
+        self.syncing.set(false);
+    }
+
     fn show(self: &Rc<Self>, route: &Route) {
         if !matches!(route, Route::Watch { .. }) {
             self.videos.pause();
@@ -626,42 +739,46 @@ impl App {
         let (page, section, title) = match route {
             Route::Search { q, kind } => {
                 self.search.run(q, kind);
-                ("search", "search", tr("Search"))
+                ("search", "search".to_owned(), tr("Search"))
             }
             Route::Read { doc, page } => {
                 self.reader.open(doc, *page);
-                ("reader", "library", String::new())
+                ("reader", "library".to_owned(), String::new())
             }
             Route::Chat { id, about } => {
                 self.chat.show(id.as_deref(), about.as_deref());
-                ("chat", "chat", tr("Ask"))
+                ("chat", "chat".to_owned(), tr("Ask"))
             }
             Route::Guide(id) => {
                 let title = self.guides.show(id).unwrap_or_else(|| tr("Guides"));
-                ("guide", "guides", title)
+                ("guide", "guides".to_owned(), title)
             }
             Route::Watch { video, t } => {
                 self.videos.play(video, *t, self.revisiting.get());
-                ("watch", "videos", String::new())
+                ("watch", "videos".to_owned(), String::new())
             }
             Route::Wiki { path } => {
-                let enc = encyclopedia_name(path.split('/').next().unwrap_or_default());
+                let file = path.split('/').next().unwrap_or_default();
+                let enc = encyclopedia_name(file);
                 self.web.open(&format!("/zim/{path}"), &tr!("{} · community-written: check safety-critical steps against a manual", enc), true);
-                let article = path.rsplit('/').next().unwrap_or_default().replace('_', " ");
-                ("web", "encyclopedias", crate::engine::percent_decode(&article))
+                let title = self.encyclopedia_front_title(path).unwrap_or_else(|| {
+                    let article = path.rsplit('/').next().unwrap_or_default().replace('_', " ");
+                    crate::engine::percent_decode(&article)
+                });
+                ("web", wiki_section(path), title)
             }
             Route::Web { path, meta } => {
                 self.web.open(path, meta, false);
-                ("web", "library", String::new())
+                ("web", "library".to_owned(), String::new())
             }
             Route::MapAt { lat, lon, label } => {
                 self.map.show_at(*lat, *lon, label);
-                ("map", "map", tr("Map"))
+                ("map", "map".to_owned(), tr("Map"))
             }
             Route::Shelf(id) => {
                 let name = id.replace('-', " ");
                 self.browse.show_shelf(id, &name);
-                ("shelf", "library", tr("Library"))
+                ("shelf", "library".to_owned(), tr("Library"))
             }
             Route::Section(id) => {
                 match *id {
@@ -670,11 +787,10 @@ impl App {
                     "saved" => self.browse.show_saved(),
                     "about" => self.browse.show_about(),
                     "map" => self.map.show(),
-                    "encyclopedias" => self.encyclopedias.show(),
                     "manage" => self.manage.refresh(),
                     _ => {}
                 }
-                (*id, *id, SECTIONS.iter().find(|s| s.0 == *id).map(|s| omui::i18n::translate(s.1)).unwrap_or_default())
+                (*id, (*id).to_owned(), SECTIONS.iter().find(|s| s.0 == *id).map(|s| omui::i18n::translate(s.1)).unwrap_or_default())
             }
         };
         self.stack.set_visible_child_name(page);
@@ -694,16 +810,8 @@ impl App {
         if !title.is_empty() {
             self.set_title(&title);
         }
-        self.section.replace(section.to_owned());
-        self.syncing.set(true);
-        let mut i = 0;
-        while let Some(row) = self.sidebar.row_at_index(i) {
-            if row.widget_name() == section {
-                self.sidebar.select_row(Some(&row));
-            }
-            i += 1;
-        }
-        self.syncing.set(false);
+        self.section.replace(section.clone());
+        self.select_sidebar_section(&section);
         let len = self.history.borrow().len();
         self.back.set_sensitive(self.pos.get() > 0);
         self.forward.set_sensitive(self.pos.get() + 1 < len);
@@ -740,9 +848,16 @@ impl App {
         matches!(self.current(), Some(Route::Read { doc: d, .. }) if d == doc)
     }
 
-    /// A title a screen learned once it had loaded.
+    /// A title a screen learned once it had loaded. An encyclopedia's front page keeps its encyclopedia name rather
+    /// than a Kiwix internal page title such as `App/IntroPage`.
     pub fn report_title(&self, page: &str, title: &str) {
         if self.showing(page) {
+            if page == "web"
+                && let Some(Route::Wiki { path }) = self.current()
+                && self.encyclopedia_front_title(&path).is_some()
+            {
+                return;
+            }
             self.set_title(title);
         }
     }
@@ -773,6 +888,9 @@ mod tests {
         assert_eq!(Route::Search { q: "x".into(), kind: "any".into() }.key(), None, "a search is not saved");
         assert_eq!(Route::from_key("section:map"), Some(Route::Section("map")));
         assert_eq!(Route::from_key("section:manage"), Some(Route::Section("manage")));
+        assert_eq!(Route::from_key("section:encyclopedias"), None);
+        assert_eq!(wiki_section("mdwiki_en_all_maxi_2025-11.zim/Snakebite"), "wiki:mdwiki_en_all_maxi_2025-11.zim");
+        assert_eq!(wiki_section("appropedia_en_all_maxi_2026-02.zim"), "wiki:appropedia_en_all_maxi_2026-02.zim");
         assert_eq!(Route::from_key("manage:"), Some(Route::Section("manage")), "app/cli.py's `lastbook open manage`");
         for bad in ["map:91,0", "map:-91,0", "map:0,181", "map:NaN,0", "map:inf,0"] {
             assert_eq!(Route::from_key(bad), None, "{bad}");

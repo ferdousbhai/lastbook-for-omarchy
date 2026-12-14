@@ -114,15 +114,39 @@ pub fn grid(max: u32, spacing: u32) -> gtk::FlowBox {
     g
 }
 
-/// An encyclopedia's name, from its ZIM file's name.
+/// An encyclopedia's full name, from its ZIM file's name.
 pub fn encyclopedia_name(file: &str) -> String {
     if file.starts_with("mdwiki") {
         tr("Medical encyclopedia (MDWiki)")
-    } else if file.starts_with("appropedia") {
-        "Appropedia".to_owned()
+    } else if let Some(known) = known_encyclopedia(file) {
+        known.to_owned()
     } else {
         file.to_owned()
     }
+}
+
+/// Short sidebar label for an encyclopedia: concise known name, else its ZIM title, else its filename without `.zim`.
+pub fn encyclopedia_sidebar_name(file: &str, title: &str) -> String {
+    if file.starts_with("mdwiki") {
+        "MDWiki".to_owned()
+    } else if let Some(known) = known_encyclopedia(file) {
+        known.to_owned()
+    } else if !title.is_empty() {
+        title.to_owned()
+    } else {
+        file.strip_suffix(".zim").unwrap_or(file).to_owned()
+    }
+}
+
+fn known_encyclopedia(file: &str) -> Option<&'static str> {
+    const KNOWN: &[(&str, &str)] = &[
+        ("appropedia", "Appropedia"),
+        ("wikibooks", "Wikibooks"),
+        ("wikipedia", "Wikipedia"),
+        ("wiktionary", "Wiktionary"),
+        ("wikivoyage", "Wikivoyage"),
+    ];
+    KNOWN.iter().find(|(prefix, _)| file.starts_with(prefix)).map(|(_, name)| *name)
 }
 
 /// What kind of document a catalog record is, in a word or two: the engine's `kind`, named here so that it is in the
@@ -277,4 +301,24 @@ pub fn activate(w: &impl IsA<gtk::Widget>, app: Weak<crate::ui::App>, target: Op
         glib::Propagation::Proceed
     });
     w.add_controller(keys);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encyclopedia_names_for_sidebar_and_reader() {
+        assert_eq!(encyclopedia_sidebar_name("appropedia_en_all_maxi_2026-02.zim", "Appropedia"), "Appropedia");
+        assert_eq!(encyclopedia_sidebar_name("mdwiki_en_all_maxi_2025-11.zim", "MDWiki Medical Encyclopedia"), "MDWiki");
+        assert_eq!(encyclopedia_sidebar_name("wikibooks_en_all_maxi_2026-04.zim", "Wikibooks"), "Wikibooks");
+        assert_eq!(encyclopedia_sidebar_name("wikipedia_en_all_nopic_2026-06.zim", "Wikipedia"), "Wikipedia");
+        assert_eq!(encyclopedia_sidebar_name("custom_2026.zim", "Custom Wiki"), "Custom Wiki");
+        assert_eq!(encyclopedia_sidebar_name("custom_2026.zim", ""), "custom_2026");
+
+        assert_eq!(encyclopedia_name("appropedia_en_all_maxi_2026-02.zim"), "Appropedia");
+        assert_eq!(encyclopedia_name("mdwiki_en_all_maxi_2025-11.zim"), "Medical encyclopedia (MDWiki)");
+        assert_eq!(encyclopedia_name("wikibooks_en_all_maxi_2026-04.zim"), "Wikibooks");
+        assert_eq!(encyclopedia_name("wikipedia_en_all_nopic_2026-06.zim"), "Wikipedia");
+    }
 }

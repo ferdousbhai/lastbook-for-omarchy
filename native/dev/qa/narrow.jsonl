@@ -59,8 +59,8 @@
 {"do":"wait","role":"window","name":"Library — Lastbook"}
 {"do":"wait","role":"list-item","name":"Library","visible":true,"selected":true,"focused":true}
 {"do":"key","keys":"Down"}
-{"do":"wait","role":"window","name":"Encyclopedias — Lastbook"}
-{"do":"wait","role":"list-item","name":"Encyclopedias","visible":true,"selected":true,"focused":true}
+{"do":"wait","role":"window","name":"Videos — Lastbook"}
+{"do":"wait","role":"list-item","name":"Videos","visible":true,"selected":true,"focused":true}
 {"do":"shot","path":"narrow-sidebar-walked.png"}
 {"do":"key","keys":"Up"}
 {"do":"wait","role":"list-item","name":"Library","visible":true,"selected":true,"focused":true}
