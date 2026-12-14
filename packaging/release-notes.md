@@ -1,8 +1,8 @@
-Lastbook for Omarchy v1.5.7 adds the built-in assistant with PDF vision, default Omarchy agent fallback, and a tonal UI refresh.
+Lastbook for Omarchy v1.5.8 speeds up the built-in offline assistant with KV-cache prefix reuse, tighter tool schemas, context-window compaction, and `omarchy-local-ai` discovery.
 
-- Built-in assistant: answers questions over your local library using a local OpenAI-compatible server with three tools (`search`, `read`, `lookup_place`) and PDF page vision (`read_pages` and Ask about this page).
-- Default Omarchy agent fallback: when no local model server is running, Lastbook falls back to your default Omarchy agent cleanly.
-- UI polish on upgraded `omui`: tonal surfaces, flush 1px pane hairlines, calmer sidebar and toolbar rhythm, and cleaner assistant and reader typography.
+- Multi-turn KV-cache reuse and compaction: keeps a single stable system prompt across turns, attaches page context and prefetched snippets to the latest user message, trims oversized tool outputs and older turns to fit model `n_ctx`, and skips weak tail prefetch expansions.
+- Leaner tools and cleaner output: trims tool schemas, omits `lookup_place` when asking about the current page or when no offline maps exist, strips inline `<think>` blocks during streaming, and keeps the default Omarchy agent fallback strictly CLI-based.
+- Faster local model discovery: probes local endpoints with a 150ms TCP check and integrates with `omarchy-local-ai` discovery, `start`, and `hold`.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
