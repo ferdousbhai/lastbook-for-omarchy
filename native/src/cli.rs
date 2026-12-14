@@ -189,10 +189,11 @@ pub fn skill(args: &[String]) -> i32 {
     }
 }
 
-/// Whenever Lastbook runs, as the window or as a command: the agent skill is there and is this version's. A package
-/// cannot write into home folders, so this is how a plain `pacman -S` install gets the skill and how an update reaches
-/// it. Says nothing (a command's standard output is its JSON answer) and never fails the run. Left alone: a skill of
-/// that name that is not Lastbook's, and a person's `skill uninstall`.
+/// Whenever Lastbook runs, as the window or as a command: if this user already installed Lastbook's
+/// agent skill (opt-in via `lastbook skill install` or `install.sh --with-skill`), bring it up to date
+/// with this version. Never installs the skill unsolicited, says nothing (a command's standard output is
+/// its JSON answer), and never fails the run. Left alone: a skill of that name that is not Lastbook's,
+/// and a person's `skill uninstall`.
 pub fn ensure_skill() {
     if let Ok(home) = home() {
         ensure_skill_in(&home);
@@ -205,9 +206,7 @@ fn ensure_skill_in(home: &Path) {
     }
     let shared = home.join(".agents/skills/lastbook");
     let (skill, ours) = (shared.join("SKILL.md"), shared.join(SKILL_MARKER).is_file());
-    if !skill.exists() {
-        let _ = install_skill(home);
-    } else if ours && fs::read(&skill).is_ok_and(|now| now != SKILL.as_bytes()) {
+    if ours && skill.is_file() && fs::read(&skill).is_ok_and(|now| now != SKILL.as_bytes()) {
         let _ = crate::engine::write_atomic(&skill, SKILL.as_bytes());
     }
 }
@@ -267,16 +266,19 @@ mod tests {
     }
 
     #[test]
-    fn the_skill_installs_itself_and_stays_removed() {
+    fn the_skill_is_opt_in_refreshes_when_installed_and_stays_removed() {
         let home = std::env::temp_dir().join(format!("lastbook-skill-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         let shared = home.join(".agents/skills/lastbook");
         let claude = home.join(".claude/skills/lastbook");
-        // First use installs it, with its links.
+        // First use does not install the skill unsolicited.
         ensure_skill_in(&home);
+        assert!(!shared.exists() && claude.symlink_metadata().is_err());
+        // Opt-in install writes it, with its links.
+        install_skill(&home).unwrap();
         assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), SKILL);
         assert_eq!(fs::read_link(&claude).unwrap(), shared);
-        // An older copy is brought up to date.
+        // An older managed copy is brought up to date on subsequent runs.
         fs::write(shared.join("SKILL.md"), "old").unwrap();
         ensure_skill_in(&home);
         assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), SKILL);

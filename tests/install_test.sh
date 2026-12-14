@@ -37,18 +37,28 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # to the version that will carry it. Recall's installer is another repository's: its version and SHA-256 would only
   # go stale here, so every page, the window and install.sh point at that project's own install instructions, and
   # install.sh neither downloads nor runs another project's installer.
+  tree_sum=$(sha256sum install.sh | cut -d' ' -f1)
   pinned=0
   while read -r page; do
     if grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' "$page"; then
       echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2
       exit 1
     fi
+    if grep -nE 'curl.*install\.sh' "$page" | grep -vE '^[0-9]+:  curl -fsSLo "\$f" https://github\.com/ferdousbhai/lastbook-for-omarchy/releases/download/v[0-9.]+/install\.sh &&$'; then
+      echo "$page downloads install.sh some other way than root's own checked file" >&2
+      exit 1
+    fi
     while read -r version; do
-      # Root checks a copy only root can write and runs that same copy: the bytes checked are the bytes run.
-      grep -qF "sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT && cp install.sh \"\$f\" && echo \"$(sha256sum install.sh | cut -d' ' -f1)  \$f\" | sha256sum -c && bash \"\$f\"'" "$page" \
-        || { echo "$page downloads v$version's install.sh without checking it against this tree's SHA-256" >&2; exit 1; }
+      # Root downloads to a file only root can write, checks its SHA-256, and runs that same file.
+      before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="  echo \"$tree_sum  \$f\" | sha256sum -c && bash \"\$f\"" \
+        awk '
+          wanted { if (index($0, ENVIRON["check"]) != 1 || $0 !~ /\x27$/) bad = 1; wanted = 0 }
+          /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/lastbook-for-omarchy\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
+          { last = $0 }
+          END { exit bad || wanted }' "$page" \
+        || { echo "$page downloads v$version's install.sh without root checking it against this tree's SHA-256 ($tree_sum)" >&2; exit 1; }
       [[ $page != README.md ]] || pinned=$((pinned + 1))
-    done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
+    done < <(sed -n 's|^  curl -fsSLo "\$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh &&$|\1|p' "$page")
   done < <(git ls-files README.md CONTRIBUTING.md 'docs/*.md' packaging/release-notes.md 'skills/*.md' 'native/src/*.rs')
   check "the README has a checked install command" [ "$pinned" -ge 1 ]
   recall_page='https://github.com/ferdousbhai/recall-for-omarchy#install'
@@ -111,12 +121,16 @@ STUB
 real_id=$(command -v id) real_getent=$(command -v getent)
 cat >"$work/bin/id" <<STUB
 #!/bin/sh
-[ "\$*" = "-u tester" ] && { echo 1000; exit 0; }
+case "\$*" in
+  "-u tester"|"-u -- tester") echo 1000; exit 0 ;;
+esac
 exec $real_id "\$@"
 STUB
 cat >"$work/bin/getent" <<STUB
 #!/bin/sh
-[ "\$*" = "passwd tester" ] && { echo 'tester:x:1000:1000::/root/tester:/bin/bash'; exit 0; }
+case "\$*" in
+  "passwd tester"|"passwd -- tester") echo 'tester:x:1000:1000::/root/tester:/bin/bash'; exit 0 ;;
+esac
 exec $real_getent "\$@"
 STUB
 cat >"$work/bin/runuser" <<'STUB'
@@ -155,12 +169,14 @@ installed() { grep -E '^(pacman -Syu|omarchy-pkg-add) ' "$PACMAN_LOG" | tail -1 
 transactions() { grep -vE '^pacman (-Sy|-Q .*)$' "$PACMAN_LOG" | tr '\n' ';'; }
 count_include() { grep -cxF "Include = /etc/pacman.d/$1.conf" /etc/pacman.conf || true; }
 
+release_tag=$(sed -n 's/^RELEASE_TAG=//p' install.sh)
 setup
 # Recall is another project's: the installer says where its install instructions are, unless it is there already.
 export LASTBOOK_RECALL_COMMAND=no-such-recall-command
 bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
 check "install.sh installs lastbook-for-omarchy" [ "$(installed)" = "lastbook-for-omarchy" ]
-check "the repository config is written" grep -qx 'Server = https://github.com/ferdousbhai/lastbook-for-omarchy/releases/latest/download' /etc/pacman.d/lastbook-for-omarchy.conf
+check "initial key fetch uses the pinned release" grep -q "releases/download/$release_tag/lastbook-for-omarchy-signing-key.asc" "$CURL_LOG"
+check "the repository config switches to latest for ongoing updates" grep -qx 'Server = https://github.com/ferdousbhai/lastbook-for-omarchy/releases/latest/download' /etc/pacman.d/lastbook-for-omarchy.conf
 check "the repository requires signatures" grep -qx 'SigLevel = Required DatabaseRequired' /etc/pacman.d/lastbook-for-omarchy.conf
 check "the Include line is added" [ "$(count_include lastbook-for-omarchy)" = 1 ]
 check "the Omarchy hook is installed" [ -x "$hooks/lastbook-for-omarchy" ]
@@ -171,10 +187,10 @@ check "it prints no command for another installer" not grep -qE 'curl|install\.s
 # omarchy-pkg-add only adds what is missing: the pacman after it brings an installed copy to the repository's version.
 check "an installed copy is brought up to date" [ "$(transactions)" = 'omarchy-pkg-add lastbook-for-omarchy;pacman -S --needed --noconfirm lastbook-for-omarchy;' ]
 check "the installer says it is done" grep -q '^Done' "$work/out"
-# The skill belongs to the desktop user. Here the installer runs as root itself, so it writes none and says how.
-check "as root it says how to install the agent skill" grep -qx 'For AI agents, as your desktop user: lastbook skill install' "$work/out"
-check "as root it writes no skill" [ ! -e /root/.agents ]
-check "as root it does not run the command" [ ! -e "$SKILL_LOG" ]
+# Coding-agent skill registration is opt-in.
+check "by default it prints the opt-in skill hint" grep -qx 'Optional coding-agent skill: lastbook skill install' "$work/out"
+check "by default it writes no skill" [ ! -e /root/.agents ]
+check "by default it does not run lastbook skill" [ ! -e "$SKILL_LOG" ]
 check "it says how to add the search panel" grep -qx 'Search in the bar: omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable' "$work/out"
 check "it names the command line" grep -q 'lastbook --help' "$work/out"
 check "updates come through omarchy update" grep -q 'omarchy update' "$work/out"
@@ -183,28 +199,37 @@ check "with Recall already installed it does not suggest it" not grep -qi 'recal
 bash install.sh --yes >/dev/null 2>&1
 check "re-running (with --yes) keeps one Include line" [ "$(count_include lastbook-for-omarchy)" = 1 ]
 check "on Omarchy it never runs pacman -Syu (Omarchy's update guard aborts it)" not grep -q '^pacman -Syu' "$PACMAN_LOG"
+setup
+bash install.sh --pin-release >/dev/null 2>&1
+check "--pin-release keeps the repository pinned to this release" grep -qx "Server = https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/$release_tag" /etc/pacman.d/lastbook-for-omarchy.conf
 
-# A desktop user ran sudo: the agent skill is installed as them, in their home, and said.
+# A desktop user ran sudo: skill is opt-in; without --with-skill, nothing is written to their home's skills.
 setup
 mkdir -p /root/tester/.config/omarchy
 SUDO_USER=tester bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
-check "the skill is installed as the desktop user, in their home" [ "$(cat "$SKILL_LOG")" = 'lastbook skill install (as tester, HOME=/root/tester)' ]
+check "without --with-skill, desktop user's skill is not installed" [ ! -e "$SKILL_LOG" ]
+check "without --with-skill, opt-in hint is printed" grep -qx 'Optional coding-agent skill: lastbook skill install' "$work/out"
+check "the Omarchy hook is the desktop user's" [ -x /root/tester/.config/omarchy/hooks/pre-refresh-pacman.d/lastbook-for-omarchy ]
+# With --with-skill: installed as them, in their home, and said.
+setup
+mkdir -p /root/tester/.config/omarchy
+SUDO_USER=tester bash install.sh --with-skill >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
+check "with --with-skill, the skill is installed as the desktop user, in their home" [ "$(cat "$SKILL_LOG")" = 'lastbook skill install (as tester, HOME=/root/tester)' ]
 check "the skill is in the desktop user's home" [ -e /root/tester/.agents/skills/lastbook/SKILL.md ]
 check "root's home gets no skill" [ ! -e /root/.agents ]
 check "it says the skill is there, and how to take it out" grep -qx 'Coding agents have the lastbook skill (take it out with: lastbook skill uninstall)' "$work/out"
-check "the Omarchy hook is the desktop user's" [ -x /root/tester/.config/omarchy/hooks/pre-refresh-pacman.d/lastbook-for-omarchy ]
 # A refusal (a skill of that name that is not Lastbook's) is a note: the install still succeeds.
 setup
 status=0
-SUDO_USER=tester STUB_SKILL_REFUSES=1 bash install.sh >"$work/out" 2>&1 || status=$?
+SUDO_USER=tester STUB_SKILL_REFUSES=1 bash install.sh --with-skill >"$work/out" 2>&1 || status=$?
 check "a refused skill does not fail the installer" [ "$status" = 0 ]
 check "a refused skill is a note saying how to see why" grep -qx 'The agent skill was not installed. To see why, as tester: lastbook skill install' "$work/out"
 check "and the installer still says it is done" grep -q '^Done' "$work/out"
 check "and does not claim the skill" not grep -q 'Coding agents have' "$work/out"
 # pkexec names the caller by number.
 setup
-env -u SUDO_USER PKEXEC_UID=0 USER=root bash install.sh >"$work/out" 2>&1
-check "run by root itself, by pkexec too, it says how to install the skill" grep -qx 'For AI agents, as your desktop user: lastbook skill install' "$work/out"
+env -u SUDO_USER PKEXEC_UID=0 USER=root bash install.sh --with-skill >"$work/out" 2>&1
+check "run by root itself with --with-skill, by pkexec too, it says how to install the skill" grep -qx 'For AI agents, as your desktop user: lastbook skill install' "$work/out"
 
 setup
 status=0

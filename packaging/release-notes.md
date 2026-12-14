@@ -1,15 +1,15 @@
-Lastbook for Omarchy v1.5.5 adds federated search flags for callers like Recall for Omarchy and speeds up semantic and encyclopedia search.
+Lastbook for Omarchy v1.5.6 hardens the package installer and makes coding-agent skill registration opt-in.
 
-- Federated search CLI: added `--scores` and `--keyword-only` to `lastbook search` and `lastbook search --serve` so integrated callers can read per-hit relevance fields (`score`, `found_by`, `cosine`, `z`, `word_coverage`, and top-level `meaning`) or run keyword-only without changing default JSON output.
-- Faster encyclopedia search: skips deep HTML parsing and passage embedding for off-topic leads below `DEEP_FLOOR`, reuses the opening lead cosine when passage 0 matches the lead, stops `lead_only` HTML parsing once the first passage is full, caches `libzim` searchers and per-query candidate leads, and batches SQLite lead-cache lookups.
-- Faster semantic search and IPC: replaces `np.median` with `np.partition` scoring, overlaps encyclopedia embedding with library semantic scoring when leads are prepared, and keeps a persistent Unix socket connection to Recall with automatic reconnect.
-- The installer is the same file as in v1.5.2, so the install command still names that release.
+- Release-bound initial package installation: `install.sh` now fetches the signing key and initial package from `v1.5.6` before switching `/etc/pacman.d/lastbook-for-omarchy*.conf` to signed latest releases for ongoing `omarchy update` (pass `--pin-release` to stay on `v1.5.6`), using the unified atomic `add_signed_repo` implementation shared across the Omarchy app suite.
+- Single-step checked install command: root downloads `install.sh` directly to its own `mktemp` file, verifies its SHA-256, and executes that same file.
+- Opt-in coding-agent skill registration: `install.sh` and first launch no longer write `~/.agents/skills/lastbook` by default. Pass `--with-skill` to `install.sh` or run `lastbook skill install`; already-installed Lastbook skills still refresh automatically when Lastbook updates.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
-sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && cp install.sh "$f" && echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  $f" | sha256sum -c && bash "$f"'
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.6/install.sh &&
+  echo "25abaf38189fc7a5261a76923664df0c35e5d5a2734d5384c4c69be8fd4c57b9  $f" | sha256sum -c && bash "$f"'
 ```
 
 Installed copies update through `omarchy update`.

@@ -28,7 +28,7 @@ chmod +x "$work/bin/"*
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_ALLOW_PROTOCOL=file   # git reaches folders only: a fetch that went to the network would fail
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
-pin() { echo "curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v$1/install.sh"; }
+pin() { echo "  curl -fsSLo \"\$f\" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v$1/install.sh &&"; }
 
 # release <name> <README's version> <whether install.sh changed after v0.4.1> [behind|<another repository's name>]:
 # bin/release 0.4.2 there. With "behind", the remote's main has a commit this one lacks, which only a fetch can tell.

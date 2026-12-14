@@ -11,11 +11,12 @@ Hard fork of [Lastbook](https://github.com/Immortal-Protocols/lastbook) (`https:
 On Omarchy or plain Arch Linux (`x86_64`, or `aarch64` Apple Silicon via Asahi):
 
 ```bash
-curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh
-sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && cp install.sh "$f" && echo "72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  $f" | sha256sum -c && bash "$f"'
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.6/install.sh &&
+  echo "25abaf38189fc7a5261a76923664df0c35e5d5a2734d5384c4c69be8fd4c57b9  $f" | sha256sum -c && bash "$f"'
 ```
 
-Root copies `install.sh` to a root-owned temp file, verifies its SHA-256, and executes that same copy. It trusts the package-signing key (pinned fingerprint `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository, installs or upgrades `lastbook-for-omarchy`, and installs the agent skill. Safe to re-run; updates come via `omarchy update`.
+Root downloads `install.sh` to a temp file of its own, verifies its SHA-256, and executes that same file. It trusts the package-signing key (pinned fingerprint `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository, installs or upgrades `lastbook-for-omarchy` from this release, and switches the repo to signed latest releases for `omarchy update` (pass `--pin-release` to stay on this release). Coding-agent skill registration is opt-in (`--with-skill` or `lastbook skill install`). Safe to re-run; updates come via `omarchy update`.
 
 Launch Lastbook from the app menu. First-run setup offers three upstream packs (Small ~8 GB, Medium ~67 GB, All ~388 GB) plus the offline map (world to zoom 8, ~0.6 GB, and chosen street-level regions to zoom 15), or an existing `LastbookData` folder / pack zip. Downloads are checksummed, pausable, and resumable.
 
@@ -41,7 +42,7 @@ lastbook open med-443ae5cfaa6ecc68 38             # open window at doc/page or r
 
 `lastbook --help` lists all flags. Exit codes: `0` on success (including no matches), `1` on any error (one line on stderr). `--data FOLDER` selects another library. Commands run safely beside an open window, never modify `library-data/`, and never touch the network. `~/.local/share/Lastbook/library` stays symlinked to the active `library-data/` for `grep`/`jq`. See [docs/ENGINE.md](docs/ENGINE.md#cli-and-agent-skill) for the `search --serve` protocol.
 
-**Agent skill**: `skills/lastbook/SKILL.md` is embedded in the binary and auto-synced to `~/.agents/skills/lastbook` (symlinked from `~/.claude/skills` and `~/.codex/skills`), leaving third-party skills untouched. Manage with `lastbook skill` (print), `lastbook skill install`, and `lastbook skill uninstall` (persists opt-out).
+**Agent skill**: `skills/lastbook/SKILL.md` is embedded in the binary and opt-in (`lastbook skill install`, or pass `--with-skill` to `install.sh`). Once installed into `~/.agents/skills/lastbook` (symlinked from `~/.claude/skills` and `~/.codex/skills`), it stays updated on subsequent runs while leaving third-party skills untouched. Manage with `lastbook skill` (print), `lastbook skill install`, and `lastbook skill uninstall`.
 
 **Meaning-search index**: built in the background by the `lastbook-index` systemd user service via Recall (1+ hours for a new library; foreground: `lastbook index`). Disable: `systemctl --user mask lastbook-index.service lastbook-index.path`.
 
