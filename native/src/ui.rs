@@ -696,8 +696,11 @@ impl App {
         self.sidebar.set_header_func(move |row, _| {
             row.set_header((row.widget_name() == first_id).then_some(&heading));
         });
+        self.syncing.set(false);
         let current_section = self.section.borrow().clone();
-        self.select_sidebar_section(&current_section);
+        if current_section.starts_with("wiki:") {
+            self.select_sidebar_section(&current_section);
+        }
         // If LASTBOOK_OPEN opened a front page before the list arrived, give the header the encyclopedia's own name.
         if let Some(Route::Wiki { path }) = self.current()
             && let Some(title) = self.encyclopedia_front_title(&path)

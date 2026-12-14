@@ -181,7 +181,7 @@ impl SearchPage {
         if q.is_empty() {
             let (entry, app) = (self.entry.clone(), self.app.clone());
             glib::idle_add_local_once(move || {
-                if !app.upgrade().is_some_and(|a| a.sidebar_has_focus()) {
+                if entry.text().is_empty() && app.upgrade().is_some_and(|a| a.showing("search") && !a.sidebar_has_focus()) {
                     entry.grab_focus();
                 }
             });
