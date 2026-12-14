@@ -241,7 +241,7 @@ def _src_block(key, d, body):
     else:
         where = ''
     year = f", {d['year']}" if d.get('year') else ''
-    ids = f" | doc_id={d['doc_id']}" if d.get('doc_id') else ''
+    ids = f" | id={'guide:' if d.get('kind') == 'guide' else ''}{d['doc_id']}" if d.get('doc_id') else ''
     pub = d.get('publisher') or d.get('encyclopedia') or ''
     trust = f" ({d['trust']})" if d.get('trust') else ''
     head = f"[{key}] {d['title']} — {pub}{year}{trust} {where}{ids}".strip()
@@ -251,10 +251,10 @@ def _src_block(key, d, body):
 # ------------------------------------------------------------------- tools --
 TOOLS = [
     {'type': 'function', 'function': {
-        'name': 'search_library',
+        'name': 'search',
         'description': ('Search the offline survival library (manuals, health guides, saved web pages, video transcripts, '
-                        'encyclopedia articles). Returns passages with citation keys like S3. Use plain words; try other '
-                        'wording if results are poor.'),
+                        'encyclopedia articles). Returns passages with citation keys like S3 and ids for `read`. Use plain '
+                        'words; try other wording if results are poor.'),
         'parameters': {'type': 'object', 'properties': {
             'query': {'type': 'string', 'description': 'What to look for, in plain words'},
             'kind': {'type': 'string', 'enum': ['any', 'manual', 'video', 'encyclopedia'],
@@ -263,30 +263,21 @@ TOOLS = [
         }, 'required': ['query']},
     }},
     {'type': 'function', 'function': {
-        'name': 'read_pages',
-        'description': ('Read the full text of up to 3 pages of one library document (PDF page numbers as used in citations). '
-                        'Use it to verify exact steps, doses, or warnings before answering.'),
+        'name': 'read',
+        'description': ('Read a library source by `id`: up to 3 pages of a PDF/HTML document (`pages`), an encyclopedia '
+                        'article (`zim:...`, optionally one `section`), a video transcript (optionally filtered by `query`), '
+                        'or a curated situation guide (`guide:<id>`, e.g. `guide:hurt`). Omit `id` or pass `"guides"` to '
+                        'list all situation guides. Also accepts citation keys like `S2`.'),
         'parameters': {'type': 'object', 'properties': {
-            'doc_id': {'type': 'string'},
-            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3},
-        }, 'required': ['doc_id', 'pages']},
-    }},
-    {'type': 'function', 'function': {
-        'name': 'read_article',
-        'description': ('Read an encyclopedia article found by search_library (doc_id starting with zim:), whole or only '
-                        'the sections whose heading contains `section`.'),
-        'parameters': {'type': 'object', 'properties': {
-            'doc_id': {'type': 'string'},
-            'section': {'type': 'string', 'description': 'Part of a section heading, such as Treatment'},
-        }, 'required': ['doc_id']},
-    }},
-    {'type': 'function', 'function': {
-        'name': 'get_timed_transcript',
-        'description': 'Get timestamped transcript lines from a library video, optionally around a topic, to cite a moment in it.',
-        'parameters': {'type': 'object', 'properties': {
-            'video_id': {'type': 'string'},
-            'query': {'type': 'string'},
-        }, 'required': ['video_id']},
+            'id': {'type': 'string',
+                   'description': 'Document id, zim:... article id, video id, guide:<id>, citation key (S2), or "guides" (omit to list guides)'},
+            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3,
+                      'description': 'PDF page numbers to read (up to 3)'},
+            'section': {'type': 'string',
+                        'description': 'Part of an encyclopedia section heading, such as Treatment'},
+            'query': {'type': 'string',
+                      'description': 'Topic words to find matching moments in a video transcript'},
+        }},
     }},
     {'type': 'function', 'function': {
         'name': 'lookup_place',
@@ -298,15 +289,15 @@ TOOLS = [
             'nearby': {'type': 'string', 'description': 'Comma-separated kinds of help point to list near the place'},
         }, 'required': ['query']},
     }},
-    {'type': 'function', 'function': {
-        'name': 'get_guide',
-        'description': ('List Lastbook\'s curated situation guides (omit `id`), or read one guide\'s situations, cited pages, '
-                        'and "when to stop and get help" warnings by `id` (e.g. hurt, water, disaster, power, food).'),
-        'parameters': {'type': 'object', 'properties': {
-            'id': {'type': 'string', 'description': 'Guide id to read; omit to list all available guides'},
-        }},
-    }},
 ]
+
+_TOOL_ALIASES = {
+    'search_library': 'search',
+    'read_pages': 'read',
+    'read_article': 'read',
+    'get_timed_transcript': 'read',
+    'get_guide': 'read',
+}
 
 
 def _tools_for(vision=False):
@@ -314,18 +305,18 @@ def _tools_for(vision=False):
         return TOOLS
     out = []
     for t in TOOLS:
-        if t['function']['name'] == 'read_pages':
+        if t['function']['name'] == 'read':
             fn = dict(t['function'])
             fn['description'] = (
-                'Read up to 3 pages of one library document (PDF page numbers as used in citations). '
-                'Pages without extractable text are rendered as images automatically; set `visual: true` to also inspect '
-                'diagrams, tables, or illustrations (up to 2 images per call).'
+                fn['description']
+                + ' PDF pages without extractable text are rendered as images automatically; set `visual: true` to '
+                'inspect diagrams, tables, or illustrations (up to 2 images per call).'
             )
             params = dict(fn['parameters'])
             props = dict(params['properties'])
             props['visual'] = {
                 'type': 'boolean',
-                'description': 'Render requested PDF pages as images to inspect diagrams, schematics, or tables',
+                'description': 'Render requested PDF pages as images to inspect diagrams, schematics, or tables (up to 2)',
             }
             params['properties'] = props
             fn['parameters'] = params
@@ -348,7 +339,7 @@ def _render_page_part(r, page_num):
 
 
 def _format_guide(t):
-    lines = [f"Guide: {t.get('title', t['id'])} (id={t['id']})"]
+    lines = [f"Guide: {t.get('title', t['id'])} (id=guide:{t['id']})"]
     if t.get('intro'):
         lines.append(t['intro'])
     for c in t.get('choices', [])[:12]:
@@ -358,16 +349,16 @@ def _format_guide(t):
             if i.get('doc'):
                 p = f", page {i['page']}" if i.get('page') else ''
                 note = f" — {i['note']}" if i.get('note') else ''
-                lines.append(f"  * {i.get('label') or (i.get('src') or {}).get('title', '')} (doc_id={i['doc']}{p}){note}")
+                lines.append(f"  * {i.get('label') or (i.get('src') or {}).get('title', '')} (id={i['doc']}{p}){note}")
             elif i.get('zim'):
                 z = 'zim:' + i['zim'].strip('/').removeprefix('zim/')
-                lines.append(f"  * {i.get('label', z)} (doc_id={z})")
+                lines.append(f"  * {i.get('label', z)} (id={z})")
     if t.get('limits'):
         lines.append('When to stop and get help:')
         for lim in t['limits'][:10]:
             if lim.get('text'):
                 src = lim.get('src') or {}
-                ref = f" (doc_id={lim['doc']}" + (f", page {lim['page']}" if lim.get('page') else '') + ')' if lim.get('doc') else ''
+                ref = f" (id={lim['doc']}" + (f", page {lim['page']}" if lim.get('page') else '') + ')' if lim.get('doc') else ''
                 pub = f" [{src['publisher']}]" if src.get('publisher') else ''
                 lines.append(f"- {lim['text']}{pub}{ref}")
     for key, heading in (('route', 'Step by step:'), ('prepare', 'Prepare:'), ('learn', 'Learn more:')):
@@ -381,12 +372,12 @@ def _format_guide(t):
                 for i in st.get('read', [])[:3]:
                     if i.get('doc'):
                         p = f", page {i['page']}" if i.get('page') else ''
-                        lines.append(f"  * {i.get('label', '')} (doc_id={i['doc']}{p})")
+                        lines.append(f"  * {i.get('label', '')} (id={i['doc']}{p})")
         else:
             for i in items[:6]:
                 if i.get('doc'):
                     p = f", page {i['page']}" if i.get('page') else ''
-                    lines.append(f"- {i.get('label', '')} (doc_id={i['doc']}{p})")
+                    lines.append(f"- {i.get('label', '')} (id={i['doc']}{p})")
     gaps = t.get('gaps') or {}
     if gaps.get('missing'):
         lines.append('Not covered by this guide: ' + '; '.join(gaps['missing'][:4]))
@@ -395,17 +386,123 @@ def _format_guide(t):
     return '\n'.join(lines)
 
 
+def _resolve_ref(raw_id, sess):
+    """Resolve citation key aliases like S2 or [S2] into the underlying source id (and default page, if any)."""
+    if re.fullmatch(r'\[?[SM]\d+\]?', raw_id):
+        src = sess.sources.get(raw_id.strip('[]'))
+        if src and src.get('doc_id'):
+            if src.get('kind') == 'guide':
+                return f"guide:{src['doc_id']}", None
+            return src['doc_id'], src.get('page')
+    return raw_id, None
+
+
+def _read_guide(gid, sess):
+    gid = gid.split(':', 1)[1].strip() if gid.startswith(('guide:', 'topic:')) else gid.strip()
+    if not gid or gid.lower() == 'guides':
+        listed = [t for t in S.topics() if not t.get('error')]
+        lines = [f"- guide:{t['id']}: {t.get('title', '')} — {t.get('short', '')}" for t in listed]
+        return 'Available Lastbook situation guides:\n' + '\n'.join(lines), {'kind': 'guides', 'count': len(listed)}
+    t = next((x for x in S.topics_resolved() if x['id'] == gid), None)
+    if not t:
+        ids = ', '.join(x['id'] for x in S.topics() if not x.get('error'))
+        return f'No guide with id {gid!r}. Available guide ids: {ids}.', {'kind': 'guide', 'id': gid, 'error': 'unknown'}
+    body = _format_guide(t)
+    src = {'doc_id': t['id'], 'title': t.get('title') or t['id'], 'publisher': 'Lastbook Guides',
+           'year': None, 'kind': 'guide', 'trust': 'Curated situation guide', 'pages': None, 'page': None,
+           't': None, 'excerpt': (t.get('short') or t.get('intro') or '')[:400]}
+    k = sess.add(src)
+    return _src_block(k, src, body), {'kind': 'guide', 'id': gid, 'title': t.get('title') or gid}
+
+
+def _read_article(doc_id, section, sess):
+    sec = str(section or '')[:80]
+    if not S.ENC:
+        return 'No encyclopedias are loaded in this library.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'none'}
+    if sec and not S.ENC.matched(doc_id, sec):
+        heads = S.ENC.headings(doc_id) or []
+        if heads:
+            return (f'No section of {doc_id} matches {sec!r}. Available sections: {"; ".join(heads)}.',
+                    {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'section'})
+    got = S.ENC.read(doc_id, sec, ARTICLE_CHARS)
+    if not got:
+        return f'No encyclopedia article with id {doc_id!r}. Use `search` to find one.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'unknown'}
+    r, body = got
+    src = _src(r, None, None, body, **({'section': sec} if sec else {}))
+    return _src_block(sess.add(src), src, body), {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'title': r['title']}
+
+
+def _read_video(r, video_id, query, sess):
+    pub = S.public(r)
+    q = str(query or '')[:200]
+    wins = S.INDEX.semantic(q, 4, doc=video_id) if (q and S.INDEX) else []
+    if not wins:
+        cues = (S.transcript(video_id) or {}).get('cues') or []
+        if not cues:
+            return ('This video has no saved transcript or captions, so its content cannot be read.',
+                    {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'], 'error': 'no transcript'})
+        if q:
+            words = [w for w in re.findall(r'[a-z0-9]{3,}', q.lower()) if w not in S.STOP]
+            matched = [c for c in cues if any(w in (c.get('text') or '').lower() for w in words)] if words else []
+            wins = matched[:8] or cues[:12]
+        else:
+            wins = cues[:12]
+    out = []
+    for w in sorted(wins, key=lambda item: item.get('t') or 0):
+        src = _src(r, None, w.get('t'), w.get('text') or '')
+        out.append(_src_block(sess.add(src), src, (w.get('text') or '')[:1200]))
+    return '\n\n'.join(out), {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title']}
+
+
+def _read_pages(r, doc_id, raw_pages, want_visual, sess, vision=False, default_page=1):
+    texts = S.page_texts(r)
+    if raw_pages is None or raw_pages == []:
+        raw_pages = [default_page or 1]
+    elif isinstance(raw_pages, (int, str)):
+        raw_pages = [raw_pages]
+    pages = []
+    for p in list(raw_pages)[:3]:
+        try:
+            pages.append(int(p))
+        except (TypeError, ValueError):
+            pass
+    pages = pages or [default_page or 1]
+    want_visual = bool(vision and want_visual)
+    out, img_parts = [], []
+    for p in pages:
+        if not 1 <= p <= max(1, len(texts)):
+            out.append(f'(page {p} does not exist; the document has {len(texts)} pages)')
+            continue
+        raw_body = _page_body(texts, p, TOOL_PAGE_CHARS)
+        attached_img = False
+        if vision and r['kind'] == 'pdf' and len(img_parts) < MAX_PAGE_IMAGES and (want_visual or len(raw_body) < SPARSE_PAGE_CHARS):
+            part = _render_page_part(r, p)
+            if part:
+                img_parts.append(part)
+                attached_img = True
+        if raw_body:
+            body = raw_body + ('\n(rendered page image attached)' if attached_img else '')
+        elif attached_img:
+            body = '(no extractable text on this page; rendered page image attached)'
+        else:
+            body = '(no text on this page — it may be a picture or scan)'
+        src = _src(r, p, None, raw_body or body)
+        out.append(_src_block(sess.add(src), src, body))
+    text_out = '\n\n'.join(out)
+    summary = {'kind': 'pages', 'id': doc_id, 'doc_id': doc_id, 'title': S.public(r)['title'], 'pages': pages}
+    if img_parts:
+        summary['images'] = len(img_parts)
+        return [{'type': 'text', 'text': text_out}, *img_parts], summary
+    return text_out, summary
+
+
 def run_tool(name, args, sess, vision=False):
     if not isinstance(args, dict):
         args = {}
-    cat = S.catalog()['by_id']
-    # Models sometimes pass a citation key like "S2" instead of doc_id / video_id.
-    for field in ('doc_id', 'video_id'):
-        v = str(args.get(field) or '')
-        if re.fullmatch(r'\[?[SM]\d+\]?', v) and v.strip('[]') in sess.sources:
-            args = dict(args, **{field: sess.sources[v.strip('[]')].get('doc_id') or v})
+    orig_name = name
+    name = _TOOL_ALIASES.get(name, name)
 
-    if name == 'search_library':
+    if name == 'search':
         q = str(args.get('query') or '')[:200].strip()
         if not q:
             return 'Provide a non-empty query string.', {'query': '', 'count': 0}
@@ -425,89 +522,28 @@ def run_tool(name, args, sess, vision=False):
             blocks.append(_src_block(k, it, it.get('excerpt') or ''))
         return '\n\n'.join(blocks), {'query': q, 'count': len(items)}
 
-    if name == 'read_article' or (name == 'read_pages' and str(args.get('doc_id') or '').startswith(encyclopedia.ARTICLE_PREFIX)):
-        d = str(args.get('doc_id') or '')
-        sec = str(args.get('section') or '')[:80]
-        if not S.ENC:
-            return 'No encyclopedias are loaded in this library.', {'doc_id': d, 'error': 'none'}
-        if sec and not S.ENC.matched(d, sec):
-            heads = S.ENC.headings(d) or []
-            if heads:
-                return f'No section of {d} matches {sec!r}. Available sections: {"; ".join(heads)}.', {'doc_id': d, 'error': 'section'}
-        got = S.ENC.read(d, sec, ARTICLE_CHARS)
-        if not got:
-            return f'No encyclopedia article with id {d!r}. Use search_library to find one.', {'doc_id': d, 'error': 'unknown'}
-        r, body = got
-        src = _src(r, None, None, body, **({'section': sec} if sec else {}))
-        return _src_block(sess.add(src), src, body), {'doc_id': d, 'title': r['title']}
-
-    if name == 'read_pages':
-        d = str(args.get('doc_id') or '')
-        r = cat.get(d)
-        if not r or r['kind'] == 'metadata':
-            return f'No document with id {d!r} in the library.', {'doc_id': d, 'error': 'unknown'}
-        texts = S.page_texts(r)
-        raw_pages = args.get('pages') or [1]
-        if isinstance(raw_pages, (int, str)):
-            raw_pages = [raw_pages]
-        pages = []
-        for p in list(raw_pages)[:3]:
-            try:
-                pages.append(int(p))
-            except (TypeError, ValueError):
-                pass
-        pages = pages or [1]
-        want_visual = bool(vision and args.get('visual'))
-        out, img_parts = [], []
-        for p in pages:
-            if not 1 <= p <= max(1, len(texts)):
-                out.append(f'(page {p} does not exist; the document has {len(texts)} pages)')
-                continue
-            raw_body = _page_body(texts, p, TOOL_PAGE_CHARS)
-            attached_img = False
-            if vision and r['kind'] == 'pdf' and len(img_parts) < MAX_PAGE_IMAGES and (want_visual or len(raw_body) < SPARSE_PAGE_CHARS):
-                part = _render_page_part(r, p)
-                if part:
-                    img_parts.append(part)
-                    attached_img = True
-            if raw_body:
-                body = raw_body + ('\n(rendered page image attached)' if attached_img else '')
-            elif attached_img:
-                body = '(no extractable text on this page; rendered page image attached)'
-            else:
-                body = '(no text on this page — it may be a picture or scan)'
-            src = _src(r, p, None, raw_body or body)
-            out.append(_src_block(sess.add(src), src, body))
-        text_out = '\n\n'.join(out)
-        summary = {'doc_id': d, 'title': S.public(r)['title'], 'pages': pages}
-        if img_parts:
-            summary['images'] = len(img_parts)
-            return [{'type': 'text', 'text': text_out}, *img_parts], summary
-        return text_out, summary
-
-    if name == 'get_timed_transcript':
-        v = str(args.get('video_id') or '')
-        r = cat.get(v)
-        if not r or r['kind'] != 'video':
-            return f'No video with id {v!r} in the library.', {'video_id': v, 'error': 'unknown'}
-        pub = S.public(r)
-        q = str(args.get('query') or '')[:200]
-        wins = S.INDEX.semantic(q, 4, doc=v) if (q and S.INDEX) else []
-        if not wins:
-            cues = (S.transcript(v) or {}).get('cues') or []
-            if not cues:
-                return 'This video has no saved transcript or captions, so its content cannot be read.', {'video_id': v, 'title': pub['title'], 'error': 'no transcript'}
-            if q:
-                words = [w for w in re.findall(r'[a-z0-9]{3,}', q.lower()) if w not in S.STOP]
-                matched = [c for c in cues if any(w in (c.get('text') or '').lower() for w in words)] if words else []
-                wins = matched[:8] or cues[:12]
-            else:
-                wins = cues[:12]
-        out = []
-        for w in sorted(wins, key=lambda item: item.get('t') or 0):
-            src = _src(r, None, w.get('t'), w.get('text') or '')
-            out.append(_src_block(sess.add(src), src, (w.get('text') or '')[:1200]))
-        return '\n\n'.join(out), {'video_id': v, 'title': pub['title']}
+    if name == 'read':
+        raw_id = str(args.get('id') or args.get('doc_id') or args.get('video_id') or '').strip()
+        target, default_page = _resolve_ref(raw_id, sess)
+        if orig_name == 'get_guide' or target.startswith(('guide:', 'topic:')):
+            return _read_guide(target, sess)
+        if not target or target.lower() == 'guides':
+            if orig_name in ('read_pages', 'read_article', 'get_timed_transcript'):
+                return f'Provide an id for {orig_name}.', {'id': '', 'error': 'unknown'}
+            return _read_guide('', sess)
+        if target.startswith(encyclopedia.ARTICLE_PREFIX) or orig_name == 'read_article':
+            return _read_article(target, args.get('section'), sess)
+        r = S.catalog()['by_id'].get(target)
+        if r and r['kind'] == 'video':
+            return _read_video(r, target, args.get('query'), sess)
+        if orig_name == 'get_timed_transcript':
+            return f'No video with id {target!r} in the library.', {'kind': 'video', 'id': target, 'video_id': target, 'error': 'unknown'}
+        if r and r['kind'] != 'metadata':
+            return _read_pages(r, target, args.get('pages'), args.get('visual'), sess, vision=vision, default_page=default_page)
+        if any(x['id'] == target for x in S.topics() if not x.get('error')):
+            return _read_guide(target, sess)
+        return (f'No document, video, article, or guide with id {target!r}. Use `search` to find documents or call `read` with no id to list guides.',
+                {'id': target, 'error': 'unknown'})
 
     if name == 'lookup_place':
         q = str(args.get('query') or '')[:100].strip()
@@ -540,23 +576,6 @@ def run_tool(name, args, sess, vision=False):
                     lines.append(f"[{k}] {h['label']}: {h['name'] or '(no name recorded)'} — {h['km']} km {h['dir']} (straight-line)")
         return 'Offline map data (may be outdated; does not show closures or damage):\n' + '\n'.join(lines), {'query': q, 'count': len(pl)}
 
-    if name == 'get_guide':
-        gid = str(args.get('id') or '').strip()
-        if not gid:
-            listed = [t for t in S.topics() if not t.get('error')]
-            lines = [f"- {t['id']}: {t.get('title', '')} — {t.get('short', '')}" for t in listed]
-            return 'Available Lastbook situation guides:\n' + '\n'.join(lines), {'count': len(listed)}
-        t = next((x for x in S.topics_resolved() if x['id'] == gid), None)
-        if not t:
-            ids = ', '.join(x['id'] for x in S.topics() if not x.get('error'))
-            return f'No guide with id {gid!r}. Available guide ids: {ids}.', {'id': gid, 'error': 'unknown'}
-        body = _format_guide(t)
-        src = {'doc_id': t['id'], 'title': t.get('title') or t['id'], 'publisher': 'Lastbook Guides',
-               'year': None, 'kind': 'guide', 'trust': 'Curated situation guide', 'pages': None, 'page': None,
-               't': None, 'excerpt': (t.get('short') or t.get('intro') or '')[:400]}
-        k = sess.add(src)
-        return _src_block(k, src, body), {'id': gid, 'title': t.get('title') or gid}
-
     return f'Unknown tool {name}.', {'error': 'unknown tool'}
 
 
@@ -564,7 +583,7 @@ def run_tool(name, args, sess, vision=False):
 SYSTEM = """You are the assistant inside "Lastbook", an offline app over a library of public manuals, health guides, saved web pages, video transcripts, offline encyclopedias, curated guides, and offline maps. The person may be stressed, without internet or utilities.
 
 How to answer:
-1. Initial library search results for the question (with full page text for the best pages, and encyclopedia articles when they match) are given to you. If they answer the question, answer straight away — a quick answer matters to someone in trouble. Otherwise call tools (`search_library`, `read_pages`, `read_article`, `get_timed_transcript`, `lookup_place`, `get_guide`) to check exact wording, read adjacent pages, look up a place, or inspect a guide.
+1. Initial library search results for the question (with full page text for the best pages, and encyclopedia articles when they match) are given to you. If they answer the question, answer straight away — a quick answer matters to someone in trouble. Otherwise call tools (`search`, `read`, `lookup_place`) to search with other wording, read pages, encyclopedia articles, video transcripts, or situation guides (call `read` with no `id` or `id="guides"` to list guides), or look up a place.
 2. Every factual sentence or bullet must end with the key of the source it came from, like [S2] or [S1][S4] or [M1]. Use only keys that appear in the provided sources or tool results. Never make up keys, page numbers, quantities, doses or steps.
 3. Start with the direct answer in plain words (short numbered steps if the source gives steps), then the source's warnings and when to get trained help.
 4. If the library does not cover something the person needs, say so under a heading "Not found in the library:" — do not fill gaps from memory.
@@ -577,7 +596,7 @@ Keep answers short and calm. Use simple markdown: **bold**, numbered or bulleted
 
 
 SYSTEM_VISION_NOTE = (
-    '9. You can inspect PDF diagrams, tables, and scanned pages by calling `read_pages` with `visual: true` '
+    '9. You can inspect PDF diagrams, tables, and scanned pages by calling `read` with `visual: true` '
     '(pages without text are rendered as images automatically). You still cannot see what happens in videos without captions; say so when it matters.'
 )
 
@@ -638,7 +657,7 @@ def context_for(about, sess):
         k = sess.add(src)
         return ("The person is looking at this page right now (questions like 'this' refer to it):\n"
                 + _src_block(k, src, body or '(no extractable text on this page)')
-                + f'\nDocument id for tools: {d}')
+                + f'\nDocument id for `read`: {d}')
     if kind == 'video':
         v, _, t_raw = rest.partition(':')
         r = cat.get(v)
@@ -655,7 +674,7 @@ def context_for(about, sess):
         k = sess.add(src)
         return (f'The person is watching this video (around {t // 60}:{t % 60:02d}):\n'
                 + _src_block(k, src, txt[:3000])
-                + f'\nVideo id for tools: {v}')
+                + f'\nVideo id for `read`: {v}')
     if kind in ('topic', 'guide'):
         t = next((x for x in S.topics_resolved() if x['id'] == rest), None)
         if not t:
@@ -665,7 +684,7 @@ def context_for(about, sess):
                'year': None, 'kind': 'guide', 'trust': 'Curated situation guide', 'pages': None, 'page': None,
                't': None, 'excerpt': (t.get('short') or t.get('intro') or '')[:400]}
         k = sess.add(src)
-        return ('The person is reading this situation guide right now (use read_pages/read_article on its cited doc_ids for full steps):\n'
+        return ('The person is reading this situation guide right now (use `read` on its cited ids for full steps):\n'
                 + _src_block(k, src, body))
     return None
 
@@ -674,7 +693,7 @@ def _prefetch(question, sess):
     """Auto-prefetched round-1 library search: top 8 hybrid hits + full page text for top 4 PDF pages."""
     hits = S.hybrid(question[:300], PREFETCH_HITS)
     if not hits:
-        return [], 'An initial library search for the latest question found nothing. Try `search_library` with other wording or `get_guide` once; if still nothing, say the library does not cover it.'
+        return [], 'An initial library search for the latest question found nothing. Try `search` with other wording or `read` with no `id` (or `id="guides"`) to browse situation guides once; if still nothing, say the library does not cover it.'
     by_id = S.catalog()['by_id']
     books, wiki = [], []
     for n, h in enumerate(hits):

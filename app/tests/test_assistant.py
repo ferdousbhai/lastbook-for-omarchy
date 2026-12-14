@@ -325,37 +325,65 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
 
 
 class ToolsetTests(unittest.TestCase):
-    def test_all_six_read_only_tools(self):
+    def test_three_unified_read_only_tools(self):
+        self.assertEqual([t['function']['name'] for t in assistant.TOOLS], ['search', 'read', 'lookup_place'])
+        self.assertEqual([t['function']['name'] for t in assistant._tools_for(False)], ['search', 'read', 'lookup_place'])
+        self.assertEqual([t['function']['name'] for t in assistant._tools_for(True)], ['search', 'read', 'lookup_place'])
+
         sess = assistant.Session()
 
-        # 1. search_library
-        txt, summ = assistant.run_tool('search_library', {'query': 'rolling boil', 'limit': 3}, sess)
+        # 1. search
+        txt, summ = assistant.run_tool('search', {'query': 'rolling boil', 'limit': 3}, sess)
         self.assertGreaterEqual(summ['count'], 1)
         self.assertIn('[S1]', txt)
 
-        # 2. read_pages (also resolves citation key alias S1 -> manual)
-        txt, summ = assistant.run_tool('read_pages', {'doc_id': 'S1', 'pages': [1, 3, 99]}, sess)
+        # 2. read: PDF pages (also resolves citation key alias S1 -> manual, both explicit pages and default page)
+        txt, summ = assistant.run_tool('read', {'id': 'S1', 'pages': [1, 3, 99]}, sess)
+        self.assertEqual(summ['kind'], 'pages')
         self.assertEqual(summ['doc_id'], 'manual')
         self.assertIn('settling cloudy water', txt)
         self.assertIn('covered clean container', txt)
         self.assertIn('page 99 does not exist', txt)
+        txt_def, summ_def = assistant.run_tool('read', {'id': 'S1'}, sess)
+        self.assertEqual(summ_def['pages'], [2])
+        self.assertIn('rolling boil for 1 full minute', txt_def)
 
-        # 3. read_article (section filter + unknown section headings list)
+        # 3. read: encyclopedia article (section filter + unknown section headings list)
         art_id = 'zim:mdwiki_test.zim/A/Hypothermia'
-        txt, summ = assistant.run_tool('read_article', {'doc_id': art_id, 'section': 'Treatment'}, sess)
+        txt, summ = assistant.run_tool('read', {'id': art_id, 'section': 'Treatment'}, sess)
+        self.assertEqual(summ['kind'], 'article')
         self.assertIn('rewarm gradually', txt)
         self.assertEqual(summ['title'], 'Hypothermia')
-        bad_sec, summ_bad = assistant.run_tool('read_article', {'doc_id': art_id, 'section': 'Nonexistent'}, sess)
+        bad_sec, summ_bad = assistant.run_tool('read', {'id': art_id, 'section': 'Nonexistent'}, sess)
         self.assertEqual(summ_bad['error'], 'section')
         self.assertIn('Treatment', bad_sec)
 
-        # 4. get_timed_transcript
-        txt, summ = assistant.run_tool('get_timed_transcript', {'video_id': 'video-a', 'query': 'ferro rod'}, sess)
+        # 4. read: timed video transcript
+        txt, summ = assistant.run_tool('read', {'id': 'video-a', 'query': 'ferro rod'}, sess)
+        self.assertEqual(summ['kind'], 'video')
         self.assertIn('at 1:15', txt)
         self.assertIn('Strike the ferro rod', txt)
         self.assertEqual(summ['title'], 'Fire Starting')
 
-        # 5. lookup_place (with installed street map vs uncovered town)
+        # 5. read: situation guides (omit id or pass "guides" to list; read by guide:<id> or bare <id>)
+        listed, lsumm = assistant.run_tool('read', {}, sess)
+        self.assertEqual(lsumm['kind'], 'guides')
+        self.assertGreater(lsumm['count'], 5)
+        self.assertIn('guide:hurt:', listed)
+        listed2, lsumm2 = assistant.run_tool('read', {'id': 'guides'}, sess)
+        self.assertEqual(lsumm2['kind'], 'guides')
+        self.assertEqual(listed2, listed)
+        guide_txt, gsumm = assistant.run_tool('read', {'id': 'guide:hurt'}, sess)
+        self.assertEqual(gsumm['kind'], 'guide')
+        self.assertEqual(gsumm['id'], 'hurt')
+        self.assertIn('When to stop and get help:', guide_txt)
+        bare_txt, bgsumm = assistant.run_tool('read', {'id': 'hurt'}, sess)
+        self.assertEqual(bgsumm['kind'], 'guide')
+        self.assertEqual(bgsumm['id'], 'hurt')
+        self.assertIn('When to stop and get help:', bare_txt)
+        self.assertTrue(any(s.get('kind') == 'guide' and s.get('doc_id') == 'hurt' for s in sess.sources.values()))
+
+        # 6. lookup_place (with installed street map vs uncovered town)
         txt, summ = assistant.run_tool('lookup_place', {'query': 'Mapton', 'nearby': 'hospital,pharmacy'}, sess)
         self.assertIn('[M1] Mapton', txt)
         self.assertIn('RS Mapton', txt)
@@ -363,14 +391,17 @@ class ToolsetTests(unittest.TestCase):
         txt_uncov, _ = assistant.run_tool('lookup_place', {'query': 'Testville', 'nearby': 'hospital'}, sess)
         self.assertIn('No offline street map is installed for Testville', txt_uncov)
 
-        # 6. get_guide (list + specific guide)
-        listed, lsumm = assistant.run_tool('get_guide', {}, sess)
-        self.assertGreater(lsumm['count'], 5)
-        self.assertIn('hurt:', listed)
-        guide_txt, gsumm = assistant.run_tool('get_guide', {'id': 'hurt'}, sess)
-        self.assertEqual(gsumm['id'], 'hurt')
-        self.assertIn('When to stop and get help:', guide_txt)
-        self.assertTrue(any(s.get('kind') == 'guide' and s.get('doc_id') == 'hurt' for s in sess.sources.values()))
+        # 7. Graceful legacy alias routing if a model ever calls an old tool name.
+        _, s_leg = assistant.run_tool('search_library', {'query': 'rolling boil', 'limit': 2}, sess)
+        self.assertGreaterEqual(s_leg['count'], 1)
+        _, p_leg = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [1]}, sess)
+        self.assertEqual(p_leg['kind'], 'pages')
+        _, a_leg = assistant.run_tool('read_article', {'doc_id': art_id, 'section': 'Treatment'}, sess)
+        self.assertEqual(a_leg['kind'], 'article')
+        _, v_leg = assistant.run_tool('get_timed_transcript', {'video_id': 'video-a', 'query': 'ferro rod'}, sess)
+        self.assertEqual(v_leg['kind'], 'video')
+        _, g_leg = assistant.run_tool('get_guide', {'id': 'hurt'}, sess)
+        self.assertEqual(g_leg['kind'], 'guide')
 
     def test_multi_round_streaming_tool_loop(self):
         turn = [0]
@@ -378,8 +409,9 @@ class ToolsetTests(unittest.TestCase):
         def reply(body, _headers):
             turn[0] += 1
             if turn[0] == 1:
+                self.assertEqual([t['function']['name'] for t in body['tools']], ['search', 'read', 'lookup_place'])
                 return sse_tool_calls([
-                    ('call_1', 'read_pages', {'doc_id': 'manual', 'pages': [3]}),
+                    ('call_1', 'read', {'id': 'manual', 'pages': [3]}),
                     ('call_2', 'lookup_place', {'query': 'Mapton', 'nearby': 'hospital'}),
                 ], preamble='Let me check page 3 and Mapton...')
             # Verify tool outputs were fed back to the model.
@@ -400,7 +432,7 @@ class ToolsetTests(unittest.TestCase):
                        emit=events.append, url=srv.url)
 
         tool_done = [e for e in events if e['type'] == 'tool' and e['phase'] == 'done']
-        self.assertEqual([e['name'] for e in tool_done], ['read_pages', 'lookup_place'])
+        self.assertEqual([e['name'] for e in tool_done], ['read', 'lookup_place'])
         self.assertTrue(any(e['type'] == 'delta' and e.get('reset') for e in events))
         done = next(e for e in events if e['type'] == 'done')
         self.assertIn('covered clean container', done['answer'])
@@ -408,32 +440,32 @@ class ToolsetTests(unittest.TestCase):
         kinds = {s['kind'] for s in done['sources']}
         self.assertEqual(kinds, {'pdf', 'place'})
 
-    def test_read_pages_vision_auto_scanned_visual_cap_about_and_http_400_fallback(self):
+    def test_read_vision_auto_scanned_visual_cap_about_and_http_400_fallback(self):
         tiny_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
 
         with mock.patch.object(server, 'render_page', return_value=tiny_png) as render_mock:
-            # 1. Text-only mode keeps 6 tools without visual flag and never renders PNGs.
-            self.assertEqual(len(assistant._tools_for(False)), 6)
+            # 1. Text-only mode keeps 3 tools without visual flag and never renders PNGs.
+            self.assertEqual([t['function']['name'] for t in assistant._tools_for(False)], ['search', 'read', 'lookup_place'])
             self.assertNotIn('visual', assistant._tools_for(False)[1]['function']['parameters']['properties'])
             sess = assistant.Session()
-            res_text, summ_text = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [4], 'visual': True}, sess, vision=False)
+            res_text, summ_text = assistant.run_tool('read', {'id': 'manual', 'pages': [4], 'visual': True}, sess, vision=False)
             self.assertIsInstance(res_text, str)
             self.assertNotIn('images', summ_text)
             render_mock.assert_not_called()
 
-            # 2. Vision mode still keeps 6 tools (no 7th tool), exposes visual on read_pages,
+            # 2. Vision mode still keeps 3 tools, exposes visual on read,
             # auto-renders sparse page 4, and caps explicit visual=True at MAX_PAGE_IMAGES (2).
             vtools = assistant._tools_for(True)
-            self.assertEqual(len(vtools), 6)
+            self.assertEqual([t['function']['name'] for t in vtools], ['search', 'read', 'lookup_place'])
             self.assertIn('visual', vtools[1]['function']['parameters']['properties'])
 
-            res_auto, summ_auto = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [4]}, sess, vision=True)
+            res_auto, summ_auto = assistant.run_tool('read', {'id': 'manual', 'pages': [4]}, sess, vision=True)
             self.assertIsInstance(res_auto, list)
             self.assertEqual(summ_auto['images'], 1)
             self.assertEqual(res_auto[0]['type'], 'text')
             self.assertTrue(res_auto[1]['image_url']['url'].startswith('data:image/png;base64,'))
 
-            res_cap, summ_cap = assistant.run_tool('read_pages', {'doc_id': 'manual', 'pages': [1, 2, 3], 'visual': True}, sess, vision=True)
+            res_cap, summ_cap = assistant.run_tool('read', {'id': 'manual', 'pages': [1, 2, 3], 'visual': True}, sess, vision=True)
             self.assertIsInstance(res_cap, list)
             self.assertEqual(summ_cap['images'], 2)
             self.assertEqual(len([p for p in res_cap if p.get('type') == 'image_url']), 2)
@@ -464,7 +496,7 @@ class ToolsetTests(unittest.TestCase):
             self.assertIsInstance(seen_bodies[0]['messages'][-1]['content'], list)
             self.assertEqual(seen_bodies[0]['messages'][-1]['role'], 'user')
             self.assertTrue(all(isinstance(m.get('content'), str) for m in seen_bodies[0]['messages'] if m.get('role') == 'system'))
-            self.assertIn('read_pages` with `visual: true`', seen_bodies[0]['messages'][0]['content'])
+            self.assertIn('read` with `visual: true`', seen_bodies[0]['messages'][0]['content'])
             # Retry downgraded to plain string content and succeeded cleanly.
             self.assertIsInstance(seen_bodies[1]['messages'][-1]['content'], str)
             done = next(e for e in events if e['type'] == 'done')

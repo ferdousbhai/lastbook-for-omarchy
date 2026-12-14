@@ -768,25 +768,78 @@ fn step_label(text: &str) -> gtk::Label {
 fn step_text(ev: &Value) -> String {
     let (a, r) = (&ev["args"], &ev["summary"]);
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    match ev["name"].as_str().unwrap_or_default() {
-        "search_library" => {
+    let name = ev["name"].as_str().unwrap_or_default();
+    match name {
+        "search" | "search_library" => {
             let n = r["count"].as_u64().unwrap_or(0) as usize;
             tr!("Searched “{}” — {}", s(&a["query"]), omui::trn!("{n} passages", n))
         }
-        "read_pages" if r["error"].is_null() => {
-            let pages = a["pages"]
-                .as_array()
-                .map(|p| p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            tr!("Read {}, page {}", s(&r["title"]), pages)
+        "read" | "read_pages" | "read_article" | "get_timed_transcript" | "get_guide" if r["error"].is_null() => {
+            let kind = r["kind"].as_str().unwrap_or_else(|| match name {
+                "read_article" => "article",
+                "get_timed_transcript" => "video",
+                "get_guide" => "guide",
+                _ => "pages",
+            });
+            match kind {
+                "article" => tr!("Read the encyclopedia article “{}”", s(&r["title"])),
+                "video" => tr!("Read the transcript of {}", s(&r["title"])),
+                "guides" => tr("Listed the situation guides"),
+                "guide" => {
+                    let title = s(&r["title"]);
+                    if title.is_empty() { tr("Listed the situation guides") } else { tr!("Read the guide “{}”", title) }
+                }
+                _ => {
+                    let pages = (if r["pages"].is_array() { &r["pages"] } else { &a["pages"] })
+                        .as_array()
+                        .map(|p| p.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
+                    tr!("Read {}, page {}", s(&r["title"]), pages)
+                }
+            }
         }
-        "read_article" if r["error"].is_null() => tr!("Read the encyclopedia article “{}”", s(&r["title"])),
-        "get_timed_transcript" if r["error"].is_null() => tr!("Read the transcript of {}", s(&r["title"])),
         "lookup_place" => tr!("Looked up “{}” on the offline map", s(&a["query"])),
-        "get_guide" if r["error"].is_null() => {
-            let title = s(&r["title"]);
-            if title.is_empty() { tr("Listed the situation guides") } else { tr!("Read the guide “{}”", title) }
-        }
-        name => tr!("{} (nothing found)", name),
+        _ => tr!("{} (nothing found)", name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_text_formats_unified_tools() {
+        assert_eq!(
+            step_text(&json!({"name": "search", "args": {"query": "boil water"}, "summary": {"count": 3}})),
+            "Searched “boil water” — 3 passages",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {"id": "manual"}, "summary": {"kind": "pages", "title": "Water Manual", "pages": [1, 3]}})),
+            "Read Water Manual, page 1, 3",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {"id": "zim:mdwiki/A/Hypothermia"}, "summary": {"kind": "article", "title": "Hypothermia"}})),
+            "Read the encyclopedia article “Hypothermia”",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {"id": "video-a"}, "summary": {"kind": "video", "title": "Fire Starting"}})),
+            "Read the transcript of Fire Starting",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {}, "summary": {"kind": "guides", "count": 14}})),
+            "Listed the situation guides",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {"id": "guide:hurt"}, "summary": {"kind": "guide", "title": "Someone is hurt or sick"}})),
+            "Read the guide “Someone is hurt or sick”",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "lookup_place", "args": {"query": "Mapton"}, "summary": {"count": 1}})),
+            "Looked up “Mapton” on the offline map",
+        );
+        assert_eq!(
+            step_text(&json!({"name": "read", "args": {"id": "missing"}, "summary": {"error": "unknown"}})),
+            "read (nothing found)",
+        );
     }
 }
