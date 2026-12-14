@@ -293,11 +293,12 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
         self.assertEqual(calls[0].get('chat_template_kwargs'), {'reasoning_effort': 'none'})
         self.assertNotIn('chat_template_kwargs', calls[1])
 
-        # Prefetch included full page text for top PDF hit in system context, before user turn.
-        self.assertEqual(calls[0]['messages'][-1]['role'], 'user')
-        sys_text = '\n'.join(m['content'] for m in calls[0]['messages'] if m['role'] == 'system')
-        self.assertIn('<<SOURCE S1:', sys_text)
-        self.assertIn('rolling boil for 1 full minute', sys_text)
+        # Single invariant system message (KV-cache friendly); prefetch full page text lives on the user message.
+        self.assertEqual([m['role'] for m in calls[0]['messages']], ['system', 'user'])
+        user_text = calls[0]['messages'][-1]['content']
+        self.assertIn('<<SOURCE S1:', user_text)
+        self.assertIn('rolling boil for 1 full minute', user_text)
+        self.assertIn('How long should I boil water?', user_text)
 
         # Reasoning tokens never leaked into deltas or final answer; invalid [S99] not in validated sources.
         deltas = ''.join(e['text'] for e in events if e['type'] == 'delta')
@@ -323,6 +324,111 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertNotIn('chat_template_kwargs', seen[0])
         self.assertTrue(any(e['type'] == 'done' for e in events))
+
+    def test_kv_cache_prefix_stability_think_stripping_compaction_and_conditional_places(self):
+        seen = []
+
+        def reply(body, _headers):
+            seen.append(body)
+            # Split inline <think>...</think> across multiple SSE chunks to verify streaming stripper.
+            return sse_text(['<th', 'ink>secret chain of thought</th', 'ink>\n\nBoil water 1 minute [S1].'])
+
+        srv = MockOpenAI({'data': [{'id': 'qwen3-8b', 'meta': {'n_ctx': 4096}}]}, reply)
+        self.addCleanup(srv.close)
+
+        # Turn 2 of a conversation keeps single invariant system message + untouched prior turn prefix.
+        history = [
+            {'role': 'user', 'content': 'First question'},
+            {'role': 'assistant', 'content': 'First answer [S1].'},
+            {'role': 'user', 'content': 'How long should I boil water?'},
+        ]
+        events = []
+        assistant.chat(history, emit=events.append, url=srv.url)
+        msgs = seen[0]['messages']
+        self.assertEqual([m['role'] for m in msgs], ['system', 'user', 'assistant', 'user'])
+        self.assertEqual(msgs[1]['content'], 'First question')
+        self.assertEqual(msgs[2]['content'], 'First answer [S1].')
+        self.assertIn('<<SOURCE S1:', msgs[3]['content'])
+        self.assertIn('How long should I boil water?', msgs[3]['content'])
+        # Inline <think> never leaked into deltas or final answer.
+        deltas = ''.join(e['text'] for e in events if e['type'] == 'delta')
+        self.assertNotIn('secret chain', deltas)
+        self.assertNotIn('<think>', deltas)
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertEqual(done['answer'], 'Boil water 1 minute [S1].')
+
+        # Asking about a specific page omits lookup_place from the tool schema.
+        assistant.chat(
+            [{'role': 'user', 'content': 'Summarize this page'}],
+            about='doc:manual:2',
+            emit=lambda _e: None,
+            url=srv.url,
+        )
+        self.assertEqual([t['function']['name'] for t in seen[1]['tools']], ['search', 'read'])
+
+        # Missing gazetteer/maps also omits lookup_place automatically.
+        with mock.patch.object(assistant, '_has_places_available', return_value=False):
+            assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=lambda _e: None, url=srv.url)
+        self.assertEqual([t['function']['name'] for t in seen[2]['tools']], ['search', 'read'])
+
+        # n_ctx compaction trims oldest prior turns while keeping system + latest user message intact.
+        bloated = [
+            {'role': 'system', 'content': assistant.SYSTEM},
+            {'role': 'user', 'content': 'old ' + ('x' * 6000)},
+            {'role': 'assistant', 'content': 'old reply ' + ('y' * 6000)},
+            {'role': 'user', 'content': 'latest question'},
+        ]
+        assistant._compact_messages(bloated, n_ctx=2048)
+        self.assertEqual(bloated[0]['role'], 'system')
+        self.assertEqual(bloated[-1]['content'], 'latest question')
+        self.assertLess(len(bloated), 4)
+
+    def test_omarchy_local_ai_discovery_start_and_hold(self):
+        srv = MockOpenAI({'data': [{'id': 'qwen3'}]}, lambda _b, _h: sse_text(['Boil for 1 minute [S1].']))
+        self.addCleanup(srv.close)
+
+        fake_home = TMP / 'omarchy-local-home'
+        state_dir = fake_home / '.local' / 'state' / 'omarchy' / 'agent-local'
+        cfg_dir = fake_home / '.config' / 'omarchy' / 'agent-local'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_dir.joinpath('key').write_text('local-secret\n', encoding='utf-8')
+        state_dir.joinpath('status.json').write_text(json.dumps({
+            'models': {
+                'img': {'kind': 'image', 'name': 'Img', 'ctx': None, 'endpoint': 'http://127.0.0.1:11435/v1', 'unit': 'active'},
+                'qwen3': {'kind': 'text', 'name': 'Qwen 3 Local', 'ctx': 65536, 'endpoint': srv.url, 'unit': 'inactive'},
+            },
+            'last': 'img',
+        }), encoding='utf-8')
+
+        log_file = TMP / 'omarchy-local-ai.log'
+        fake_cmd = TMP / 'fake-omarchy-local-ai'
+        fake_cmd.write_text(
+            '#!/bin/sh\n'
+            f'echo "$1 $2" >> "{log_file}"\n'
+            'if [ "$1" = "hold" ]; then cat >/dev/null; fi\n',
+            encoding='utf-8',
+        )
+        fake_cmd.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {
+            'HOME': str(fake_home),
+            'LASTBOOK_LLM_URL': '',
+            'LLAMA_BASE_URL': '',
+            'LASTBOOK_OMARCHY_LOCAL_AI_CMD': str(fake_cmd),
+        }, clear=False), mock.patch.object(assistant, 'DEFAULT_URLS', ()):
+            st = assistant.discover()
+            self.assertEqual(st, {'available': True, 'url': srv.url, 'model': 'Qwen 3 Local', 'vision': False})
+
+            events = []
+            assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=events.append)
+            done = next(e for e in events if e['type'] == 'done')
+            self.assertEqual(done['model'], 'Qwen 3 Local')
+            self.assertIn('Boil for 1 minute [S1].', done['answer'])
+            self.assertEqual(srv.requests[-1][2].get('Authorization'), 'Bearer local-secret')
+
+        calls = log_file.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(calls, ['start qwen3', 'hold qwen3'])
 
 
 class ToolsetTests(unittest.TestCase):
@@ -555,14 +661,15 @@ class ServerBridgePipeTests(unittest.TestCase):
             self.assertEqual(done['sources'][0]['doc_id'], 'manual')
             self.assertEqual(done['sources'][0]['page'], 2)
 
-            # Guide context also works.
+            # Guide context also works (attached on the user turn with a single invariant system message).
             r_guide = self._call('POST', '/api/chat', {
                 'messages': [{'role': 'user', 'content': 'Summarize warnings'}],
                 'context': {'guide': 'hurt'},
             })
             self.assertEqual(r_guide['status'], 200)
             req_msgs = srv.requests[-1][3]['messages']
-            self.assertTrue(any('Someone is hurt or sick' in m['content'] for m in req_msgs if m['role'] == 'system'))
+            self.assertEqual([m['role'] for m in req_msgs], ['system', 'user'])
+            self.assertIn('Someone is hurt or sick', req_msgs[-1]['content'])
 
     def test_pipe_streams_sse_chunks_and_cancels_in_flight_chat(self):
         srv = MockOpenAI(
@@ -695,9 +802,11 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
                 self.assertFalse(assistant.status()['available'])
 
     def test_chat_falls_back_to_omarchy_default_agent_and_cites_prefetched_sources(self):
+        captured_prompt = TMP / 'agy-prompt.txt'
         fake_bin = self._write_script(
             'mock-agy-chat',
             '#!/bin/sh\n'
+            f'printf "%s" "$3" > "{captured_prompt}"\n'
             'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"RUNNING"}}\'\n'
             'echo \'{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"DONE"}}\'\n'
             'echo \'{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"Bring clear water to a rolling boil "}}\'\n'
@@ -706,6 +815,7 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
         )
         events = []
         with mock.patch.dict(os.environ, {
+            'HOME': str(TMP / 'empty-home'),
             'LASTBOOK_LLM_URL': '',
             'LLAMA_BASE_URL': '',
             'LASTBOOK_DEFAULT_AGENT': 'agy',
@@ -720,11 +830,16 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
         self.assertEqual(done['sources'][0]['doc_id'], 'manual')
         self.assertEqual(done['sources'][0]['page'], 2)
         self.assertTrue(any(e['type'] == 'tool' and e['phase'] == 'done' for e in events))
+        # Tier 2 prompt directs the agent to CLI commands without conflicting JSON tool names.
+        prompt_text = captured_prompt.read_text(encoding='utf-8')
+        self.assertNotIn('lookup_place', prompt_text)
+        self.assertIn('search ... --read', prompt_text)
 
     def test_chat_degrades_to_matching_pages_if_default_agent_fails_offline_and_supports_cancel(self):
         fail_bin = self._write_script('mock-agy-offline', '#!/bin/sh\necho "offline: no network" >&2\nexit 1\n')
         events = []
         with mock.patch.dict(os.environ, {
+            'HOME': str(TMP / 'empty-home'),
             'LASTBOOK_LLM_URL': '',
             'LLAMA_BASE_URL': '',
             'LASTBOOK_DEFAULT_AGENT': 'agy',
@@ -751,6 +866,7 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
                 cancel_flag['stop'] = True
 
         with mock.patch.dict(os.environ, {
+            'HOME': str(TMP / 'empty-home'),
             'LASTBOOK_LLM_URL': '',
             'LLAMA_BASE_URL': '',
             'LASTBOOK_DEFAULT_AGENT': 'agy',

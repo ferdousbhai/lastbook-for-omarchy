@@ -1,13 +1,14 @@
 """Source-grounded assistant over a shared local OpenAI-compatible server, with fallback to Omarchy's default agent.
 
 Used by server.py (GET /api/assistant/status, POST /api/chat) and app/cli.py (`lastbook ask`).
-Runs no bundled model and starts no daemon: connects first to a local OpenAI-compatible HTTP server
+Runs no bundled model and starts no daemon of its own: connects first to a local OpenAI-compatible HTTP server
 discovered in order:
   1. explicit --url / request url
   2. LASTBOOK_LLM_URL
   3. LLAMA_BASE_URL
-  4. http://127.0.0.1:9931/v1 (Ghost & Omarchy llama-server default)
-  5. http://127.0.0.1:8080/v1 (upstream llama-server fallback)
+  4. omarchy-local-ai (`~/.local/state/omarchy/agent-local/{status,network}.json`, with `start` + `hold`)
+  5. http://127.0.0.1:9931/v1 (Ghost & Omarchy llama-server default)
+  6. http://127.0.0.1:8080/v1 (upstream llama-server fallback)
 Decision-only servers (whose /v1/models reports output_modalities without text/chat) are skipped.
 If no local model server is running (and no explicit URL/disable override is set), falls back to
 Omarchy's configured default agent (`~/.config/omarchy/defaults/agent`: agy, claude, codex, opencode,
@@ -19,11 +20,13 @@ encyclopedia articles, video transcripts, offline map places, situation guides):
 URLs, or shell commands are accepted from the local model. Opens no socket on import or init().
 """
 import base64
+import contextlib
 import json
 import os
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -36,15 +39,18 @@ import encyclopedia
 
 MAX_ROUNDS = 3
 ROUND_TOKENS = 1800
-PREFETCH_HITS = 8
-PREFETCH_FULL_PAGES = 4
-PAGE_CHARS = 3200
+PREFETCH_HITS = 6
+PREFETCH_FULL_PAGES = 3
+PAGE_CHARS = 2800
 TOOL_PAGE_CHARS = 3500
-ARTICLE_CHARS = 12000
+ARTICLE_CHARS = 10000
 MAX_HISTORY = 12
+DEFAULT_CONTEXT = 32768
 PAGE_IMAGE_WIDTH = 900
 MAX_PAGE_IMAGES = 2
 SPARSE_PAGE_CHARS = 40
+TCP_PROBE_TIMEOUT = 0.15
+HOLD_RELEASE_WAIT = 2.0
 DEFAULT_URLS = ('http://127.0.0.1:9931/v1', 'http://127.0.0.1:8080/v1')
 DISABLED_VALUES = {'none', 'off', 'false', '0', 'disabled'}
 OMARCHY_AGENT_ALIASES = {
@@ -153,8 +159,35 @@ def _has_vision(entry):
     return False
 
 
+def _extract_context_window(entry):
+    """Extract advertised context window tokens from a /v1/models entry, or None."""
+    if not isinstance(entry, dict):
+        return None
+    meta = entry.get('meta') if isinstance(entry.get('meta'), dict) else {}
+    for val in (meta.get('n_ctx'), entry.get('n_ctx'), entry.get('contextWindow'), meta.get('n_ctx_train')):
+        if isinstance(val, int) and val >= 1024:
+            return val
+    return None
+
+
+def _is_port_reachable(base_url, timeout=TCP_PROBE_TIMEOUT):
+    """Fast TCP check before HTTP /models so unreachable local ports fail in <150 ms."""
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _probe_models(base_url, api_key='', timeout=0.6):
-    """Probe GET <base_url>/models. Returns ([(model_id, has_vision), ...], skip_reason)."""
+    """Probe GET <base_url>/models. Returns ([(model_id, has_vision, n_ctx), ...], skip_reason)."""
+    if not _is_port_reachable(base_url, timeout=min(timeout, TCP_PROBE_TIMEOUT)):
+        return [], 'port unreachable'
     req = urllib.request.Request(base_url.rstrip('/') + '/models', headers=_headers(api_key))
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
@@ -173,10 +206,165 @@ def _probe_models(base_url, api_key='', timeout=0.6):
     items = payload.get('data') if isinstance(payload.get('data'), list) and payload.get('data') else payload.get('models')
     if not isinstance(items, list) or not items:
         return [], 'no models reported'
-    chat_models = [(_model_id(e), _has_vision(e)) for e in items if _is_chat_model(e)]
+    chat_models = [(_model_id(e), _has_vision(e), _extract_context_window(e)) for e in items if _is_chat_model(e)]
     if not chat_models:
         return [], 'decision-only model server'
     return chat_models, None
+
+
+def _read_json_file(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_key_file(path):
+    try:
+        val = path.read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+    if not val or val == 'none' or any(ord(ch) < 32 for ch in val):
+        return ''
+    return val
+
+
+def _discover_omarchy_local_ai(home=None):
+    """Discover a configured `omarchy-local-ai` local or paired text model (matching Ghost & Algorave)."""
+    home_dir = Path(home) if home is not None else Path.home()
+    state_dir = home_dir / '.local' / 'state' / 'omarchy' / 'agent-local'
+    config_dir = home_dir / '.config' / 'omarchy' / 'agent-local'
+    pinned_path = home_dir / '.config' / 'omarchy' / 'defaults' / 'local-model'
+    try:
+        pinned = pinned_path.read_text(encoding='utf-8').strip()
+    except OSError:
+        pinned = ''
+    status_data = _read_json_file(state_dir / 'status.json')
+    network_data = _read_json_file(state_dir / 'network.json')
+
+    def resolve_remote(full_recipe):
+        if '/' not in full_recipe or not isinstance(network_data, dict):
+            return None
+        host, recipe = full_recipe.split('/', 1)
+        models = network_data.get('models')
+        entry = models.get(full_recipe) if isinstance(models, dict) else None
+        if not isinstance(entry, dict) or (entry.get('kind') or 'text') != 'text':
+            return None
+        ctx = entry.get('ctx')
+        endpoint = str(entry.get('endpoint') or '').strip()
+        if not isinstance(ctx, int) or ctx < 1024 or not endpoint:
+            return None
+        meta = _read_json_file(config_dir / 'remotes' / f'{host}.json') or {}
+        key = '' if meta.get('keyless') else _read_key_file(config_dir / 'remotes' / f'{host}.key')
+        if not meta.get('keyless') and not key:
+            return None
+        return {
+            'available': True,
+            'url': _normalize_base_url(endpoint),
+            'model': str(entry.get('name') or recipe),
+            'vision': bool(entry.get('vision')),
+            '_model_id': recipe,
+            '_context': ctx,
+            '_api_key': key,
+        }
+
+    def build_local(recipe, entry):
+        if not isinstance(entry, dict):
+            return None
+        if (entry.get('kind') or 'text') != 'text' or entry.get('unit') in ('installing', 'removing'):
+            return None
+        ctx = entry.get('ctx')
+        endpoint = str(entry.get('endpoint') or '').strip()
+        if not isinstance(ctx, int) or ctx < 1024 or not endpoint:
+            return None
+        return {
+            'available': True,
+            'url': _normalize_base_url(endpoint),
+            'model': str(entry.get('name') or recipe),
+            'vision': bool(entry.get('vision')),
+            '_model_id': recipe,
+            '_context': ctx,
+            '_api_key': _read_key_file(config_dir / 'key'),
+            '_recipe': recipe,
+            '_active': entry.get('unit') == 'active',
+        }
+
+    if '/' in pinned:
+        return resolve_remote(pinned)
+
+    if isinstance(status_data, dict) and isinstance(status_data.get('models'), dict):
+        models = status_data['models']
+        if pinned and pinned in models:
+            found = build_local(pinned, models[pinned])
+            if found:
+                return found
+        last = status_data.get('last')
+        if isinstance(last, str) and last in models:
+            found = build_local(last, models[last])
+            if found:
+                return found
+        built = [m for r, e in models.items() if (m := build_local(r, e))]
+        active = next((m for m in built if m['_active']), None)
+        if active:
+            return active
+        if built:
+            return built[0]
+
+    if isinstance(network_data, dict) and isinstance(network_data.get('models'), dict):
+        for full_recipe in network_data['models']:
+            if '/' in full_recipe:
+                found = resolve_remote(full_recipe)
+                if found:
+                    return found
+    return None
+
+
+class _ModelStartError(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def _hold_omarchy_model(info, set_status=None):
+    """Start (if idle) and hold an `omarchy-local-ai` model for the duration of a chat turn."""
+    recipe = info.get('_recipe')
+    if not recipe:
+        yield info
+        return
+    cmd = os.environ.get('LASTBOOK_OMARCHY_LOCAL_AI_CMD', '').strip() or 'omarchy-local-ai'
+    current = dict(info)
+    if not current.get('_active'):
+        if set_status:
+            set_status('thinking')
+        try:
+            out = subprocess.run([cmd, 'start', recipe], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise _ModelStartError(f'Could not start local model {current["model"]}: {e}') from e
+        if out.returncode != 0:
+            lines = [ln.strip() for ln in (out.stderr + '\n' + out.stdout).splitlines() if ln.strip()]
+            why = lines[-1] if lines else 'start failed'
+            raise _ModelStartError(f'Local model {current["model"]} did not start: {why}')
+        refreshed = _discover_omarchy_local_ai()
+        if refreshed and refreshed.get('_recipe') == recipe:
+            current = refreshed
+    hold_proc = None
+    try:
+        hold_proc = subprocess.Popen([cmd, 'hold', recipe], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        hold_proc = None
+    try:
+        yield current
+    finally:
+        if hold_proc is not None:
+            try:
+                if hold_proc.stdin:
+                    hold_proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                hold_proc.wait(timeout=HOLD_RELEASE_WAIT)
+            except subprocess.TimeoutExpired:
+                hold_proc.kill()
+                hold_proc.wait()
 
 
 def _find_agent_binary(name, home):
@@ -253,14 +441,20 @@ def _public_discovery(info):
     return {k: v for k, v in info.items() if not k.startswith('_')}
 
 
-def discover(url=None, model=None, api_key=None, timeout=0.6):
-    """Discover a reachable local OpenAI-compatible chat model server, else Omarchy's default agent.
-
-    Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool, ...} or {'available': False, 'reason': ...}.
-    """
+def _discover_internal(url=None, model=None, api_key=None, timeout=0.6):
+    """Discover a reachable local OpenAI-compatible chat model server, else `omarchy-local-ai`, else Omarchy's default agent."""
     env_lastbook = os.environ.get('LASTBOOK_LLM_URL', '').strip()
+    env_llama = os.environ.get('LLAMA_BASE_URL', '').strip()
     if not url and env_lastbook.lower() in DISABLED_VALUES:
         return {'available': False, 'reason': 'Local assistant discovery is disabled.'}
+
+    # Explicit URL or LASTBOOK_LLM_URL or LLAMA_BASE_URL takes priority; otherwise check `omarchy-local-ai`
+    # before probing raw default ports (:9931, :8080).
+    if not url and not env_lastbook and not env_llama:
+        omarchy_local = _discover_omarchy_local_ai()
+        if omarchy_local:
+            return omarchy_local
+
     candidates = _candidate_urls(url)
     key = _api_key(api_key)
     want_model = (model or os.environ.get('LASTBOOK_LLM_MODEL') or '').strip()
@@ -273,14 +467,24 @@ def discover(url=None, model=None, api_key=None, timeout=0.6):
                 saw_decision_only = True
             last_reason = why
             continue
-        chosen, has_vision = models[0]
+        chosen, has_vision, n_ctx = models[0]
         if want_model:
-            matched = next(((m, v) for m, v in models if m == want_model), None) or next(((m, v) for m, v in models if m.lower() == want_model.lower()), None)
+            matched = next(((m, v, c) for m, v, c in models if m == want_model), None) or next(
+                ((m, v, c) for m, v, c in models if m.lower() == want_model.lower()), None
+            )
             if matched:
-                chosen, has_vision = matched
+                chosen, has_vision, n_ctx = matched
             else:
-                chosen, has_vision = want_model, False
-        return {'available': True, 'url': base, 'model': chosen, 'vision': bool(has_vision)}
+                chosen, has_vision, n_ctx = want_model, False, None
+        return {
+            'available': True,
+            'url': base,
+            'model': chosen,
+            'vision': bool(has_vision),
+            '_model_id': chosen,
+            '_context': n_ctx or DEFAULT_CONTEXT,
+            '_api_key': key,
+        }
 
     if not url and not env_lastbook:
         fallback = _discover_omarchy_default_agent()
@@ -296,8 +500,16 @@ def discover(url=None, model=None, api_key=None, timeout=0.6):
     return {'available': False, 'reason': reason}
 
 
+def discover(url=None, model=None, api_key=None, timeout=0.6):
+    """Discover a reachable local OpenAI-compatible chat model server, else Omarchy's default agent.
+
+    Returns {'available': True, 'url': ..., 'model': ..., 'vision': bool, ...} or {'available': False, 'reason': ...}.
+    """
+    return _public_discovery(_discover_internal(url=url, model=model, api_key=api_key, timeout=timeout))
+
+
 def status(url=None, model=None, api_key=None):
-    return _public_discovery(discover(url=url, model=model, api_key=api_key, timeout=0.5))
+    return discover(url=url, model=model, api_key=api_key, timeout=0.5)
 
 
 def _is_inkling(model_name):
@@ -355,41 +567,29 @@ def _src_block(key, d, body):
 TOOLS = [
     {'type': 'function', 'function': {
         'name': 'search',
-        'description': ('Search the offline survival library (manuals, health guides, saved web pages, video transcripts, '
-                        'encyclopedia articles). Returns passages with citation keys like S3 and ids for `read`. Use plain '
-                        'words; try other wording if results are poor.'),
+        'description': 'Search manuals, saved pages, video transcripts, and encyclopedias. Returns citation keys (S#) and ids for `read`.',
         'parameters': {'type': 'object', 'properties': {
-            'query': {'type': 'string', 'description': 'What to look for, in plain words'},
-            'kind': {'type': 'string', 'enum': ['any', 'manual', 'video', 'encyclopedia'],
-                     'description': 'Limit to manuals/pages, videos or encyclopedia articles'},
+            'query': {'type': 'string', 'description': 'Plain-word search query'},
+            'kind': {'type': 'string', 'enum': ['any', 'manual', 'video', 'encyclopedia']},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 8},
         }, 'required': ['query']},
     }},
     {'type': 'function', 'function': {
         'name': 'read',
-        'description': ('Read a library source by `id`: up to 3 pages of a PDF/HTML document (`pages`), an encyclopedia '
-                        'article (`zim:...`, optionally one `section`), a video transcript (optionally filtered by `query`), '
-                        'or a curated situation guide (`guide:<id>`, e.g. `guide:hurt`). Omit `id` or pass `"guides"` to '
-                        'list all situation guides. Also accepts citation keys like `S2`.'),
+        'description': 'Read a source by id or citation key (S#): PDF/HTML pages, ZIM article (optional `section`), video transcript (optional `query`), or `guide:<id>` (omit `id` to list guides).',
         'parameters': {'type': 'object', 'properties': {
-            'id': {'type': 'string',
-                   'description': 'Document id, zim:... article id, video id, guide:<id>, citation key (S2), or "guides" (omit to list guides)'},
-            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3,
-                      'description': 'PDF page numbers to read (up to 3)'},
-            'section': {'type': 'string',
-                        'description': 'Part of an encyclopedia section heading, such as Treatment'},
-            'query': {'type': 'string',
-                      'description': 'Topic words to find matching moments in a video transcript'},
+            'id': {'type': 'string', 'description': 'doc id, zim:... id, video id, guide:<id>, S#, or "guides"'},
+            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3, 'description': 'PDF page numbers (max 3)'},
+            'section': {'type': 'string', 'description': 'Encyclopedia heading prefix (e.g. Treatment)'},
+            'query': {'type': 'string', 'description': 'Topic words for a video transcript'},
         }},
     }},
     {'type': 'function', 'function': {
         'name': 'lookup_place',
-        'description': ('Find a place (town, named place, or "LAT,LON") in the offline gazetteer, and optionally the nearest '
-                        'help points (hospital, clinic, doctors, pharmacy, fire_station, police, drinking_water, toilet, '
-                        'shelter, supermarket) where an installed offline street map covers it.'),
+        'description': 'Find a place or "LAT,LON" in the offline gazetteer and optionally nearby help points (hospital, clinic, doctors, pharmacy, fire_station, police, drinking_water, toilet, shelter, supermarket).',
         'parameters': {'type': 'object', 'properties': {
             'query': {'type': 'string'},
-            'nearby': {'type': 'string', 'description': 'Comma-separated kinds of help point to list near the place'},
+            'nearby': {'type': 'string', 'description': 'Comma-separated help point kinds'},
         }, 'required': ['query']},
     }},
 ]
@@ -403,23 +603,39 @@ _TOOL_ALIASES = {
 }
 
 
-def _tools_for(vision=False):
+def _has_places_available():
+    """True when an offline gazetteer or street-level .mbtiles region is installed."""
+    if not S:
+        return True
+    placedb = getattr(S, 'WORLD_PLACEDB', None)
+    if placedb and Path(placedb).is_file():
+        return True
+    geo = getattr(S, 'GEO', None)
+    try:
+        if geo and Path(geo).is_dir() and any(Path(geo).glob('*.mbtiles')):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _tools_for(vision=False, include_places=True):
+    base = TOOLS if include_places else [t for t in TOOLS if t['function']['name'] != 'lookup_place']
     if not vision:
-        return TOOLS
+        return base
     out = []
-    for t in TOOLS:
+    for t in base:
         if t['function']['name'] == 'read':
             fn = dict(t['function'])
             fn['description'] = (
                 fn['description']
-                + ' PDF pages without extractable text are rendered as images automatically; set `visual: true` to '
-                'inspect diagrams, tables, or illustrations (up to 2 images per call).'
+                + ' Blank/scanned PDF pages render as images automatically; set `visual: true` for diagrams or tables (max 2).'
             )
             params = dict(fn['parameters'])
             props = dict(params['properties'])
             props['visual'] = {
                 'type': 'boolean',
-                'description': 'Render requested PDF pages as images to inspect diagrams, schematics, or tables (up to 2)',
+                'description': 'Render requested PDF pages as images (max 2)',
             }
             params['properties'] = props
             fn['parameters'] = params
@@ -683,10 +899,21 @@ def run_tool(name, args, sess, vision=False):
 
 
 # ------------------------------------------------------------------ prompt --
-SYSTEM = """You are the assistant inside "Lastbook", an offline app over a library of public manuals, health guides, saved web pages, video transcripts, offline encyclopedias, curated guides, and offline maps. The person may be stressed, without internet or utilities.
+_SYSTEM_RULE_1_PLACES = (
+    '1. Initial search results (with full text for the best pages) are attached to the user message. '
+    'If they answer the question, answer straight away — a quick answer matters to someone in trouble. '
+    'Otherwise call tools (`search`, `read`, `lookup_place`) for other wording, pages, articles, transcripts, guides, or places.'
+)
+_SYSTEM_RULE_1_NO_PLACES = (
+    '1. Relevant context or search results are attached to the user message. '
+    'If they answer the question, answer straight away — a quick answer matters to someone in trouble. '
+    'Otherwise call `search` or `read` for other wording, pages, articles, transcripts, or guides.'
+)
+
+SYSTEM = f"""You are the assistant inside "Lastbook", an offline app over a library of public manuals, health guides, saved web pages, video transcripts, offline encyclopedias, curated guides, and offline maps. The person may be stressed, without internet or utilities.
 
 How to answer:
-1. Initial library search results for the question (with full page text for the best pages, and encyclopedia articles when they match) are given to you. If they answer the question, answer straight away — a quick answer matters to someone in trouble. Otherwise call tools (`search`, `read`, `lookup_place`) to search with other wording, read pages, encyclopedia articles, video transcripts, or situation guides (call `read` with no `id` or `id="guides"` to list guides), or look up a place.
+{_SYSTEM_RULE_1_PLACES}
 2. Every factual sentence or bullet must end with the key of the source it came from, like [S2] or [S1][S4] or [M1]. Use only keys that appear in the provided sources or tool results. Never make up keys, page numbers, quantities, doses or steps.
 3. Start with the direct answer in plain words (short numbered steps if the source gives steps), then the source's warnings and when to get trained help.
 4. If the library does not cover something the person needs, say so under a heading "Not found in the library:" — do not fill gaps from memory.
@@ -704,13 +931,27 @@ SYSTEM_VISION_NOTE = (
 )
 
 
-def _system_prompt(vision=False):
-    if not vision:
-        return SYSTEM
-    return SYSTEM.replace(
-        '9. You cannot see pictures, diagrams or scanned pages without text, or what happens in videos without captions. Say so when it matters.',
-        SYSTEM_VISION_NOTE,
+def _system_prompt(vision=False, include_places=True):
+    prompt = SYSTEM
+    if not include_places:
+        prompt = prompt.replace(_SYSTEM_RULE_1_PLACES, _SYSTEM_RULE_1_NO_PLACES)
+    if vision:
+        prompt = prompt.replace(
+            '9. You cannot see pictures, diagrams or scanned pages without text, or what happens in videos without captions. Say so when it matters.',
+            SYSTEM_VISION_NOTE,
+        )
+    return prompt
+
+
+def _cli_system_prompt(cli_hint):
+    cli_rule_1 = (
+        '1. Prefetched library passages with bracketed keys like [S1] are attached to the latest user message — '
+        'answer straight away if they cover the question, citing those exact keys so links open inside Lastbook. '
+        f'If you need additional pages, guides, or offline map lookups, run `{cli_hint} search ... --read`, '
+        f'`{cli_hint} read DOC_ID --pages ...`, `{cli_hint} guide ID`, or `{cli_hint} place "TOWN" --nearby hospital,clinic`. '
+        'Never open a window (`lastbook open`).'
     )
+    return SYSTEM.replace(_SYSTEM_RULE_1_PLACES, cli_rule_1)
 
 
 def normalize_about(about=None, context=None):
@@ -793,30 +1034,122 @@ def context_for(about, sess):
 
 
 def _prefetch(question, sess):
-    """Auto-prefetched round-1 library search: top 8 hybrid hits + full page text for top 4 PDF pages."""
+    """Auto-prefetched round-1 library search: top 6 hybrid hits + full page text for up to 3 relevant PDF pages."""
     hits = S.hybrid(question[:300], PREFETCH_HITS)
     if not hits:
-        return [], 'An initial library search for the latest question found nothing. Try `search` with other wording or `read` with no `id` (or `id="guides"`) to browse situation guides once; if still nothing, say the library does not cover it.'
+        return [], 'An initial library search for the latest question found nothing. Try `search` with other wording or `read` with no `id` to browse situation guides once; if still nothing, say the library does not cover it.'
     by_id = S.catalog()['by_id']
+    top_score = hits[0].get('score') if isinstance(hits[0].get('score'), (int, float)) else None
     books, wiki = [], []
+    full_pages = 0
     for n, h in enumerate(hits):
         body = h.get('excerpt') or ''
-        if n < PREFETCH_FULL_PAGES and h.get('kind') == 'pdf' and h.get('page'):
+        h_score = h.get('score') if isinstance(h.get('score'), (int, float)) else None
+        score_ok = n == 0 or not top_score or top_score <= 0 or h_score is None or h_score >= top_score * 0.45
+        if full_pages < PREFETCH_FULL_PAGES and score_ok and h.get('kind') == 'pdf' and h.get('page'):
             r = by_id.get(h['doc_id'])
             if r:
-                body = _page_body(S.page_texts(r), h['page'], PAGE_CHARS) or body
+                full = _page_body(S.page_texts(r), h['page'], PAGE_CHARS)
+                if full:
+                    body = full
+                    full_pages += 1
         k = sess.add(h)
         block = _src_block(k, h, body)
         (wiki if h.get('kind') == 'article' else books).append(block)
     if wiki:
         books += ['Encyclopedia articles (community-written — background only; prefer a manual for safety-critical steps when both exist):', *wiki]
-    prompt = ('Initial library search results for the latest question (full page text already included for the best pages — '
-              'answer straight away if these cover it; call tools only if you need other pages, wording, a video, a guide, or a place):\n\n'
+    prompt = ('Initial library search results (full text included for the best pages — '
+              'answer straight away if these cover the question; call tools only if you need more):\n\n'
               + '\n\n'.join(books))
     return hits, prompt
 
 
 # ----------------------------------------------------------- OpenAI client --
+class _ThinkStripper:
+    """Strips inline `<think>...</think>` blocks from streaming text chunks (for non-Inkling reasoning models)."""
+
+    def __init__(self):
+        self._in_think = False
+        self._pending = ''
+        self._trim_leading = False
+
+    def push(self, chunk):
+        self._pending += chunk
+        out = []
+        while True:
+            tag = '</think>' if self._in_think else '<think>'
+            pos = self._pending.find(tag)
+            if pos >= 0:
+                if not self._in_think and pos > 0:
+                    out.append(self._emit(self._pending[:pos]))
+                self._pending = self._pending[pos + len(tag):]
+                self._in_think = not self._in_think
+                if not self._in_think:
+                    self._trim_leading = True
+            else:
+                keep = len(tag) - 1
+                if len(self._pending) > keep:
+                    piece = self._pending[:-keep]
+                    self._pending = self._pending[-keep:]
+                    if not self._in_think:
+                        out.append(self._emit(piece))
+                break
+        return ''.join(out)
+
+    def finish(self):
+        tail, self._pending = self._pending, ''
+        return '' if (self._in_think or not tail) else self._emit(tail)
+
+    def _emit(self, piece):
+        if self._trim_leading:
+            piece = piece.lstrip()
+            if piece:
+                self._trim_leading = False
+        return piece
+
+
+def _history_char_budget(n_ctx, system_chars):
+    ctx = n_ctx if isinstance(n_ctx, int) and n_ctx >= 1024 else DEFAULT_CONTEXT
+    sys_tokens = (system_chars // 3) + 600
+    avail = max(2048, ctx - sys_tokens - ROUND_TOKENS)
+    return avail * 3
+
+
+def _msg_chars(msg):
+    c = msg.get('content')
+    if isinstance(c, str):
+        n = len(c)
+    elif isinstance(c, list):
+        n = sum(len(p.get('text', '')) if p.get('type') == 'text' else 256 for p in c if isinstance(p, dict))
+    else:
+        n = 0
+    if msg.get('tool_calls'):
+        n += len(json.dumps(msg['tool_calls'], ensure_ascii=False))
+    return n
+
+
+def _compact_messages(msgs, n_ctx):
+    """Keep `msgs` within the model's context budget while preserving `msgs[0]` (system) and the newest turn."""
+    if len(msgs) <= 2:
+        return
+    budget = _history_char_budget(n_ctx, _msg_chars(msgs[0]))
+    last_user = max((i for i, m in enumerate(msgs) if m.get('role') == 'user'), default=1)
+
+    # 1. Drop oldest prior conversation messages before the latest user turn first.
+    while last_user > 1 and sum(_msg_chars(m) for m in msgs) > budget:
+        del msgs[1]
+        last_user -= 1
+
+    # 2. If still over budget mid-tool-loop, compact older oversized tool outputs before the newest 2 messages.
+    if sum(_msg_chars(m) for m in msgs) > budget and len(msgs) > last_user + 3:
+        cutoff = len(msgs) - 2
+        for m in msgs[last_user + 1:cutoff]:
+            if m.get('role') == 'tool' and isinstance(m.get('content'), str) and len(m['content']) > 2400:
+                m['content'] = m['content'][:1200] + '\n[…earlier tool output compacted to fit context window]'
+                if sum(_msg_chars(x) for x in msgs) <= budget:
+                    break
+
+
 def _parse_tool_args(raw):
     if isinstance(raw, dict):
         return raw
@@ -855,13 +1188,15 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
 
     try:
         ctype = (resp.headers.get('Content-Type') or '').lower()
+        stripper = _ThinkStripper()
         if 'text/event-stream' not in ctype:
             raw = resp.read(4_000_000).decode('utf-8', 'replace')
             if cancelled():
                 return ('stopped', '', [])
             data = json.loads(raw)
             msg = (data.get('choices') or [{}])[0].get('message') or {}
-            content = msg.get('content') or ''
+            raw_content = msg.get('content') or ''
+            content = stripper.push(raw_content) + stripper.finish()
             if content:
                 wrote(content)
             raw_calls = msg.get('tool_calls') or []
@@ -896,8 +1231,10 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
             delta = choices[0].get('delta') or {}
             piece = delta.get('content')
             if isinstance(piece, str) and piece:
-                content_parts.append(piece)
-                wrote(piece)
+                clean = stripper.push(piece)
+                if clean:
+                    content_parts.append(clean)
+                    wrote(clean)
             for tc in delta.get('tool_calls') or []:
                 idx = tc.get('index', 0)
                 slot = calls_by_idx.setdefault(idx, {'id': '', 'name': '', 'arguments': ''})
@@ -908,6 +1245,10 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
                     slot['name'] += fn['name']
                 if fn.get('arguments'):
                     slot['arguments'] += fn['arguments']
+        tail = stripper.finish()
+        if tail:
+            content_parts.append(tail)
+            wrote(tail)
         calls = []
         for idx in sorted(calls_by_idx):
             slot = calls_by_idx[idx]
@@ -1174,24 +1515,17 @@ def _chat_via_omarchy_agent(agent_info, msgs, sess, emit, cancelled, t0):
     """Tier 2 fallback: run Omarchy's default agent headlessly with prefetched passages + `lastbook` CLI access."""
     cli_hint = _lastbook_cli_hint()
     sections = [
-        SYSTEM,
-        (
-            'No local model server is running, so you are answering on behalf of Lastbook as the user\'s '
-            'default Omarchy agent. Prefer the prefetched library passages below and cite them with their '
-            'exact bracketed keys like [S1], [S2], or [M1] so citations link directly inside Lastbook. '
-            f'If you need additional pages, guides, or offline map lookups from the library, run `{cli_hint} search ... --read`, '
-            f'`{cli_hint} read DOC_ID --pages ...`, `{cli_hint} guide ID`, or `{cli_hint} place "TOWN" --nearby hospital,clinic`. '
-            'Never open a window (`lastbook open`) and never invent pages, doses, or quantities.'
-        ),
+        _cli_system_prompt(cli_hint),
+        'No local model server is running, so you are answering on behalf of Lastbook as the user\'s default Omarchy agent.',
     ]
     for m in msgs[1:]:
         role = m.get('role')
         content = m.get('content')
+        if isinstance(content, list):
+            content = '\n'.join(p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text')
         if not isinstance(content, str) or not content.strip():
             continue
-        if role == 'system':
-            sections.append(content)
-        elif role == 'user':
+        if role == 'user':
             sections.append(f'User: {content}')
         elif role == 'assistant':
             sections.append(f'Assistant: {content}')
@@ -1341,20 +1675,32 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
     sess = Session()
     about_str = normalize_about(about=about, context=context)
 
-    msgs = [{'role': 'system', 'content': SYSTEM}]
+    include_places = (not about_str) and _has_places_available()
+    msgs = [{'role': 'system', 'content': _system_prompt(vision=False, include_places=include_places)}]
+
+    turn_context = []
     ctx = context_for(about_str, sess)
     if ctx:
-        msgs.append({'role': 'system', 'content': ctx})
+        turn_context.append(ctx)
 
     cleaned = [m for m in (messages or []) if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str)]
     question = next((m['content'] for m in reversed(cleaned) if m['role'] == 'user'), '').strip()
     if question and not about_str:
         emit({'type': 'status', 'status': 'searching'})
         hits, prefetch_text = _prefetch(question, sess)
-        msgs.append({'role': 'system', 'content': prefetch_text})
+        turn_context.append(prefetch_text)
         emit({'type': 'status', 'status': 'found', 'count': len(hits)})
+    # Keep a single invariant system message at index 0 and all prior turns untouched so
+    # local servers (llama-server) keep a warm KV prefix cache across multi-turn chats.
     for m in cleaned[-MAX_HISTORY:]:
         msgs.append({'role': m['role'], 'content': m['content'][:6000]})
+    if turn_context:
+        prefix = '\n\n'.join(turn_context)
+        last_user_idx = max((i for i, m in enumerate(msgs) if m.get('role') == 'user'), default=None)
+        if last_user_idx is not None:
+            msgs[last_user_idx]['content'] = f"{prefix}\n\nQuestion: {msgs[last_user_idx]['content']}"
+        else:
+            msgs.append({'role': 'user', 'content': prefix})
     if sess.sources:
         emit({'type': 'sources', 'sources': list(sess.sources.values())})
 
@@ -1362,7 +1708,7 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         emit({'type': 'status', 'status': 'stopped'})
         return
 
-    found_srv = discover(url=url, model=model, api_key=api_key, timeout=1.5)
+    found_srv = _discover_internal(url=url, model=model, api_key=api_key, timeout=1.5)
     if not found_srv.get('available'):
         emit({'type': 'error', 'error': 'model_unavailable', 'text': found_srv.get('reason') or 'No local model server is available.',
               'sources': list(sess.sources.values())})
@@ -1371,22 +1717,6 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         _chat_via_omarchy_agent(found_srv, msgs, sess, emit, cancelled, t0)
         return
 
-    base_url = found_srv['url']
-    chosen_model = found_srv['model']
-    has_vision = bool(found_srv.get('vision'))
-    if has_vision:
-        msgs[0]['content'] = _system_prompt(vision=True)
-        img_part = _context_page_image(about_str)
-        if img_part:
-            for idx in range(len(msgs) - 1, -1, -1):
-                if msgs[idx].get('role') == 'user' and isinstance(msgs[idx].get('content'), str):
-                    msgs[idx] = {'role': 'user', 'content': [{'type': 'text', 'text': msgs[idx]['content']}, img_part]}
-                    break
-    key = _api_key(api_key)
-    req_state = {'use_reasoning_effort': _is_inkling(chosen_model), 'use_tools': True, 'use_vision': has_vision}
-
-    answer = ''
-    tool_log = []
     cur_status = [None]
 
     def set_status(st):
@@ -1398,59 +1728,84 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         set_status('writing')
         emit({'type': 'delta', 'text': piece})
 
-    for rnd in range(MAX_ROUNDS + 1):
-        last = rnd == MAX_ROUNDS
-        if last:
-            msgs.append({'role': 'system', 'content': 'Stop calling tools now. Write the final answer using only the sources already retrieved, with their keys. If they are not enough, say what is missing under "Not found in the library:".'})
-        set_status('thinking' if rnd == 0 else 'reading')
-        outcome = _round_request(base_url, key, chosen_model, msgs, None if last else _tools_for(req_state['use_vision']), req_state, cancelled, wrote)
-        if outcome[0] == 'stopped':
-            emit({'type': 'status', 'status': 'stopped'})
-            return
-        if outcome[0] == 'http_error':
-            emit({'type': 'error', 'error': 'model_unavailable', 'text': f'Local model server returned HTTP {outcome[1]}: {outcome[2][:200]}',
-                  'sources': list(sess.sources.values())})
-            return
-        if outcome[0] == 'error':
-            emit({'type': 'error', 'error': 'model_unavailable', 'text': outcome[1], 'sources': list(sess.sources.values())})
-            return
+    try:
+        with _hold_omarchy_model(found_srv, set_status=set_status) as active_srv:
+            base_url = active_srv['url']
+            chosen_model = active_srv['model']
+            wire_model = active_srv.get('_model_id') or chosen_model
+            n_ctx = active_srv.get('_context') or DEFAULT_CONTEXT
+            has_vision = bool(active_srv.get('vision'))
+            if has_vision:
+                msgs[0]['content'] = _system_prompt(vision=True, include_places=include_places)
+                img_part = _context_page_image(about_str)
+                if img_part:
+                    for idx in range(len(msgs) - 1, -1, -1):
+                        if msgs[idx].get('role') == 'user' and isinstance(msgs[idx].get('content'), str):
+                            msgs[idx] = {'role': 'user', 'content': [{'type': 'text', 'text': msgs[idx]['content']}, img_part]}
+                            break
+            key = active_srv.get('_api_key') or _api_key(api_key)
+            req_state = {'use_reasoning_effort': _is_inkling(wire_model) or _is_inkling(chosen_model), 'use_tools': True, 'use_vision': has_vision}
 
-        _, content, calls = outcome
-        if not calls:
-            answer = content.strip()
-            if answer or last:
-                break
-            msgs.append({'role': 'system', 'content': 'Your reply was empty. Answer the question now using the provided sources.'})
-            continue
+            answer = ''
+            tool_log = []
 
-        msgs.append({
-            'role': 'assistant',
-            'content': content or '',
-            'tool_calls': [
-                {'id': c['id'], 'type': 'function', 'function': {'name': c['name'], 'arguments': json.dumps(c['args'], ensure_ascii=False)}}
-                for c in calls
-            ],
-        })
-        for c in calls:
-            if cancelled():
-                emit({'type': 'status', 'status': 'stopped'})
+            for rnd in range(MAX_ROUNDS + 1):
+                last = rnd == MAX_ROUNDS
+                if last:
+                    msgs.append({'role': 'user', 'content': '[Stop calling tools now. Write the final answer using only the sources already retrieved, with their keys. If they are not enough, say what is missing under "Not found in the library:".]'})
+                _compact_messages(msgs, n_ctx)
+                set_status('thinking' if rnd == 0 else 'reading')
+                tools = None if last else _tools_for(req_state['use_vision'], include_places=include_places)
+                outcome = _round_request(base_url, key, wire_model, msgs, tools, req_state, cancelled, wrote)
+                if outcome[0] == 'stopped':
+                    emit({'type': 'status', 'status': 'stopped'})
+                    return
+                if outcome[0] == 'http_error':
+                    emit({'type': 'error', 'error': 'model_unavailable', 'text': f'Local model server returned HTTP {outcome[1]}: {outcome[2][:200]}',
+                          'sources': list(sess.sources.values())})
+                    return
+                if outcome[0] == 'error':
+                    emit({'type': 'error', 'error': 'model_unavailable', 'text': outcome[1], 'sources': list(sess.sources.values())})
+                    return
+
+                _, content, calls = outcome
+                if not calls:
+                    answer = content.strip()
+                    if answer or last:
+                        break
+                    msgs.append({'role': 'user', 'content': '[Your reply was empty. Answer the question now using the provided sources.]'})
+                    continue
+
+                msgs.append({
+                    'role': 'assistant',
+                    'content': content or '',
+                    'tool_calls': [
+                        {'id': c['id'], 'type': 'function', 'function': {'name': c['name'], 'arguments': json.dumps(c['args'], ensure_ascii=False)}}
+                        for c in calls
+                    ],
+                })
+                for c in calls:
+                    if cancelled():
+                        emit({'type': 'status', 'status': 'stopped'})
+                        return
+                    set_status('searching')
+                    emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'start'})
+                    try:
+                        result, summary = run_tool(c['name'], c['args'], sess, vision=req_state['use_vision'])
+                    except Exception as e:
+                        result, summary = f'Tool failed: {type(e).__name__}', {'error': type(e).__name__}
+                    tool_log.append({'name': c['name'], 'args': c['args'], 'summary': summary})
+                    emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'done', 'summary': summary})
+                    msgs.append({'role': 'tool', 'tool_call_id': c['id'], 'content': result})
+                emit({'type': 'sources', 'sources': list(sess.sources.values())})
+                if content:
+                    emit({'type': 'delta', 'text': '', 'reset': True})
+
+            if not answer:
+                emit({'type': 'error', 'error': 'empty', 'text': 'The model did not produce an answer. The passages it found are listed below.',
+                      'sources': list(sess.sources.values())})
                 return
-            set_status('searching')
-            emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'start'})
-            try:
-                result, summary = run_tool(c['name'], c['args'], sess, vision=req_state['use_vision'])
-            except Exception as e:
-                result, summary = f'Tool failed: {type(e).__name__}', {'error': type(e).__name__}
-            tool_log.append({'name': c['name'], 'args': c['args'], 'summary': summary})
-            emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'done', 'summary': summary})
-            msgs.append({'role': 'tool', 'tool_call_id': c['id'], 'content': result})
-        emit({'type': 'sources', 'sources': list(sess.sources.values())})
-        if content:
-            emit({'type': 'delta', 'text': '', 'reset': True})
 
-    if not answer:
-        emit({'type': 'error', 'error': 'empty', 'text': 'The model did not produce an answer. The passages it found are listed below.',
-              'sources': list(sess.sources.values())})
-        return
-
-    _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit)
+            _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit)
+    except _ModelStartError as e:
+        emit({'type': 'error', 'error': 'model_unavailable', 'text': str(e), 'sources': list(sess.sources.values())})
