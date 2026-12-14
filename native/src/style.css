@@ -1,7 +1,7 @@
 /* Lastbook's own rules, layered over omui's stylesheet (window, header bar, buttons, fields, lists, sidebar, result
    rows, scrollbars, text kinds). Colours are omui's @om_* tokens, tinted with alpha(); the only fixed colours are
-   paper (white, as the pages were printed for, in every theme) and the video player's black, with a shadow under the
-   page. Corners are Hyprland's rounding, through omui's --om-radius variables; only a radio's circle keeps its own.
+   paper (white, as the pages were printed for, in every theme) and the video player's black. Corners are Hyprland's
+   rounding, through omui's --om-radius variables; only a radio's circle keeps its own.
    What is on one side only (a border, an indent, a gap) is mirrored for the languages that read right to left. */
 
 /* ------------------------------------------------------------------------------------------- header and sidebar -- */
@@ -10,156 +10,169 @@ button.sidebar-toggle { color: @om_accent; }
 /* "Works offline" and the way in to About, where omui's footer is one button. */
 box.sidebar-footer {
   color: @om_dim_text;
-  font-size: 0.88em;
-  padding: 3px 5px;
+  font-size: 0.84em;
+  padding: 4px 5px;
 }
+
+.sidebar-row { padding: 7px 8px; }
 
 .sidebar-heading {
   color: @om_dim_text;
-  font-size: 0.85em;
-  font-weight: 650;
-  padding: 10px 8px 4px 8px;
+  font-size: 0.76em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  padding: 12px 10px 4px 10px;
+  text-transform: uppercase;
 }
 
 /* ------------------------------------------------------------------------------------------------- result rows -- */
-.trust { color: @om_accent; font-size: 0.88em; }
+.trust { color: @om_accent; font-size: 0.84em; }
 
 .thumb {
-  background: #ffffff;
-  border: 1px solid alpha(@om_border, 0.6);
+  background: white;
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: var(--om-radius-small);
 }
 
 /* ---------------------------------------------------------------------------------------------------- reader -- */
 .reader-bar {
-  background: @om_surface;
-  border-bottom: 1px solid alpha(@om_border, 0.6);
-  padding: 4px 10px;
+  background: @om_panel;
+  border-bottom: 1px solid alpha(@om_text, 0.07);
+  padding: 6px 12px;
 }
-.reader-canvas { background: @om_bg; }
+.reader-canvas { background: @om_canvas; }
 .paper {
-  background: #ffffff;
-  box-shadow: 0 2px 10px alpha(black, 0.35);
+  background: white;
+  box-shadow: 0 6px 24px alpha(@om_shadow, 0.85);
 }
-entry.page-entry { min-width: 48px; min-height: 24px; padding: 0 6px; }
+entry.page-entry { min-width: 48px; min-height: 26px; padding: 0 6px; }
 
 /* --------------------------------------------------------------------------------------------------------- chat -- */
 .chat-history {
-  background: @om_surface;
-  border-right: 1px solid alpha(@om_border, 0.5);
-  padding: 5px;
+  background: @om_panel;
+  border-right: 1px solid alpha(@om_text, 0.07);
+  padding: 8px 6px;
 }
 .chat-history:dir(rtl) {
   border-right: none;
-  border-left: 1px solid alpha(@om_border, 0.5);
+  border-left: 1px solid alpha(@om_text, 0.07);
 }
 .question {
-  background: alpha(@om_accent, 0.14);
-  border: 1px solid alpha(@om_accent, 0.35);
+  background: alpha(@om_text, 0.075);
+  border: none;
   border-radius: var(--om-radius);
-  padding: 8px 12px;
+  padding: 10px 14px;
 }
-.answer { padding: 2px 0; }
-.step { color: @om_dim_text; font-size: 0.9em; }
+.answer { padding: 4px 0; }
+.step { color: @om_dim_text; font-size: 0.86em; }
 .step:first-child { margin-top: 2px; }
 
-.md-p, .md-li, .md-marker { line-height: 1.35; }
-.md-h { font-weight: 700; font-size: 1.08em; margin-top: 6px; }
-.md-marker { color: @om_accent; font-weight: 650; }
+.md-p, .md-li, .md-marker { line-height: 1.5; }
+.md-h { font-weight: 600; font-size: 1.08em; margin-top: 8px; }
+.md-marker { color: @om_accent; font-weight: 600; }
 .md-quote {
-  border-left: 3px solid alpha(@om_accent, 0.5);
-  padding-left: 10px;
+  border-left: 2px solid alpha(@om_accent, 0.55);
+  padding-left: 12px;
   color: @om_dim_text;
 }
 .md-quote:dir(rtl) {
   border-left: none;
-  border-right: 3px solid alpha(@om_accent, 0.5);
+  border-right: 2px solid alpha(@om_accent, 0.55);
   padding-left: 0;
-  padding-right: 10px;
+  padding-right: 12px;
 }
 .md-code {
-  background: alpha(@om_text, 0.05);
-  border: 1px solid alpha(@om_border, 0.5);
+  background: @om_raised;
+  border: 1px solid alpha(@om_text, 0.07);
   border-radius: var(--om-radius-small);
-  padding: 8px 10px;
+  padding: 10px 12px;
 }
 .md-table {
-  background: alpha(@om_text, 0.03);
-  border: 1px solid alpha(@om_border, 0.45);
+  background: @om_raised;
+  border: 1px solid alpha(@om_text, 0.07);
   border-radius: var(--om-radius-small);
-  padding: 8px 10px;
+  padding: 10px 12px;
 }
 .md-th { color: @om_accent; }
 
-.source-card { padding: 8px 10px; }
+.source-card { padding: 10px 12px; }
 
 .composer-bar {
-  background: @om_surface;
-  border-top: 1px solid alpha(@om_border, 0.6);
-  padding: 10px 24px 8px 24px;
+  background: @om_panel;
+  border-top: 1px solid alpha(@om_text, 0.07);
+  padding: 12px 24px 10px 24px;
 }
 .composer-frame {
-  background: alpha(@om_text, 0.04);
-  border: 1px solid alpha(@om_border, 0.6);
+  background: @om_raised;
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: var(--om-radius);
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
 }
-.composer-frame:focus-within { border-color: @om_accent; }
+.composer-frame:focus-within {
+  border-color: alpha(@om_accent, 0.65);
+  box-shadow: 0 0 0 3px alpha(@om_accent, 0.14);
+}
 .about-bar {
-  background: alpha(@om_accent, 0.10);
+  background: alpha(@om_text, 0.055);
   border-radius: var(--om-radius-small);
-  padding: 2px 4px 2px 10px;
+  padding: 4px 6px 4px 12px;
 }
 .about-bar image { color: @om_accent; }
 
 /* ------------------------------------------------------------------------------------------------------- guides -- */
-.guide-card { min-height: 64px; }
+.guide-card { min-height: 76px; }
 /* Tab and the arrows stop on a grid's cell, never on the card inside it, so the cell's focus is drawn on its card,
    where the eye is: omui's focus outline, following the card's corners, and on a result card the tint a result row
    has under the keyboard. */
 flowboxchild { padding: 0; background: transparent; }
 flowboxchild:focus:focus-visible { outline: none; }
-flowboxchild:focus:focus-visible > * { outline: 2px solid @om_accent; outline-offset: -2px; }
-flowboxchild:focus:focus-visible > .result { background: alpha(@om_accent, 0.12); border-color: alpha(@om_accent, 0.6); }
+flowboxchild:focus:focus-visible > * { outline: 2px solid alpha(@om_accent, 0.72); outline-offset: -2px; }
+flowboxchild:focus:focus-visible > .result {
+  background: mix(@om_raised, @om_text, 0.045);
+  border-color: alpha(@om_accent, 0.55);
+}
 
 expander-widget.choice > box > title {
-  border: 1px solid alpha(@om_border, 0.35);
+  background: @om_raised;
+  border: 1px solid alpha(@om_text, 0.08);
   border-radius: var(--om-radius);
-  padding: 8px 10px;
-  transition: background-color 160ms ease-out;
+  padding: 10px 12px;
+  transition: background-color 150ms ease-out;
 }
-expander-widget.choice > box > title:hover { background: alpha(@om_text, 0.04); }
+expander-widget.choice > box > title:hover { background: mix(@om_raised, @om_text, 0.03); }
 expander-widget.choice > box > title > expander { color: @om_accent; }
 expander-widget.choice > box > box { padding-left: 12px; }
 expander-widget.choice:dir(rtl) > box > box { padding-left: 0; padding-right: 12px; }
 
 .limits {
-  background: alpha(@om_danger, 0.08);
-  border: 1px solid alpha(@om_danger, 0.35);
+  background: alpha(@om_danger, 0.07);
+  border: 1px solid alpha(@om_danger, 0.22);
   border-radius: var(--om-radius);
-  padding: 10px 12px;
+  padding: 12px 14px;
 }
 
 /* ------------------------------------------------------------------------------------------------------- videos -- */
-.video-card { padding: 4px; border-radius: var(--om-radius); transition: background-color 160ms ease-out; }
+.video-card { padding: 6px; border-radius: var(--om-radius); transition: background-color 150ms ease-out; }
 .video-card:hover { background: alpha(@om_text, 0.05); }
-.video-thumb { border-radius: var(--om-radius-inner); background: @om_surface; }
+.video-thumb { border-radius: var(--om-radius-inner); background: @om_raised; }
 .player { background: black; border-radius: var(--om-radius); }
 .transcript {
-  background: @om_surface;
-  border-left: 1px solid alpha(@om_border, 0.6);
+  background: @om_panel;
+  border-left: 1px solid alpha(@om_text, 0.07);
 }
-.transcript:dir(rtl) { border-left: none; border-right: 1px solid alpha(@om_border, 0.6); }
+.transcript:dir(rtl) { border-left: none; border-right: 1px solid alpha(@om_text, 0.07); }
 .cues { padding: 0 6px 6px 6px; }
 .cues > row { padding: 6px 8px; }
-.cue-time { color: @om_accent; font-size: 0.85em; min-width: 44px; }
+.cue-time { color: @om_accent; font-size: 0.84em; min-width: 44px; }
 
 /* -------------------------------------------------------------------------------------------------------- setup -- */
 checkbutton.choice-row {
-  border: 1px solid alpha(@om_border, 0.35);
+  background: @om_raised;
+  border: 1px solid alpha(@om_text, 0.08);
   border-radius: var(--om-radius);
-  padding: 8px 10px;
+  padding: 10px 12px;
 }
-checkbutton.choice-row:checked { background: alpha(@om_accent, 0.10); border-color: alpha(@om_accent, 0.5); }
+checkbutton.choice-row:checked { background: alpha(@om_accent, 0.09); border-color: alpha(@om_accent, 0.45); }
 checkbutton.choice-row > check, checkbutton.choice-row > radio { border-radius: 50%; margin-right: 10px; }
 checkbutton.choice-row:dir(rtl) > check, checkbutton.choice-row:dir(rtl) > radio { margin-right: 0; margin-left: 10px; }
 /* The region list of a map download, and its search field. */
@@ -168,28 +181,30 @@ popover entry { margin: 2px 2px 6px; }
 
 /* ---------------------------------------------------------------------------------------------------------- map -- */
 .map-bar {
-  background: alpha(@om_surface, 0.94);
-  border: 1px solid alpha(@om_border, 0.6);
+  background: alpha(@om_elevated, 0.95);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: var(--om-radius);
+  box-shadow: 0 12px 32px alpha(@om_shadow, 0.75);
   padding: 4px;
 }
-.map-bar entry { background: transparent; border: none; }
+.map-bar entry { background: transparent; border: none; box-shadow: none; }
 /* Without a border, omui's focus colour has nothing to show on. */
-.map-bar entry:focus-within { outline: 2px solid @om_accent; outline-offset: -2px; }
+.map-bar entry:focus-within { outline: 2px solid alpha(@om_accent, 0.72); outline-offset: -2px; }
 .map-status {
-  background: alpha(@om_surface, 0.85);
+  background: alpha(@om_elevated, 0.88);
   border-radius: var(--om-radius-small);
   color: @om_dim_text;
-  font-size: 0.85em;
-  padding: 1px 6px;
+  font-size: 0.82em;
+  padding: 2px 8px;
 }
 .map-results > row { padding: 2px 8px; }
 /* The nearest help, over the map as its bar is. */
 .map-panel {
-  background: alpha(@om_surface, 0.96);
-  border: 1px solid alpha(@om_border, 0.6);
+  background: alpha(@om_elevated, 0.96);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: var(--om-radius);
-  padding: 8px;
+  box-shadow: 0 12px 32px alpha(@om_shadow, 0.75);
+  padding: 10px;
 }
 .map-panel scrolledwindow, .map-panel list { background: transparent; }
 .sidebar-footer button { color: @om_dim_text; padding: 2px 8px; min-height: 0; }
