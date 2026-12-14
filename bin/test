@@ -114,7 +114,7 @@ run_engine() {
   local jobs=${LASTBOOK_ENGINE_JOBS:-$cpus}
   if (( window && engine )) && [[ -z ${LASTBOOK_ENGINE_JOBS:-} ]]; then
     local qa_jobs=$(( (cpus + 1) / 2 ))
-    jobs=$(( cpus - qa_jobs + 1 ))
+    jobs=$(( cpus - qa_jobs ))
   fi
   (( jobs >= 1 )) || jobs=1
   local -a pids=()

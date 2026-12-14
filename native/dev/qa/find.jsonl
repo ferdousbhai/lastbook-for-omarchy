@@ -87,6 +87,7 @@
 {"do":"key","keys":"Escape"}
 {"do":"wait","role":"search-box","name":"Find in this page","visible":false}
 {"do":"key","keys":"<Control>c"}
+{"do":"key","keys":"<Control>c"}
 {"do":"click","role":"button","name":"Find in this page (Ctrl+F)"}
 {"do":"wait","role":"search-box","name":"Find in this page","focused":true}
 {"do":"key","keys":"<Control>v"}
@@ -105,7 +106,9 @@
 # WebKit's own keys: Ctrl+A selects the page, Ctrl+C copies it, and the find field takes it with Ctrl+V.
 {"do":"key","keys":"<Control>a"}
 {"do":"key","keys":"<Control>c"}
+{"do":"key","keys":"<Control>c"}
 {"do":"click","role":"button","name":"Find in this page (Ctrl+F)"}
+{"do":"wait","role":"search-box","name":"Find in this page","focused":true}
 {"do":"key","keys":"<Control>v"}
 {"do":"wait","role":"search-box","name":"Find in this page","text":"Rope\n\nA saved page about rope."}
 {"do":"quit"}
