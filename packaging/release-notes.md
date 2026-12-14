@@ -1,8 +1,8 @@
-Lastbook for Omarchy v1.5.6 hardens the package installer and makes coding-agent skill registration opt-in.
+Lastbook for Omarchy v1.5.7 adds the built-in assistant with PDF vision, default Omarchy agent fallback, and a tonal UI refresh.
 
-- Release-bound initial package installation: `install.sh` now fetches the signing key and initial package from `v1.5.6` before switching `/etc/pacman.d/lastbook-for-omarchy*.conf` to signed latest releases for ongoing `omarchy update` (pass `--pin-release` to stay on `v1.5.6`), using the unified atomic `add_signed_repo` implementation shared across the Omarchy app suite.
-- Single-step checked install command: root downloads `install.sh` directly to its own `mktemp` file, verifies its SHA-256, and executes that same file.
-- Opt-in coding-agent skill registration: `install.sh` and first launch no longer write `~/.agents/skills/lastbook` by default. Pass `--with-skill` to `install.sh` or run `lastbook skill install`; already-installed Lastbook skills still refresh automatically when Lastbook updates.
+- Built-in assistant: answers questions over your local library using a local OpenAI-compatible server with three tools (`search`, `read`, `lookup_place`) and PDF page vision (`read_pages` and Ask about this page).
+- Default Omarchy agent fallback: when no local model server is running, Lastbook falls back to your default Omarchy agent cleanly.
+- UI polish on upgraded `omui`: tonal surfaces, flush 1px pane hairlines, calmer sidebar and toolbar rhythm, and cleaner assistant and reader typography.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
