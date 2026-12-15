@@ -522,7 +522,16 @@ impl App {
     /// Beside the screen in a window with room for both, in its place in a narrower one.
     fn toggle_sidebar(&self) {
         let show = !self.split.shows_sidebar();
-        if !self.split.is_collapsed() {
+        // Split updates `is_collapsed()` on the next frame after an allocation; check the
+        // allocated width too so Ctrl+B right after widening still updates `sidebar_beside`
+        // and isn't undone when the deferred collapse callback fires.
+        let width = self.split.widget.width();
+        let narrow = if width > 0 {
+            width < SIDEBAR_BESIDE_FROM
+        } else {
+            self.split.is_collapsed()
+        };
+        if !narrow {
             self.sidebar_beside.set(show);
         }
         self.split.set_show_sidebar(show);
