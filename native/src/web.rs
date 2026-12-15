@@ -19,7 +19,7 @@ use std::{
     time::SystemTime,
 };
 
-use gtk::{gio, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use omui::{Theme, Tokens};
 use serde_json::Value;
 use webkit6::prelude::*;
@@ -211,6 +211,28 @@ impl WebPage {
         }
         view.set_vexpand(true);
         view.set_hexpand(true);
+        // JavaScript is disabled, so Ctrl+A / Ctrl+C never belong to page scripts. Dispatching WebKit's editing
+        // commands directly avoids WebKit's async DidNotHandleKeyEvent round-trip, which drops Copy if focus leaves
+        // the WebView (e.g. pressing Ctrl+C then Ctrl+F) before the web process replies.
+        let web_keys = gtk::EventControllerKey::new();
+        web_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let view_for_keys = view.clone();
+        web_keys.connect_key_pressed(move |_, key, _, mods| {
+            let masked = mods & gtk::accelerator_get_default_mod_mask();
+            if masked == gdk::ModifierType::CONTROL_MASK {
+                let cmd = match key {
+                    gdk::Key::a | gdk::Key::A => Some("SelectAll"),
+                    gdk::Key::c | gdk::Key::C => Some("Copy"),
+                    _ => None,
+                };
+                if let Some(cmd) = cmd {
+                    view_for_keys.execute_editing_command(cmd);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        view.add_controller(web_keys);
         let store_dir = glib::user_cache_dir().join("Lastbook").join("content-filters");
         let store = webkit6::UserContentFilterStore::new(&store_dir.to_string_lossy());
         // No page loads before the filter that blocks the network is in place, and none at all if it cannot be.
