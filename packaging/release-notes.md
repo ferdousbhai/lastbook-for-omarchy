@@ -1,15 +1,16 @@
-Lastbook for Omarchy v1.5.9 adds an Auto/Local/Cloud assistant backend switcher, replaces the Encyclopedias hub with grouped sidebar entries, and polishes library setup and page find/focus behavior.
+Lastbook for Omarchy v1.5.10 hardens coding-agent skill refreshes and fixes a narrow-to-wide sidebar toggle race.
 
-- Assistant backend switcher: choose Auto, Local AI, or your default Omarchy cloud agent (`omarchy default agent`) directly from the chat panel or CLI.
-- Grouped Encyclopedias sidebar and smoother setup: lists installed encyclopedias directly as grouped sidebar entries instead of a separate hub page, pre-selects the installed library pack in setup, and trims redundant setup chrome.
-- Find and focus fixes: re-runs active page find once WebKit finishes loading, keeps idle search focus from stealing focus while typing, and eliminates a WebKit copy race in QA.
+- Required an explicit `.opted-in-by-lastbook` consent marker written only by `lastbook skill install` (or `install.sh --with-skill`) before upgrades refresh `SKILL.md`, leaving pre-1.5.6 copies untouched until opted in.
+- Refused symlinks and non-regular files at `~/.agents/skills/lastbook`, `SKILL.md`, and marker files during skill install, refresh, and uninstall.
+- Fixed `toggle_sidebar` immediately after a narrow-to-wide resize so the sidebar does not collapse back on the next frame.
+- Updated pinned installer `RELEASE_TAG` to `v1.5.10`.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.6/install.sh &&
-  echo "25abaf38189fc7a5261a76923664df0c35e5d5a2734d5384c4c69be8fd4c57b9  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.10/install.sh &&
+  echo "bd63308dc4f7cc1cb9697a303014a2af61789424ca078a2f9a088a9f9c7e985a  $f" | sha256sum -c && bash "$f"'
 ```
 
 Installed copies update through `omarchy update`.

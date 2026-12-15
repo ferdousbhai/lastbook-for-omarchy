@@ -40,6 +40,25 @@ const SKILL: &str = include_str!("../../skills/lastbook/SKILL.md");
 /// Beside the skill, saying whose it is, as other tools' skills do: what syncs a person's own skills between their
 /// computers leaves a marked folder to the Lastbook installed on each.
 const SKILL_MARKER: &str = ".managed-by-lastbook";
+/// Distinct from `.managed-by-lastbook`, which pre-1.5.6 releases installed automatically.
+/// Upgrade refreshes require this explicit opt-in marker written only by `lastbook skill install`.
+const SKILL_OPT_IN_MARKER: &str = ".opted-in-by-lastbook";
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn ensure_regular_or_missing(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => Err(io::Error::other(format!("{} exists and is not a regular file", path.display()))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Start {
@@ -122,12 +141,30 @@ fn skill_links(home: &Path) -> [PathBuf; 2] {
 fn install_skill(home: &Path) -> io::Result<serde_json::Value> {
     let shared = home.join(".agents/skills/lastbook");
     // A skill of that name that Lastbook did not put there is the person's own (or another tool's): it stays.
-    if shared.join("SKILL.md").exists() && !shared.join(SKILL_MARKER).is_file() {
-        return Err(io::Error::other(format!("{} is there already and is not Lastbook's; move it away first", shared.display())));
+    match fs::symlink_metadata(&shared) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&shared)?,
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_dir() => {
+            return Err(io::Error::other(format!("{} exists and is not a directory; move it away first", shared.display())));
+        }
+        Ok(_) => {
+            if !is_regular_file(&shared.join(SKILL_MARKER)) && fs::read_dir(&shared)?.next().is_some() {
+                return Err(io::Error::other(format!("{} is there already and is not Lastbook's; move it away first", shared.display())));
+            }
+        }
     }
-    fs::create_dir_all(&shared)?;
-    crate::engine::write_atomic(&shared.join("SKILL.md"), SKILL.as_bytes())?;
-    crate::engine::write_atomic(&shared.join(SKILL_MARKER), b"")?;
+    let skill_path = shared.join("SKILL.md");
+    let marker_path = shared.join(SKILL_MARKER);
+    let opt_in_path = shared.join(SKILL_OPT_IN_MARKER);
+    ensure_regular_or_missing(&skill_path)?;
+    ensure_regular_or_missing(&marker_path)?;
+    ensure_regular_or_missing(&opt_in_path)?;
+    crate::engine::write_atomic(&skill_path, SKILL.as_bytes())?;
+    crate::engine::write_atomic(&marker_path, b"")?;
+    crate::engine::write_atomic(
+        &opt_in_path,
+        b"Explicit opt-in recorded by `lastbook skill install`. Upgrades may refresh SKILL.md.\n",
+    )?;
     let mut links = Vec::new();
     for entry in skill_links(home) {
         if entry.symlink_metadata().is_err() {
@@ -137,7 +174,7 @@ fn install_skill(home: &Path) -> io::Result<serde_json::Value> {
         }
     }
     let _ = fs::remove_file(declined(home)); // asked for again
-    Ok(json!({"installed": shared.join("SKILL.md"), "links": links}))
+    Ok(json!({"installed": skill_path, "links": links}))
 }
 
 /// Removes the skill Lastbook installed, and the links to it, and remembers the choice: nothing installs it again
@@ -145,15 +182,19 @@ fn install_skill(home: &Path) -> io::Result<serde_json::Value> {
 fn uninstall_skill(home: &Path) -> io::Result<serde_json::Value> {
     let shared = home.join(".agents/skills/lastbook");
     let mut removed = Vec::new();
-    if shared.join(SKILL_MARKER).is_file() {
+    if is_real_dir(&shared) && is_regular_file(&shared.join(SKILL_MARKER)) {
         for entry in skill_links(home) {
             if fs::read_link(&entry).is_ok_and(|to| to == shared) {
                 fs::remove_file(&entry)?;
                 removed.push(entry);
             }
         }
-        fs::remove_file(shared.join("SKILL.md")).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-        fs::remove_file(shared.join(SKILL_MARKER))?;
+        for name in ["SKILL.md", SKILL_OPT_IN_MARKER, SKILL_MARKER] {
+            let path = shared.join(name);
+            if is_regular_file(&path) {
+                fs::remove_file(&path)?;
+            }
+        }
         let _ = fs::remove_dir(&shared); // only if nothing else is in it
         removed.push(shared);
     }
@@ -206,8 +247,13 @@ fn ensure_skill_in(home: &Path) {
         return;
     }
     let shared = home.join(".agents/skills/lastbook");
-    let (skill, ours) = (shared.join("SKILL.md"), shared.join(SKILL_MARKER).is_file());
-    if ours && skill.is_file() && fs::read(&skill).is_ok_and(|now| now != SKILL.as_bytes()) {
+    let skill = shared.join("SKILL.md");
+    if is_real_dir(&shared)
+        && is_regular_file(&shared.join(SKILL_MARKER))
+        && is_regular_file(&shared.join(SKILL_OPT_IN_MARKER))
+        && is_regular_file(&skill)
+        && fs::read(&skill).is_ok_and(|now| now != SKILL.as_bytes())
+    {
         let _ = crate::engine::write_atomic(&skill, SKILL.as_bytes());
     }
 }
@@ -292,6 +338,14 @@ mod tests {
         install_skill(&home).unwrap();
         ensure_skill_in(&home);
         assert!(shared.join("SKILL.md").is_file());
+        // A pre-1.5.6 `.managed-by-lastbook` copy without `.opted-in-by-lastbook` is not passively rewritten.
+        uninstall_skill(&home).unwrap();
+        fs::remove_file(declined(&home)).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("SKILL.md"), "legacy pre-1.5.6").unwrap();
+        fs::write(shared.join(SKILL_MARKER), "").unwrap();
+        ensure_skill_in(&home);
+        assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "legacy pre-1.5.6");
         // A skill of that name that is not Lastbook's is never touched.
         uninstall_skill(&home).unwrap();
         fs::remove_file(declined(&home)).unwrap();
@@ -301,6 +355,23 @@ mod tests {
         assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "someone else's");
         uninstall_skill(&home).unwrap();
         assert_eq!(fs::read_to_string(shared.join("SKILL.md")).unwrap(), "someone else's");
+        // A symlinked skill directory is never followed on install, refresh, or uninstall.
+        let sym_home = std::env::temp_dir().join(format!("lastbook-skill-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sym_home);
+        let outside = sym_home.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "outside").unwrap();
+        fs::write(outside.join(SKILL_MARKER), "").unwrap();
+        fs::write(outside.join(SKILL_OPT_IN_MARKER), "opt-in\n").unwrap();
+        let link = sym_home.join(".agents/skills/lastbook");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+        ensure_skill_in(&sym_home);
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside");
+        assert!(install_skill(&sym_home).is_err());
+        uninstall_skill(&sym_home).unwrap();
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside");
+        let _ = fs::remove_dir_all(&sym_home);
         let _ = fs::remove_dir_all(&home);
     }
 

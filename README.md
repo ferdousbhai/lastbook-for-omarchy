@@ -12,8 +12,8 @@ On Omarchy or plain Arch Linux (`x86_64`, or `aarch64` Apple Silicon via Asahi):
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.6/install.sh &&
-  echo "25abaf38189fc7a5261a76923664df0c35e5d5a2734d5384c4c69be8fd4c57b9  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.10/install.sh &&
+  echo "bd63308dc4f7cc1cb9697a303014a2af61789424ca078a2f9a088a9f9c7e985a  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads `install.sh` to a temp file of its own, verifies its SHA-256, and executes that same file. It trusts the package-signing key (pinned fingerprint `52130299581DAD685226900CA89CA1A6A1E74251`), adds the signed pacman repository, installs or upgrades `lastbook-for-omarchy` from this release, and switches the repo to signed latest releases for `omarchy update` (pass `--pin-release` to stay on this release). Coding-agent skill registration is opt-in (`--with-skill` or `lastbook skill install`). Safe to re-run; updates come via `omarchy update`.

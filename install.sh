@@ -35,7 +35,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 REPO=lastbook-for-omarchy
-RELEASE_TAG=v1.5.6
+RELEASE_TAG=v1.5.10
 PINNED_RELEASES=https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/$RELEASE_TAG
 UPDATES_RELEASES=https://github.com/ferdousbhai/lastbook-for-omarchy/releases/latest/download
 RELEASES=${LASTBOOK_RELEASES:-$PINNED_RELEASES}
