@@ -16,12 +16,12 @@ use serde_json::json;
 pub const HELP: &str = "lastbook — offline survival library: manuals, health guides, videos, encyclopedias and a map (JSON output)
 
 Commands:
-  search QUERY [--kind any|manual|video|encyclopedia] [--limit 1..20] [--read] [--scores] [--keyword-only]   ranked passages; --read adds the whole page of the best four
-  search --serve [--kind …] [--limit 1..20] [--read] [--scores] [--keyword-only] [--idle SECONDS]   stays: a question a line on standard input, a line of search's JSON for each; ends with its input, or after --idle seconds (600) without a question
-  read DOC_ID [--pages 3,4,5] [--section TEXT]   text of pages, of an encyclopedia article (zim:…) or of a saved page
-  page DOC_ID PAGE [--out FILE.png] [--width 160..1600]   one PDF page as a picture
-  transcript VIDEO_ID [--query TEXT]  timed lines of a video: all, or those nearest the query
-  place QUERY|LAT,LON [--nearby hospital,pharmacy,…]   places on the offline map, or a point, and help points near the first
+  search QUERY [--kind any|manual|video|encyclopedia] [--limit N] [--read] [--scores] [--keyword-only]   ranked passages; --read adds the whole page of the best four
+  search --serve [--kind …] [--limit N] [--read] [--scores] [--keyword-only] [--idle SECONDS]   stays: a question a line on standard input, a line of search's JSON for each; ends with its input, or after --idle seconds (600) without a question
+  read DOC_ID [--pages 3,4,5] [--section TEXT] [--offset N] [--limit N]   text of pages, of an encyclopedia article (zim:…) or of a saved page
+  page DOC_ID PAGE [--out FILE.png] [--width 160..4096]   one PDF page as a picture
+  transcript VIDEO_ID [--query TEXT] [--limit N]  timed lines of a video: all, or those nearest the query
+  place QUERY|LAT,LON [--nearby hospital,pharmacy,…] [--limit N]   places on the offline map, or a point, and help points near the first
   guides | guide ID                   the situation guides; one guide's branches and the pages they point to
   ask QUESTION [--json] [--backend auto|local|cloud] [--model ID] [--url URL]   answer a question from the library via a local model or default Omarchy agent
   status                              library folder and counts, meaning search, map files

@@ -346,7 +346,25 @@ print(n)
         ix2 = self.index()
         self.assertEqual(ix2.build()['outcome'], 'complete')
         self.assertTrue(ix2.status['repaired']['rows_without_vectors'])
+        self.assertEqual(ix2.status['repaired']['documents_requeued_total'], len(ix2.status['repaired']['documents_requeued']))
         self.aligned(self.DOCS)
+
+        # Reconciling >20 documents reports all of them without truncating at 20.
+        db = ix2._writer()
+        try:
+            max_id = db.execute('SELECT max(id) FROM chunk').fetchone()[0] or 0
+            extra_docs = [f'orphan-{i}' for i in range(25)]
+            db.executemany(
+                'INSERT INTO chunk(id, doc_id, page, t, text, active) VALUES (?,?,?,?,?,1)',
+                [(max_id + i + 1, d, 1, None, 'orphan passage', ) for i, d in enumerate(extra_docs)],
+            )
+            db.commit()
+            ix2._reconcile(db)
+            self.assertEqual(len(ix2.status['repaired']['documents_requeued']), 25)
+            self.assertEqual(ix2.status['repaired']['documents_requeued_total'], 25)
+            self.assertEqual(set(ix2.status['repaired']['documents_requeued']), set(extra_docs))
+        finally:
+            db.close()
 
     def test_without_recall_it_says_so_and_ends(self):
         self.fake.close()

@@ -234,7 +234,7 @@ ask [$hostile]"
 expect one-line "$status
 $serve
 ask [burn status --serve x y [2J]
-ask [$(printf 'q%.0s' {1..199})…]"
+ask [$(printf 'q%.0s' {1..5000})]"
 expect latest-wins "$status
 $serve
 ask [slow]

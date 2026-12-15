@@ -198,7 +198,10 @@ class Shapes(unittest.TestCase):
     def test_the_nearest_is_the_nearest_on_the_ground(self):
         near = self.ok('place', '60,25', '--nearby', 'pharmacy', data=SMALL)['nearby']
         self.assertEqual([(p['name'], p['dir']) for p in near][:2], [('East', 'east'), ('North 0', 'north')])
-        self.assertEqual(len(near), 5)
+        self.assertEqual(len(near), 6)
+        limited = self.ok('place', '60,25', '--nearby', 'pharmacy', '--limit', '5', data=SMALL)['nearby']
+        self.assertEqual(len(limited), 5)
+        self.assertEqual([p['name'] for p in self.ok('place', '60,25', '--nearby', 'pharmacy', '--limit', '2', data=SMALL)['nearby']], ['East', 'North 0'])
 
     def test_place_nearby_reads_the_street_map(self):
         out = self.ok('place', 'mapton', '--nearby', 'hospital,pharmacy', data=SMALL)
@@ -338,7 +341,7 @@ class Serving(unittest.TestCase):
         # A question given as an argument is not served, a bad option is a bad option, and with no library there is
         # nothing to serve: each is one line and exit 1 at once, as for any command, and nothing on standard output.
         for args, said in ((['search', '--serve', 'boil'], 'on standard input'), (['search', '--serve', '--idle', '0'], '--idle'),
-                           (['search', '--serve', '--limit', '21'], '--limit')):
+                           (['search', '--serve', '--limit', '0'], '--limit')):
             code, out, err = run(*args, data=SMALL)
             self.assertEqual((code, out, len(err.strip().splitlines())), (1, None, 1), err)
             self.assertIn(said, err)
@@ -358,9 +361,12 @@ class ExitCodes(unittest.TestCase):
     def test_bad_arguments_are_1(self):
         # Omarchy's commands exit 1 on any failure: a script tells a bad argument from a missing page by the line on
         # standard error, not by the code.
-        for args in (['search'], ['search', 'x', '--limit', '0'], ['search', 'x', '--limit', '21'], ['search', 'x', '--kind', 'book'],
-                     ['read'], ['read', 'manual', '--pages', 'two'], ['read', 'manual', '--pages', '1-11'], ['read', 'manual', '--pages', '0'],
-                     ['page', 'manual'], ['page', 'manual', 'x'], ['page', 'manual', '1', '--width', '9000'], ['transcript'],
+        for args in (['search'], ['search', 'x', '--limit', '0'], ['search', 'x', '--kind', 'book'],
+                     ['read'], ['read', 'manual', '--pages', 'two'], ['read', 'manual', '--pages', '0'],
+                     ['read', 'manual', '--offset', '-1'], ['read', 'manual', '--limit', '0'],
+                     ['page', 'manual'], ['page', 'manual', 'x'], ['page', 'manual', '1', '--width', '4097'], ['page', 'manual', '1', '--width', '9000'],
+                     ['transcript'], ['transcript', 'video-a', '--limit', '0'],
+                     ['place', 'testville', '--limit', '0'],
                      ['place', 'testville', '--nearby', 'castle'], ['place', 'mapton', '--nearby', 'dam'], ['place', 'mapton', '--nearby', 'embassy'],
                      ['place', '91,10'], ['place', '-8.5,181', '--nearby', 'hospital'], ['place', '-8.5,115.25,3'], ['place', '12'], ['guide'], ['frobnicate'], [], ['status', 'extra'], ['open', 'manual', 'two'], ['open', 'manual', '²']):
             self.fails(1, *args, data=SMALL)
@@ -453,6 +459,97 @@ class Reading(unittest.TestCase):
             with self.assertRaises(self.cli.Failed) as e:
                 self.read('scan', pages=pages)
             self.assertIn('lastbook page scan', str(e.exception))
+
+    def test_removed_arbitrary_limits_on_read_search_transcript_and_width(self):
+        import argparse
+        # 1. Reading >10 pages in a single call works and huge invalid ranges fail cleanly without OOM.
+        many_pages = [f'Page {i} text.' for i in range(1, 16)]
+        self.S.page_texts = staticmethod(lambda r: many_pages)
+        out = self.cli.read(self.S, argparse.Namespace(doc_id='scan', pages=self.cli.page_list('1-15'), section=None))
+        self.assertEqual(len(out['texts']), 15)
+        self.assertEqual(out['texts'][-1], {'page': 15, 'text': 'Page 15 text.'})
+        with self.assertRaises(self.cli.Failed) as e:
+            self.cli.read(self.S, argparse.Namespace(doc_id='scan', pages=self.cli.page_list('1-999999999'), section=None))
+        self.assertIn('Page 16 does not exist', str(e.exception))
+
+        # 2. Article read returns full text by default and paginates with --offset / --limit.
+        long_art = 'A' * 25000 + 'TAIL_MARKER'
+
+        class SliceEnc:
+            def matched(self, doc_id, section):
+                return [0]
+
+            def headings(self, doc_id):
+                return ['Body']
+
+            def read_slice(self, doc_id, section=None, offset=0, limit=None):
+                chunk = long_art[offset:] if limit is None else long_art[offset:offset + limit]
+                nxt = offset + len(chunk) if (limit is not None and offset + len(chunk) < len(long_art)) else None
+                return None, chunk, len(long_art), nxt
+
+        self.S.ENC = SliceEnc()
+        full = self.cli.read(self.S, argparse.Namespace(doc_id='zim:t.zim/Burn', pages=None, section=None, offset=0, limit=None))
+        self.assertEqual(full['texts'][0]['text'], long_art)
+        self.assertEqual(full['total_chars'], len(long_art))
+        self.assertNotIn('truncated', full)
+        p1 = self.cli.read(self.S, argparse.Namespace(doc_id='zim:t.zim/Burn', pages=None, section=None, offset=0, limit=10000))
+        self.assertEqual((p1['offset'], p1['truncated'], p1['next_offset']), (0, True, 10000))
+        p2 = self.cli.read(self.S, argparse.Namespace(doc_id='zim:t.zim/Burn', pages=None, section=None, offset=10000, limit=20000))
+        self.assertEqual((p2['offset'], 'truncated' in p2), (10000, False))
+        self.assertEqual(p1['texts'][0]['text'] + p2['texts'][0]['text'], long_art)
+
+        # 3. Full catalog notes (>300 chars) are preserved without truncation.
+        long_note = 'Edition safety caveat: ' + ('N' * 400) + ' END_NOTE'
+        rec = {'id': 'scan', 'kind': 'pdf', 'notes': long_note}
+        self.assertEqual(self.cli.head(self.S, rec)['notes'], long_note)
+
+        # 4. Parser accepts --limit > 20 on search and --width up to 4096 on page.
+        ap = self.cli.parser()
+        self.assertEqual(ap.parse_args(['search', 'water', '--limit', '35']).limit, 35)
+        self.assertEqual(ap.parse_args(['page', 'manual', '1', '--width', '4096']).width, 4096)
+
+        # 5. Transcript semantic search returns all matches above FLOOR and supports --limit + omitted reporting.
+        cues = [{'t': i * 10, 'text': f'tinder step {i}'} for i in range(7)]
+        sem_hits = [{'t': i * 10, 'text': f'tinder step {i}', 'sem': 0.85 - i * 0.02} for i in range(6)]
+
+        class FakeIdx:
+            def semantic(self, q, k=None, doc=None):
+                return sem_hits if k is None else sem_hits[:k]
+
+        class VidS:
+            INDEX = FakeIdx()
+            STOP = set()
+            catalog = staticmethod(lambda: {'by_id': {'v1': {'id': 'v1', 'kind': 'video'}}})
+            public = staticmethod(lambda r: {'title': 'V1', 'publisher': 'Test', 'year': None, 'trust': None, 'duration': 120})
+            transcript = staticmethod(lambda vid: {'source': 'captions', 'cues': cues})
+
+        all_sem = self.cli.transcript(VidS, argparse.Namespace(video_id='v1', query='tinder', limit=None))
+        self.assertEqual((all_sem['matched_by'], len(all_sem['lines']), 'omitted' in all_sem), ('meaning', 6, False))
+        lim_sem = self.cli.transcript(VidS, argparse.Namespace(video_id='v1', query='tinder', limit=2))
+        self.assertEqual((lim_sem['matched_by'], len(lim_sem['lines']), lim_sem['omitted']), ('meaning', 2, 4))
+
+    def test_search_read_returns_untruncated_page_and_accepts_long_query(self):
+        long_page = 'Boiling water procedure. ' + ('Step detail. ' * 400) + 'FINAL_DOSAGE_TAIL'
+        long_data = TMP / 'LongPageData'
+        lib = long_data / 'library-data'
+        for d in ('text', 'documents'):
+            (lib / d).mkdir(parents=True, exist_ok=True)
+        (lib / 'documents' / 'long.pdf').write_bytes(b'x')
+        (lib / 'text' / 'longdoc.txt').write_text(long_page, encoding='utf-8')
+        (lib / 'catalog.json').write_text(json.dumps([
+            {'id': 'longdoc', 'kind': 'pdf', 'path': 'documents/long.pdf', 'title': 'Long Manual', 'publisher': 'WHO', 'pages': 1}
+        ]))
+        (lib / 'summary.json').write_text('{"resources": 1, "pdfs": 1, "pdf_pages": 1}')
+        fixture.search_db(lib / 'search.sqlite', [
+            ('longdoc', 'Long Manual', 'WHO', 'health', 'documents/long.pdf', 1, long_page + ' unique_tail_token_xyz')
+        ])
+        long_q = ('unrelated filler words ' * 15) + 'unique_tail_token_xyz'
+        self.assertGreater(len(long_q), 250)
+        code, out, err = run('search', long_q, '--read', '--limit', '25', data=long_data)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out['results']), 1)
+        self.assertIn('FINAL_DOSAGE_TAIL', out['results'][0]['text'])
+        self.assertGreater(len(out['results'][0]['text']), 4000)
 
 
 class Sources(unittest.TestCase):

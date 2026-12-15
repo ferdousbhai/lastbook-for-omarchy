@@ -4,7 +4,7 @@ The GTK 4 window (`native/`) spawns Python (`app/engine_pipe.py`) as a child pro
 
 ## Pipe protocol and bridge lanes
 
-1. **Request** (`native/src/engine.rs` -> `app/engine_pipe.py`): one JSON line `{"id": 7, "method": "GET", "path": "/api/find?q=water"}` (POST adds `"body"`, max 256 KiB in `app/bridge.py`, 64 KiB in setup). Malformed lines or missing/bool `id` are ignored.
+1. **Request** (`native/src/engine.rs` -> `app/engine_pipe.py`): one JSON line `{"id": 7, "method": "GET", "path": "/api/find?q=water"}` (POST adds `"body"`, max 256 KiB for setup in `app/bridge.py`, 64 MiB for `/api/chat`, 64 KiB in setup). Malformed lines or missing/bool `id` are ignored.
 2. **Dispatch** (`app/bridge.py`): runs `server.Handler` (subclass of `engine/library.py::Handler`) on in-memory streams across isolated worker lanes (`LANES`):
    - `small` (48 workers): `/api/*`, `/reader.css` (high concurrency so slow searches do not block fast calls).
    - `render` (2 workers): `?pdf-page=N` (PDFium is lock-serialized anyway).

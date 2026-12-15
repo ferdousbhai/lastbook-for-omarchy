@@ -378,12 +378,22 @@ def query_groups(q):
 _fts_tls = threading.local()
 
 
-def _fts_rank(groups, limit, relax_below=10):
-    """Best-first (rowid, doc_id, page, bm25, match_expr) from the keyword index without evaluating snippet()."""
+def _fts_accept_cb(doc_id):
+    fn = getattr(_fts_tls, 'accept', None)
+    return 1 if (fn is None or fn(doc_id)) else 0
+
+
+def _fts_rank(groups, limit, relax_below=10, accept=None):
+    """Best-first (rowid, doc_id, page, bm25, match_expr) from the keyword index without evaluating snippet().
+    When `accept` is given, filters candidate doc_ids inside SQL before applying LIMIT so kind or exclusion filters
+    never lose hits behind excluded document kinds."""
     con = _fts_con()
-    sql = ("SELECT rowid,doc_id,page,bm25(pages,0,6,1,1,0,0,1) "
-           "FROM pages WHERE pages MATCH ? ORDER BY bm25(pages,0,6,1,1,0,0,1) LIMIT ?")
+    where = "pages MATCH ? AND lb_fts_ok(doc_id)" if accept is not None else "pages MATCH ?"
+    sql = (f"SELECT rowid,doc_id,page,bm25(pages,0,6,1,1,0,0,1) "
+           f"FROM pages WHERE {where} ORDER BY bm25(pages,0,6,1,1,0,0,1) LIMIT ?")
     expr = fts_expr(groups)
+    prev_accept = getattr(_fts_tls, 'accept', None)
+    _fts_tls.accept = accept
     try:
         rows = [(rid, doc_id, page, score, expr) for rid, doc_id, page, score in con.execute(sql, (expr, limit)).fetchall()]
         if len(rows) < relax_below and len(groups) > 1:
@@ -396,6 +406,8 @@ def _fts_rank(groups, limit, relax_below=10):
         raise LibraryError(f'The keyword index (library-data/search.sqlite) cannot be searched: {e}.') from None
     except sqlite3.DatabaseError as e:
         raise LibraryError(f'The keyword index (library-data/search.sqlite) cannot be read: {e}.') from None
+    finally:
+        _fts_tls.accept = prev_accept
     return rows
 
 
@@ -422,6 +434,7 @@ def _fts_con():
         con = sqlite3.connect(ro_uri(library.DB), uri=True, check_same_thread=False)
         con.execute('PRAGMA mmap_size = 268435456')
         con.execute('PRAGMA temp_store = MEMORY')
+        con.create_function('lb_fts_ok', 1, _fts_accept_cb)
         _fts_tls.con, _fts_tls.db = con, library.DB
     return con
 
@@ -436,11 +449,22 @@ def _find(q, kind, limit, _cat_version, _excl_version):
     groups = query_groups(q)[1]
     if not groups:
         return {'q': q, 'results': []}
-    rows = _fts_rank(groups, 600, relax_below=8)
     full = catalog()
     cat, by_path = full['by_id'], full['by_path']
     docs = {}
     allowed = KIND_FILTERS.get(kind)
+
+    def accept_doc(doc_id):
+        r = cat.get(doc_id)
+        if not r or r['kind'] == 'metadata':
+            return False
+        if r['kind'] == 'transcript':
+            v = by_path.get(r.get('video_path'))
+            if v:
+                r = v
+        return not allowed or r['kind'] in allowed
+
+    rows = _fts_rank(groups, max(600, limit * 20), relax_below=8, accept=accept_doc)
     for rid, doc_id, page, score, expr in rows:
         r = cat.get(doc_id)
         if not r or r['kind'] == 'metadata':
@@ -505,7 +529,7 @@ def _src(r, page=None, t=None, excerpt='', excerpt_len=600, cat=None, **extra):
     pub = public(r, cat)
     d = {'doc_id': r['id'], 'title': pub['title'], 'publisher': pub['publisher'], 'year': pub['year'], 'kind': r['kind'],
          'trust': pub['trust'], 'pages': pub['pages'], 'page': page if r['kind'] == 'pdf' else None, 't': t,
-         'excerpt': _WS_RE.sub(' ', excerpt or '')[:excerpt_len], 'notes': (r.get('notes') or '')[:300]}
+         'excerpt': _WS_RE.sub(' ', excerpt or '')[:excerpt_len], 'notes': r.get('notes') or ''}
     if r['kind'] == 'video':
         d.update(duration=pub.get('duration'), thumb=pub.get('thumb'))
     elif r['kind'] == 'article':
@@ -560,6 +584,19 @@ def hybrid(q, k=8, kind='any', meaning=True):
     only_articles = kind == 'encyclopedia'
     allowed = _allowed(kind)
     content, groups = query_groups(q)
+    def accept_fts(doc_id):
+        r = by_id.get(doc_id)
+        if not r:
+            return False
+        if r['kind'] == 'transcript':
+            v = by_path.get(r.get('video_path'))
+            if not v:
+                return False
+            doc_id = v['id']
+        return allowed(doc_id)
+
+    fts_limit = max(120, k * 4)
+    sem_limit = max(80, k * 3)
     want_enc = bool(ENC and kind in ('any', 'encyclopedia'))
     can_prep = want_enc and bool(content) and hasattr(ENC, 'prepare_leads')
     want_fts = not only_articles and bool(groups)
@@ -570,7 +607,7 @@ def hybrid(q, k=8, kind='any', meaning=True):
     elif _recall_will_wait(q) and (want_fts or can_prep):
         qv_fut = _get_hybrid_pool().submit(INDEX.query_vector, q)
         try:
-            fts_raw = _fts_rank(groups, 120) if want_fts else []
+            fts_raw = _fts_rank(groups, fts_limit, accept=accept_fts) if want_fts else []
             enc_leads = ENC.prepare_leads(content, groups) if can_prep else None
         finally:
             qv = qv_fut.result()
@@ -586,7 +623,7 @@ def hybrid(q, k=8, kind='any', meaning=True):
     enc_fut = _get_hybrid_pool().submit(run_enc) if (want_enc and not only_articles and qv is not None and enc_leads is not None) else None
     try:
         if fts_raw is None:
-            fts_raw = _fts_rank(groups, 120) if want_fts else []
+            fts_raw = _fts_rank(groups, fts_limit, accept=accept_fts) if want_fts else []
         moments = {}
 
         def moment(video_id):
@@ -613,7 +650,7 @@ def hybrid(q, k=8, kind='any', meaning=True):
                 # moment found by meaning are one result (their ranks add up) and not the same passage listed twice.
                 t, passage = moment(doc_id)
             kw.append((doc_id, page if by_id[doc_id]['kind'] == 'pdf' else None, t, passage, rid, expr))
-        sem = INDEX.semantic(qv, 80, allowed) if qv is not None and not only_articles else []
+        sem = INDEX.semantic(qv, sem_limit, allowed) if qv is not None and not only_articles else []
         sem_l = [(s['doc_id'], s['page'] if by_id[s['doc_id']]['kind'] == 'pdf' else None, s['t'], s['text'], s['sem'], s.get('z')) for s in sem]
     except BaseException:
         if enc_fut is not None:
@@ -876,8 +913,12 @@ def png_bytes(rgb):
             + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
+PAGE_WIDTH_MIN, PAGE_WIDTH_MAX = 160, 4096  # aligned with native/src/reader.rs (4,096 px max rendered page side)
+
+
 def render_page(r, n, width):
-    width = max(160, min(1600, width))
+    if not isinstance(width, int) or isinstance(width, bool) or not PAGE_WIDTH_MIN <= width <= PAGE_WIDTH_MAX:
+        raise ValueError(f'width must be an integer from {PAGE_WIDTH_MIN} to {PAGE_WIDTH_MAX}')
     CACHE.mkdir(parents=True, exist_ok=True)
     out = CACHE / f"{r['id']}-{n}-{width}.png"
     if not out.exists():
@@ -1332,15 +1373,13 @@ def _build_handler():
                 n = int(self.headers.get('Content-Length') or 0)
                 if n < 0:
                     raise ValueError
-                if n > 200_000:
-                    return self.send_json({'error': 'request too large'}, 413)
                 req = json.loads(self.rfile.read(n) or b'{}')
                 if not isinstance(req, dict):
                     raise ValueError
             except ValueError:
                 return self.send_json({'error': 'bad request'}, 400)
-            msgs = [m for m in (req.get('messages') or []) if isinstance(m, dict)][-12:]
-            about = str(req.get('about') or '')[:200] or None
+            msgs = [m for m in (req.get('messages') or []) if isinstance(m, dict)]
+            about = str(req.get('about') or '') or None
             context = req.get('context') if isinstance(req.get('context'), dict) else None
             url = str(req.get('url') or '').strip() or None
             model = str(req.get('model') or '').strip() or None
@@ -1382,7 +1421,7 @@ def _build_handler():
                 if path == '/api/topics':
                     return self.send_json(topics_resolved())
                 if path == '/api/find':
-                    return self.send_json(find(qs.get('q', '')[:200], qs.get('kind', 'all')))
+                    return self.send_json(find(qs.get('q', ''), qs.get('kind', 'all')))
                 if path.startswith('/api/doc/'):
                     r = catalog()['by_id'].get(path[9:])
                     return self.send_json(public(r) if r else {'error': 'This item is not in the library catalog.'}, 200 if r else 404)
@@ -1391,10 +1430,10 @@ def _build_handler():
                     return self.send_json(t if t is not None else {'error': 'unknown video'}, 200 if t is not None else 404)
                 if path == '/api/retrieve':
                     try:
-                        k = max(1, min(20, int(qs.get('k', 8))))
+                        k = max(1, int(qs.get('k', 8)))
                     except ValueError:
                         return self.send_json({'error': 'k must be a whole number'}, 400)
-                    return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', '')[:200], k, qs.get('kind', 'any'))})
+                    return self.send_json({'q': qs.get('q', ''), 'results': hybrid(qs.get('q', ''), k, qs.get('kind', 'any'))})
                 if path == '/api/related':
                     return self.send_json({'results': related(qs.get('doc', ''), qs.get('path', ''))})
                 if path.startswith('/api/text/'):
@@ -1413,7 +1452,7 @@ def _build_handler():
                 if path.startswith('/api/shelf/'):
                     return self.send_json(shelf(path[11:]))
                 if path == '/api/places':
-                    return self.send_json(places(qs.get('q', '')[:100]))
+                    return self.send_json(places(qs.get('q', '')))
                 if path == '/api/near':
                     try:   # both points as point() reads a query, so a bad one is an error, never a point at 0,0
                         at, to = point(f"{qs.get('lat', '')},{qs.get('lon', '')}"), point(qs['to']) if qs.get('to') else None

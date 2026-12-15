@@ -371,13 +371,13 @@ ShellRoot {
       root.server(false)
     ],
     // What reaches the server is one line, whatever was typed or pasted: no line break, no control character, and
-    // no more than the longest question.
+    // long queries are passed intact without silent truncation or ellipsis corruption.
     "one-line": [
       root.present(), root.phase("ready"),
       {run: function() { root.backend.search("burn\nstatus\r\n--serve\u2028x \u0000y\u001b[2J") }},
       root.answered("burn status --serve x y [2J"),
       {run: function() { root.backend.search(new Array(5001).join("q")) }},
-      {until: function() { return root.backend.answered.length === 200 && !root.backend.searching }, what: "the long question's answer"},
+      {until: function() { return root.backend.answered.length === 5000 && root.backend.answered.indexOf("…") === -1 && !root.backend.searching }, what: "the long question's answer"},
       {run: function() { root.equal(root.backend.via, "server", "who answered") }}
     ],
     // The bar icon: a glyph, a tooltip, and one fixed command.

@@ -218,13 +218,12 @@ Rectangle {
         selectedTextColor: card.ink
         font.pixelSize: Style.font.heading
         font.family: Style.font.family
-        maximumLength: card.backend.maxQuery
         selectByMouse: true
         clip: true
         onTextChanged: {
           // A cleared question is answered at once: there is nothing to wait for. (Read from the text itself:
           // `hasQuery` follows it only after this runs.)
-          var plain = card.backend.plain(query.text, card.backend.maxQuery)
+          var plain = card.backend.cleanQuery(query.text)
           if (plain === "") {
             debounce.stop()
             card.backend.search("")

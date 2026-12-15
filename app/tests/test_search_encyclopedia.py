@@ -158,6 +158,104 @@ class Articles(unittest.TestCase):
         self.assertEqual(high.article_calls, 1)
         self.assertEqual(len(high.embed_batches), 1)
 
+    def test_no_40_passage_cap_and_full_read_with_pagination(self):
+        """Articles with >40 passages keep late sections searchable, and read() returns full text or paginates via offset/limit."""
+        from libzim.writer import Creator, Hint, Item, StringProvider
+        from libzim.reader import Archive
+
+        sections_html = ''.join(
+            f'<h2>Section {i}</h2><p>'
+            f'In section {i} of this guide, you should check the person before you move them and keep the area safe from harm. '
+            f'If there is clean water on hand, wash the wound with it and cover the skin with a clean cloth so that dirt does not get in. '
+            f'When help is far away, write down the time and what you did so that the next responder can see all of the steps for case {i}. '
+            f'Keep the person warm and dry if the weather is cold, and check on their breathing every few minutes until you are able to get to a clinic or hospital.'
+            '</p>'
+            for i in range(1, 46)
+        )
+        sections_html += (
+            '<h2>Late Treatment</h2><p>'
+            'For the late protocol xylophone_dose_99, give clean water to the person if they are awake and able to drink, '
+            'and keep a close watch on their breathing until they can be seen by a doctor.' + LONG + '</p>'
+        )
+
+        class LongPage(Item):
+            def get_path(self): return 'Long_Manual'
+            def get_title(self): return 'Long Manual'
+            def get_mimetype(self): return 'text/html'
+            def get_contentprovider(self):
+                return StringProvider(f'<html><head><title>Long Manual</title></head><body><div id="mw-content-text"><p>Opening paragraph.{LONG}</p>{sections_html}</div></body></html>')
+            def get_hints(self): return {Hint.FRONT_ARTICLE: True}
+
+        long_zim = self.tmp / 'collections' / 'long_test.zim'
+        with Creator(long_zim).config_indexing(True, 'eng') as c:
+            c.add_item(LongPage())
+            c.add_metadata('Title', 'LongTest')
+            c.add_metadata('Language', 'eng')
+
+        arc = Archive(long_zim)
+        cat = {'by_id': {'zim-long': {'id': 'zim-long', 'kind': 'zim', 'path': 'collections/long_test.zim', 'title': 'LongTest', 'publisher': 'Test'}}}
+        enc = encyclopedia.Encyclopedias(self.tmp, lambda: cat, lambda name: arc, None)
+        art = enc.article('long_test.zim', 'Long_Manual')
+        self.assertGreater(len(art['passages']), 45)
+        self.assertTrue(any('xylophone_dose_99' in text for _, text in art['passages']))
+        hits = enc.search(['long', 'manual', 'xylophone_dose_99'], [['long'], ['manual'], ['xylophone_dose_99']], None, 5)
+        self.assertEqual(len(hits), 1)
+        self.assertIn('xylophone_dose_99', hits[0]['text'])
+
+        doc_id = encyclopedia.Encyclopedias.doc_id('long_test.zim', 'Long_Manual')
+        _, full_text = enc.read(doc_id)
+        self.assertGreater(len(full_text), 20000)
+        self.assertIn('xylophone_dose_99', full_text)
+
+        # Pagination via read_slice reconstructs the entire article cleanly.
+        rebuilt, off = '', 0
+        while True:
+            _, chunk, total, nxt = enc.read_slice(doc_id, offset=off, limit=8000)
+            self.assertEqual(total, len(full_text))
+            rebuilt += chunk
+            if nxt is None:
+                break
+            off = nxt
+        self.assertEqual(rebuilt, full_text)
+
+    def test_iter_candidates_allows_more_than_7_words_and_all_synonyms(self):
+        """Leave-one-word-out runs for >7 content words and title suggestions use synonyms beyond index 3."""
+        class FakeFt:
+            def __init__(self):
+                self.queries = []
+
+            def search(self, q):
+                self.queries.append(q)
+                class Res:
+                    def get_results(self, a, b):
+                        return []
+                return Res()
+
+        class FakeSg:
+            def __init__(self):
+                self.terms = []
+
+            def suggest(self, term):
+                self.terms.append(term)
+                class Res:
+                    def get_results(self, a, b):
+                        return []
+                return Res()
+
+        ft, sg = FakeFt(), FakeSg()
+        enc = encyclopedia.Encyclopedias(self.tmp, lambda: {'by_id': {}}, lambda n: None, None)
+        enc.files = lambda: {'fake.zim': {'id': 'z', 'kind': 'zim'}}
+        enc.archive = lambda n: object()
+        enc._zim_searchers = lambda n, a: (ft, sg)
+
+        words = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel', 'india']
+        groups = [['cut', 'wound', 'wounds', 'laceration', 'bleeding']] + [[w] for w in words]
+        list(enc._iter_candidates(words, groups))
+        # Synonym at index 4 ('bleeding') reached title suggestion searcher.
+        self.assertIn('bleeding', sg.terms)
+        # 1 full query + 9 leave-one-word-out queries = 10 fulltext queries for 9 words.
+        self.assertEqual(len(ft.queries), 1 + len(words))
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--zim']:

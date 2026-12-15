@@ -42,7 +42,6 @@ PER_ZIM = 6                  # full-text candidates per encyclopedia for all the
 CANDIDATES = 20              # articles whose opening is ranked by meaning
 LEAD = 500                   # characters of an article's opening used to rank it
 DEEP, PASSAGES = 2, 3        # best articles, and keyword-picked passages of each, ranked by meaning too
-MAX_PASSAGES = 40            # passages kept per parsed article
 CACHE = 1                    # bump when LEAD or the passage chunking changes: cached openings and vectors start over
 FLOOR = 0.73                 # measured with tools/eval: off-topic articles score 0.55-0.71, useful ones 0.74-0.85
 DEEP_FLOOR = 0.65            # below this lead cosine no article cleared FLOOR after deep passage checks (lowest measured: 0.677)
@@ -413,7 +412,7 @@ class Encyclopedias:
             sections = parser.result()
         except Exception:  # a missing or damaged entry costs this article only
             return None
-        passages = [(h, c) for h, text in sections for c in retrieval.chunks_of(text)][:MAX_PASSAGES]
+        passages = [(h, c) for h, text in sections for c in retrieval.chunks_of(text)]
         art = {'title': entry.title, 'path': entry.path, 'sections': sections, 'trails': parser.trails, 'passages': passages}
         with self._lock:
             self._articles[(key, 'lead') if lead_only else key] = art
@@ -470,7 +469,7 @@ class Encyclopedias:
                     if (name, path) not in seen:
                         seen.add((name, path))
                         yield (name, path)
-        sws = list(dict.fromkeys(w for g in groups for w in g[:3] if len(w) > 3))
+        sws = list(dict.fromkeys(w for g in groups for w in g if len(w) > 3))
         for name, _, sg_s in arcs:
             if sg_s is not None:
                 for w in sws:
@@ -482,7 +481,7 @@ class Encyclopedias:
                         if (name, path) not in seen:
                             seen.add((name, path))
                             yield (name, path)
-        if 2 < len(words) <= 7:
+        if len(words) > 2:
             for name, ft_s, _ in arcs:
                 if ft_s is not None:
                     for i in range(len(words)):
@@ -719,10 +718,11 @@ class Encyclopedias:
         art = parts and self.article(*parts)
         return list(dict.fromkeys(h for trail in art['trails'] for h in trail if h)) if art else None
 
-    def read(self, doc_id, section=None, limit=6000):
-        """(record, text) of an article, or of the sections whose heading contains `section`, each with the sections
-        under it; None if unknown. The caller asks matched() first: when no heading contains `section` the text is empty,
-        never the whole article passed off as that section."""
+    def read_slice(self, doc_id, section=None, offset=0, limit=None):
+        """(record, text, total_chars, next_offset) of an article, or of the sections whose heading contains `section`,
+        each with the sections under it; None if unknown. The caller asks matched() first: when no heading contains
+        `section` the text is empty, never the whole article passed off as that section. `limit=None` returns the full
+        text from `offset` onward; `next_offset` is the next character offset when truncated, else None."""
         parts = self.split_id(doc_id)
         art = parts and self.article(*parts)
         if not art:
@@ -731,7 +731,29 @@ class Encyclopedias:
         if section:
             secs = [secs[i] for i in self.matched(doc_id, section)]
         text = '\n\n'.join((f'## {h}\n' if h else '') + t for h, t in secs)
-        return self.record(doc_id), text[:limit] + ('\n[…the article continues]' if len(text) > limit else '')
+        total = len(text)
+        start = max(0, int(offset or 0))
+        if limit is None:
+            chunk = text[start:]
+            next_offset = None
+        else:
+            lim = max(1, int(limit))
+            chunk = text[start:start + lim]
+            next_offset = start + len(chunk) if start + len(chunk) < total else None
+        return self.record(doc_id), chunk, total, next_offset
+
+    def read(self, doc_id, section=None, limit=None, offset=0):
+        """(record, text) of an article, or of the sections whose heading contains `section`, each with the sections
+        under it; None if unknown. The caller asks matched() first: when no heading contains `section` the text is empty,
+        never the whole article passed off as that section. `limit=None` returns the full text from `offset` onward."""
+        got = self.read_slice(doc_id, section=section, offset=offset, limit=limit)
+        if not got:
+            return None
+        rec, chunk, total, next_offset = got
+        if next_offset is not None:
+            start = max(0, int(offset or 0))
+            chunk += f'\n[...the article continues: chars {start}-{next_offset} of {total}; pass offset={next_offset} to read more]'
+        return rec, chunk
 
     def matched(self, doc_id, section):
         """Indexes (into the article's sections) of the sections under a heading that contains `section`: that heading's

@@ -1473,6 +1473,18 @@ class Through(Base):
             # Non-list regions string must not iterate characters as region ids.
             r = ask('POST', '/api/setup/start', b'{"regions": "sudan"}')
             self.assertEqual(json.loads(r.body).get('code'), 'nothing')
+            # Selecting >50 valid regions (e.g. all 53 US regions) keeps every region without silently dropping past 50.
+            us_regions = [reg['id'] for reg in maps.regions() if reg['id'].startswith('us/')]
+            self.assertGreater(len(us_regions), 50)
+            captured = []
+            orig_start = s.start
+            s.start = lambda *a, **kw: (captured.append(kw.get('regions')), {'ok': True})[1]
+            try:
+                r = ask('POST', '/api/setup/start', json.dumps({'regions': us_regions}).encode())
+                self.assertEqual(r.status, 200)
+                self.assertEqual(captured, [us_regions])
+            finally:
+                s.start = orig_start
             # Invalid place inputs and non-dict setup.json are rejected/tolerated cleanly.
             self.settings.mkdir(parents=True, exist_ok=True)
             (self.settings / 'setup.json').write_text('[]')

@@ -14,7 +14,7 @@ use omui::{clear, tr};
 use serde_json::Value;
 
 use crate::{
-    cards::{self, activate, card, mark_markup, plain_markup, route_of, section, source_meta},
+    cards::{self, activate, card, mark_markup, plain_markup, route_of, section, some_then_all, source_meta},
     engine::query,
     pdf,
     ui::{App, Route},
@@ -304,7 +304,7 @@ impl SearchPage {
         // Record document metadata from /api/find first so PDF passage cards reuse known paths without extra /api/doc calls.
         {
             let mut docs_map = self.docs.borrow_mut();
-            for d in found.iter().take(30) {
+            for d in &found {
                 if let Some(id) = d["id"].as_str() {
                     docs_map.insert(id.to_owned(), d.clone());
                 }
@@ -320,9 +320,15 @@ impl SearchPage {
         self.results.append(&slot);
         if !found.is_empty() {
             self.results.append(&section(&omui::trn!("Documents ({n})", found.len())));
-            for d in found.iter().take(30) {
-                self.results.append(&self.document_card(d));
-            }
+            let me = Rc::downgrade(self);
+            some_then_all(&self.results, &found, 30, move |docs| {
+                if let Some(me) = me.upgrade() {
+                    for d in docs {
+                        me.results.append(&me.document_card(d));
+                    }
+                    me.pump_thumbs();
+                }
+            });
         }
         self.pump_thumbs();
         slot

@@ -450,7 +450,7 @@ impl ChatPage {
         let mut chats = self.chats.borrow().clone();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
         self.list_pane.set_visible(!chats.is_empty());
-        for c in chats.iter().take(200) {
+        for c in &chats {
             let row = gtk::ListBoxRow::new();
             row.add_css_class("sidebar-row");
             row.set_widget_name(&c.id);

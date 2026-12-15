@@ -926,6 +926,231 @@ class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
             self.assertEqual(st_cloud2['backend'], 'omarchy_agent')
 
 
+class ArbitraryLimitsRemovedTests(unittest.TestCase):
+    def test_every_shipping_guide_passes_through_format_guide_untruncated(self):
+        """LIFE-SAFETY: every choice, reading, warning limit, route, prepare, learn, and gap in all shipping guides survives _format_guide."""
+        gaps = json.loads((ROOT / 'content' / 'gaps.json').read_text(encoding='utf-8'))
+        topic_files = sorted((ROOT / 'content' / 'topics').glob('*.json'))
+        self.assertGreaterEqual(len(topic_files), 14)
+        for p in topic_files:
+            t = json.loads(p.read_text(encoding='utf-8'))
+            t['gaps'] = gaps.get(t['id'], {})
+            formatted = assistant._format_guide(t)
+            for c in t.get('choices', []):
+                self.assertIn(c['label'], formatted, (p.name, c['label']))
+                if c.get('goto'):
+                    self.assertIn(c['goto'], formatted, (p.name, c['goto']))
+                for item in c.get('read', []):
+                    if item.get('doc'):
+                        self.assertIn(f"id={item['doc']}", formatted, (p.name, item))
+                    elif item.get('zim'):
+                        z = 'zim:' + item['zim'].strip('/').removeprefix('zim/')
+                        self.assertIn(f"id={z}", formatted, (p.name, item))
+            for lim in t.get('limits', []):
+                if lim.get('text'):
+                    self.assertIn(lim['text'], formatted, (p.name, lim['text']))
+            for st in t.get('route', []):
+                self.assertIn(st['title'], formatted, (p.name, st['title']))
+                for item in st.get('read', []):
+                    if item.get('doc'):
+                        self.assertIn(f"id={item['doc']}", formatted, (p.name, item))
+                    elif item.get('zim'):
+                        z = 'zim:' + item['zim'].strip('/').removeprefix('zim/')
+                        self.assertIn(f"id={z}", formatted, (p.name, item))
+            for key in ('prepare', 'learn'):
+                for item in t.get(key, []):
+                    if item.get('doc'):
+                        self.assertIn(f"id={item['doc']}", formatted, (p.name, key, item))
+                    elif item.get('zim'):
+                        z = 'zim:' + item['zim'].strip('/').removeprefix('zim/')
+                        self.assertIn(f"id={z}", formatted, (p.name, key, item))
+            for m in t['gaps'].get('missing', []):
+                self.assertIn(m, formatted, (p.name, 'missing', m))
+            for d in t['gaps'].get('disagree', []):
+                self.assertIn(d, formatted, (p.name, 'disagree', d))
+
+    def test_page_body_tools_schemas_and_read_pages_untruncated(self):
+        # Tool schemas have no arbitrary maxItems on read.pages or maximum on search.limit.
+        search_props = assistant.TOOLS[0]['function']['parameters']['properties']
+        read_props = assistant.TOOLS[1]['function']['parameters']['properties']
+        self.assertNotIn('maximum', search_props['limit'])
+        self.assertNotIn('maxItems', read_props['pages'])
+        for param in ('start', 'end', 'offset', 'limit'):
+            self.assertIn(param, read_props)
+
+        # _read_pages returns all requested pages (>3) and full page text (>4500 chars) without slicing.
+        long_p1 = 'Start of dosage table. ' + ('Row detail. ' * 420) + 'TAIL_DOSAGE_END'
+        with mock.patch.object(server, 'page_texts', return_value=[long_p1, 'Page 2', 'Page 3', 'Page 4 tail']):
+            sess = assistant.Session()
+            txt, summ = assistant.run_tool('read', {'id': 'manual', 'pages': [1, 2, 3, 4]}, sess)
+            self.assertEqual(summ['pages'], [1, 2, 3, 4])
+            self.assertIn('TAIL_DOSAGE_END', txt)
+            self.assertIn('Page 4 tail', txt)
+            ctx = assistant.context_for('doc:manual:1', assistant.Session())
+            self.assertIn('TAIL_DOSAGE_END', ctx)
+
+        # search tool does not clamp limit to 8 or slice query at 200 chars.
+        seen_args = []
+        long_q = ('symptom description word ' * 12) + 'final_keyword'
+        with mock.patch.object(server, 'hybrid', side_effect=lambda q, k, kind: (seen_args.append((q, k, kind)) or [])):
+            assistant.run_tool('search', {'query': long_q, 'limit': 15}, assistant.Session())
+        self.assertEqual(seen_args, [(long_q, 15, 'any')])
+
+    def test_article_and_video_pagination_and_ranges(self):
+        # 1. ZIM article pagination via read(id=..., offset=..., limit=...).
+        sess = assistant.Session()
+        art_id = 'zim:mdwiki_test.zim/A/Hypothermia'
+        txt1, s1 = assistant.run_tool('read', {'id': art_id, 'offset': 0, 'limit': 50}, sess)
+        self.assertTrue(s1['truncated'])
+        self.assertEqual(s1['next_offset'], 50)
+        self.assertGreater(s1['total_chars'], 50)
+        self.assertIn('offset=50', txt1)
+        txt2, s2 = assistant.run_tool('read', {'id': art_id, 'offset': 50, 'limit': 5000}, sess)
+        self.assertFalse(s2['truncated'])
+        self.assertNotIn('next_offset', s2)
+        self.assertIn('Wear dry layered insulation', txt2)
+
+        # 2. Long video transcript: >12 cues and >1200-char cue are returned untruncated; start/end and offset/limit work.
+        long_cue = 'Cue detail ' + ('x' * 1500) + ' CUE_END'
+        many_cues = [{'t': i * 30, 'text': long_cue if i == 0 else f'Step {i} instruction at {i * 30}s'} for i in range(20)]
+        with mock.patch.object(server, 'transcript', return_value={'source': 'captions', 'cues': many_cues}):
+            v_all, vs = assistant.run_tool('read', {'id': 'video-a'}, assistant.Session())
+            self.assertEqual((vs['total_cues'], vs['shown_cues'], vs['omitted_cues']), (20, 20, 0))
+            self.assertIn('CUE_END', v_all)
+            self.assertIn('Step 19 instruction', v_all)
+
+            v_win, vw = assistant.run_tool('read', {'id': 'video-a', 'start': 300, 'end': 420}, assistant.Session())
+            self.assertEqual(vw['shown_cues'], 5)
+            self.assertIn('Step 10 instruction', v_win)
+            self.assertIn('Step 14 instruction', v_win)
+            self.assertNotIn('Step 9 instruction', v_win)
+
+            v_page, vp = assistant.run_tool('read', {'id': 'video-a', 'offset': 0, 'limit': 4}, assistant.Session())
+            self.assertEqual((vp['shown_cues'], vp['omitted_cues'], vp['next_offset']), (4, 16, 4))
+            self.assertIn('16 later cues omitted', v_page)
+            self.assertIn('offset=4', v_page)
+
+            ctx = assistant.context_for('video:video-a:300', assistant.Session())
+            self.assertIn('other transcript cues outside this window', ctx)
+
+    def test_lookup_place_shows_all_fetched_places_and_normalize_about_untruncated(self):
+        fake_places = [
+            {'name': f'Springfield {i}', 'kind': 'town', 'detail': f'State {i}', 'lat': 30.0 + i, 'lon': -90.0 - i, 'match': 'exact', 'onMap': False}
+            for i in range(5)
+        ]
+        with mock.patch.object(server, 'places', return_value=fake_places):
+            txt, summ = assistant.run_tool('lookup_place', {'query': 'Springfield'}, assistant.Session())
+        self.assertEqual(summ['count'], 5)
+        for i in range(5):
+            self.assertIn(f'Springfield {i}', txt)
+
+        long_id = 'doc:' + ('a' * 250) + ':12'
+        self.assertEqual(assistant.normalize_about(about=long_id), long_id)
+        self.assertEqual(assistant.normalize_about(context={'doc': 'b' * 250, 'page': 7}), 'doc:' + ('b' * 250) + ':7')
+
+    def test_omits_max_tokens_and_surfaces_length_finish_reason(self):
+        seen = []
+
+        def reply(body, _headers):
+            seen.append(body)
+            return {'sse': [
+                {'choices': [{'delta': {'content': 'Step 1: boil water [S1].'}}]},
+                {'choices': [{'delta': {}, 'finish_reason': 'length'}]},
+            ]}
+
+        srv = MockOpenAI({'data': [{'id': 'gemma-4-e4b'}]}, reply)
+        self.addCleanup(srv.close)
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=events.append, url=srv.url)
+        self.assertNotIn('max_tokens', seen[0])
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertTrue(done.get('truncated'))
+        self.assertIn('output length limit', done['answer'])
+
+        # Empty visible output due to finish_reason == 'length' (e.g. stripped <think>) surfaces clear error.
+        srv2 = MockOpenAI({'data': [{'id': 'reasoner'}]}, lambda _b, _h: {'sse': [
+            {'choices': [{'delta': {'content': '<think>thinking forever'}}]},
+            {'choices': [{'delta': {}, 'finish_reason': 'length'}]},
+        ]})
+        self.addCleanup(srv2.close)
+        evs2 = []
+        assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=evs2.append, url=srv2.url)
+        err = next(e for e in evs2 if e['type'] == 'error')
+        self.assertEqual(err['error'], 'length')
+
+    def test_more_than_three_tool_rounds_and_repeat_loop_termination(self):
+        # 5 distinct tool rounds + 6th final answer round all succeed without stopping at 3.
+        step = [0]
+
+        def five_rounds(body, _headers):
+            step[0] += 1
+            if step[0] <= 5:
+                return sse_tool_calls([(f'c{step[0]}', 'read', {'id': 'manual', 'pages': [((step[0] - 1) % 3) + 1], 'offset': step[0]})])
+            return sse_text(['All five tool rounds completed [S1].'])
+
+        srv = MockOpenAI({'data': [{'id': 'qwen3', 'meta': {'n_ctx': 32768}}]}, five_rounds)
+        self.addCleanup(srv.close)
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=events.append, url=srv.url)
+        done = next(e for e in events if e['type'] == 'done')
+        self.assertEqual(len(done['tools']), 5)
+        self.assertIn('All five tool rounds completed', done['answer'])
+
+        # Identical repeated tool call triggers final-answer round instead of spinning.
+        rep = [0]
+
+        def repeat_model(body, _headers):
+            rep[0] += 1
+            if body.get('tools'):
+                return sse_tool_calls([(f'r{rep[0]}', 'read', {'id': 'manual', 'pages': [1]})])
+            return sse_text(['Stopped repeating and answered [S1].'])
+
+        srv2 = MockOpenAI({'data': [{'id': 'qwen3', 'meta': {'n_ctx': 32768}}]}, repeat_model)
+        self.addCleanup(srv2.close)
+        evs2 = []
+        assistant.chat([{'role': 'user', 'content': 'boil water'}], emit=evs2.append, url=srv2.url)
+        done2 = next(e for e in evs2 if e['type'] == 'done')
+        self.assertEqual(len(done2['tools']), 1)
+        self.assertIn('Stopped repeating', done2['answer'])
+
+    def test_long_history_and_large_chat_post_over_bridge(self):
+        # >12 turns and >6000-char messages pass through within n_ctx, and POST /api/chat >256 KiB succeeds.
+        seen_msgs = []
+        srv = MockOpenAI({'data': [{'id': 'qwen3', 'meta': {'n_ctx': 131072}}]}, lambda b, _h: (seen_msgs.append(b['messages']) or sse_text(['Boil water [S1].'])))
+        self.addCleanup(srv.close)
+
+        long_turn = 'Early medical context ' + ('m' * 7000) + ' EARLY_END'
+        history = [{'role': 'user', 'content': long_turn}, {'role': 'assistant', 'content': 'Noted.'}]
+        for i in range(16):
+            history.append({'role': 'user', 'content': f'Turn {i} question ' + ('z' * 16000)})
+            history.append({'role': 'assistant', 'content': f'Turn {i} answer'})
+        history.append({'role': 'user', 'content': 'How long do I boil water?'})
+        payload = {'messages': history}
+        raw_body = json.dumps(payload).encode('utf-8')
+        self.assertGreater(len(raw_body), B.MAX_POST)
+
+        b = B.Bridge(server)
+        got = {'status': None, 'chunks': [], 'done': threading.Event()}
+
+        class Sink(B.Sink):
+            def head(self, status, _reason, _headers):
+                got['status'] = status
+
+            def data(self, chunk):
+                got['chunks'].append(chunk)
+
+            def finish(self, _ok):
+                got['done'].set()
+
+        with mock.patch.dict(os.environ, {'LASTBOOK_LLM_URL': srv.url}, clear=False):
+            b.start('POST', '/api/chat', raw_body, Sink())
+            self.assertTrue(got['done'].wait(15))
+        self.assertEqual(got['status'], 200)
+        # All 35 history messages + 1 system message = 36 messages preserved within 131k n_ctx, including >6000-char message.
+        self.assertEqual(len(seen_msgs[0]), len(history) + 1)
+        self.assertIn('EARLY_END', seen_msgs[0][1]['content'])
+
+
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 

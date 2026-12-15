@@ -9,14 +9,14 @@ Lastbook bundles no model of its own; you answer from it directly via the read/s
 
 ```bash
 lastbook search "QUESTION" --read            # ranked passages; --read adds full page text for top 4 PDF hits
-lastbook search "QUESTION" --kind encyclopedia     # or manual, video (--limit 1..20)
-lastbook read DOC_ID --pages 37-38           # PDF pages (max 10/call) or saved web page text
-lastbook read "zim:FILE.zim/Article" --section treatment   # ZIM article or matching section
+lastbook search "QUESTION" --kind encyclopedia     # or manual, video (--limit N)
+lastbook read DOC_ID --pages 37-38           # PDF pages or saved web page text
+lastbook read "zim:FILE.zim/Article" --section treatment   # ZIM article or matching section (--offset, --limit)
 lastbook page DOC_ID 38                      # render PDF page to PNG (scans, diagrams, tables; --out, --width)
-lastbook transcript VIDEO_ID --query "tinder"      # timed lines (`t` in seconds)
+lastbook transcript VIDEO_ID --query "tinder"      # timed lines (`t` in seconds; optional --limit)
 lastbook guides                              # list situation guides (hurt, water, power, ...)
 lastbook guide ID                            # cited pages and warnings for one guide
-lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors   # or "LAT,LON"
+lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors   # or "LAT,LON" (optional --limit)
 lastbook ask "QUESTION" [--json] [--model ID] [--url URL]        # grounded answer via local model (or default Omarchy agent fallback)
 lastbook status                              # library counts, meaning search, installed maps
 lastbook open DOC_ID 38                      # open that page in the desktop window

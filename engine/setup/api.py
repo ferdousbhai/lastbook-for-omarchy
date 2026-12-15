@@ -1104,7 +1104,7 @@ ROUTES = {
     ('GET', 'job'): lambda s, b: s.public_job(),
     ('GET', 'here'): lambda s, b: {'here': s.here(), 'map_offer': here.asking(s.settings_dir), 'towns': s.towns()},
     ('POST', 'check'): lambda s, b: s.check(),
-    ('POST', 'start'): lambda s, b: s.start(b.get('pack'), b.get('folder'), repair=bool(b.get('repair')), world=bool(b.get('world')), regions=[x for x in (b.get('regions') if isinstance(b.get('regions'), list) else []) if isinstance(x, str)][:50]),
+    ('POST', 'start'): lambda s, b: s.start(b.get('pack'), b.get('folder'), repair=bool(b.get('repair')), world=bool(b.get('world')), regions=[x for x in (b.get('regions') if isinstance(b.get('regions'), list) else []) if isinstance(x, str)]),
     ('POST', 'pause'): lambda s, b: s.pause(),
     ('POST', 'resume'): lambda s, b: s.resume(),
     ('POST', 'cancel'): lambda s, b: s.cancel(),

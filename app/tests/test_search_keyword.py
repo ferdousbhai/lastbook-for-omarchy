@@ -174,6 +174,72 @@ out = [ok('/zim/a.zim/The Future We Deserve/...middle... - Nick Taylor'), ok('/z
        ok('/zim/a.zim/../../catalog.json'), ok('/zim/..'), ok('/documents/../catalog.json'), ok('/documents/..hidden/x.pdf')]'''
         self.assertEqual(engine(self.data, code), [True, True, False, False, False, False])
 
+    def test_kind_filtered_fts_does_not_lose_videos_behind_hundreds_of_pdf_hits(self):
+        """find() and hybrid() filter kind inside SQL before LIMIT so >650 PDF matches never hide a video hit."""
+        data = TMP / 'many-pdfs'
+        lib = data / 'library-data'
+        for d in ('documents', 'videos'):
+            (lib / d).mkdir(parents=True)
+        (lib / 'documents' / 'big.pdf').write_bytes(b'x')
+        (lib / 'videos' / 'v.mp4').write_bytes(b'x')
+        recs = [
+            {'id': 'bigpdf', 'kind': 'pdf', 'path': 'documents/big.pdf', 'title': 'Water Encyclopedia', 'publisher': 'WHO', 'pages': 700,
+             'notes': 'Safety edition note: ' + ('Z' * 400) + ' END_SAFETY'},
+            {'id': 'video-v', 'kind': 'video', 'path': 'videos/v.mp4', 'title': 'Campfire clip', 'publisher': 'Test', 'duration': 60},
+        ]
+        # 700 dense PDF pages with high BM25 score for "water", plus 1 video row with lower score.
+        rows = [('bigpdf', 'Water Manual', 'WHO', 'water', 'documents/big.pdf', p, 'water water water purify drinking water') for p in range(1, 701)]
+        rows.append(('video-v', 'Campfire clip', 'Test', 'outdoors', 'videos/v.mp4', 1, 'mentions water once in a longer unrelated passage of words ' * 8))
+        (lib / 'catalog.json').write_text(json.dumps(recs))
+        (lib / 'summary.json').write_text('{"resources": 2}')
+        search_db(lib / 'search.sqlite', rows)
+
+        code = '''
+f_vid = [r['id'] for r in server.find('water', kind='video')['results']]
+h_vid = [r['doc_id'] for r in server.hybrid('water', 8, kind='video')]
+h_note = server._src(server.catalog()['by_id']['bigpdf'])['notes']
+bad_low = bad_high = False
+try:
+    server.render_page(server.catalog()['by_id']['bigpdf'], 1, 100)
+except ValueError:
+    bad_low = True
+try:
+    server.render_page(server.catalog()['by_id']['bigpdf'], 1, 5000)
+except ValueError:
+    bad_high = True
+out = [f_vid, h_vid, h_note.endswith('END_SAFETY'), len(h_note) > 400, bad_low, bad_high]
+'''
+        self.assertEqual(engine(data, code), [['video-v'], ['video-v'], True, True, True, True])
+
+    def test_retrieve_endpoint_accepts_k_above_20_and_long_queries(self):
+        data = TMP / 'many-docs'
+        lib = data / 'library-data'
+        (lib / 'documents').mkdir(parents=True)
+        recs, rows = [], []
+        for i in range(26):
+            (lib / 'documents' / f'd{i}.pdf').write_bytes(b'x')
+            recs.append({'id': f'doc{i}', 'kind': 'pdf', 'path': f'documents/d{i}.pdf', 'title': f'Manual {i}', 'publisher': 'Test', 'pages': 1})
+            rows.append((f'doc{i}', f'Manual {i}', 'Test', 'water', f'documents/d{i}.pdf', 1, f'filter water safely item {i}'))
+        (lib / 'catalog.json').write_text(json.dumps(recs))
+        (lib / 'summary.json').write_text('{"resources": 26}')
+        search_db(lib / 'search.sqlite', rows)
+
+        code = '''
+import threading, bridge as B
+class Rec(B.Sink):
+    def __init__(self): self.status, self.parts, self.done = None, [], threading.Event()
+    def head(self, status, _r, _h): self.status = status
+    def data(self, chunk): self.parts.append(chunk)
+    def finish(self, _ok): self.done.set()
+b = B.Bridge(server)
+r = Rec()
+b.start('GET', '/api/retrieve?q=filter+water&k=25', None, r)
+r.done.wait(10)
+body = json.loads(b''.join(r.parts))
+out = [r.status, len(body['results'])]
+'''
+        self.assertEqual(engine(data, code), [200, 25])
+
 
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)

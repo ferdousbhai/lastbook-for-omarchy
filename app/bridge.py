@@ -26,7 +26,7 @@ MiB = 1024 * 1024
 CHUNK = MiB                         # largest piece handed to a stream Sink
 VIDEO_PIECE = 8 * MiB               # all of a video an answer holds: its start. A memory guard for a page that names one; the window plays the library's videos from disk.
 BIG_BODY = 64 * MiB                 # the largest answer handed over whole. The largest real saved page is 44 MB.
-MAX_POST = 256 * 1024               # setup and /api/chat (the engine's own limit on chat is 200,000 bytes)
+MAX_POST = 256 * 1024               # setup POSTs; /api/chat uses BIG_BODY so long threads do not hit 413
 
 LANES = {           # name: most workers
     'small': 48,    # /api/
@@ -324,7 +324,8 @@ class Bridge:
         if method not in ('GET', 'POST'):
             return _plain(405, 'Method Not Allowed', b'refused'), None
         path = target.split('?', 1)[0]
-        if method == 'POST' and body is not None and len(body) > MAX_POST:
+        post_limit = BIG_BODY if path == '/api/chat' else MAX_POST
+        if method == 'POST' and body is not None and len(body) > post_limit:
             return _plain(413, 'Too Large', b'refused'), None
         lines = [f'{method} {target} HTTP/1.1', 'Host: localhost', 'Connection: close']
         real = urllib.parse.unquote(path).lower()

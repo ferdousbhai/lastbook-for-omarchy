@@ -40,7 +40,6 @@ Item {
   property bool wordsOnly: false
 
   readonly property int maxResults: 8
-  readonly property int maxQuery: 200
   readonly property int maxOutput: 1048576
   // How long a command may take before it is stopped.
   property int patience: 20000
@@ -66,8 +65,13 @@ Item {
   // One line of plain text, at most `limit` characters: no line breaks, control characters or direction overrides.
   function plain(value: var, limit: int): string {
     if (typeof value !== "string") return ""
-    var text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim()
+    var text = backend.cleanQuery(value)
     return text.length > limit ? text.slice(0, limit - 1).trim() + "…" : text
+  }
+  // One line of plain query text: no line breaks, control characters or direction overrides.
+  function cleanQuery(value: var): string {
+    if (typeof value !== "string") return ""
+    return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim()
   }
   function whole(value: var, limit: int): int {
     return typeof value === "number" && isFinite(value) && value >= 0 && value <= limit ? Math.floor(value) : -1
@@ -102,7 +106,7 @@ Item {
     backend.ask({kind: "status", query: ""})
   }
   function search(text: string) {
-    var query = backend.plain(text, backend.maxQuery)
+    var query = backend.cleanQuery(text)
     if (query === "") {
       backend.results = []
       backend.answered = ""

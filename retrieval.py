@@ -839,8 +839,8 @@ class Index:
                 db.execute('DELETE FROM docstate WHERE doc_id=?', (d,))
                 db.execute('DELETE FROM staging WHERE doc_id=?', (d,))
         self.tx(db, w)
-        self.status['repaired'] = {'rows_without_vectors': rows - vec_rows, 'documents_requeued': docs[:20],
-                                   'at': time.strftime('%Y-%m-%dT%H:%M:%S')}
+        self.status['repaired'] = {'rows_without_vectors': rows - vec_rows, 'documents_requeued': docs,
+                                   'documents_requeued_total': len(docs), 'at': time.strftime('%Y-%m-%dT%H:%M:%S')}
         return rows - vec_rows
 
     def _hide(self, db, doc_ids, forget_text=False):
@@ -1215,14 +1215,14 @@ class Index:
             if not len(ids):
                 return []
             scores = m[ids].astype(np.float32) @ qv
-            if len(scores) > k and allowed is None and doc not in excl:
+            if k is not None and len(scores) > k and allowed is None and doc not in excl:
                 pos = np.argpartition(-scores, k - 1)[:k]
                 pos = pos[np.argsort(-scores[pos])]
             else:
                 pos = np.argsort(-scores)
             order = ids[pos]
             score_at = lambda j: float(scores[pos[j]])
-            step = min(256, max(k * 2, 16)) if allowed is None else 256
+            step = (min(256, max(k * 2, 16)) if k is not None else 256) if allowed is None else 256
         else:
             s = self._score_all(m, qv)
             live = act[:len(s)]
@@ -1248,7 +1248,7 @@ class Index:
             cand = np.flatnonzero(s >= max(floor, med + margin))
             order = cand[np.argsort(-s[cand])]
             score_at = lambda j: float(s[order[j]])
-            step = min(256, max(k + 8, 32)) if (allowed is None and not excl) else 256
+            step = (min(256, max(k + 8, 32)) if k is not None else 256) if (allowed is None and not excl) else 256
         out = []
         for b in range(0, len(order), step):  # fetch candidates in batches, stop once k passed the filters
             batch = order[b:b + step]
@@ -1264,7 +1264,7 @@ class Index:
                 if scale is not None:
                     item['z'] = (sc - scale[0]) / scale[1]
                 out.append(item)
-                if len(out) >= k:
+                if k is not None and len(out) >= k:
                     return out
         return out
 

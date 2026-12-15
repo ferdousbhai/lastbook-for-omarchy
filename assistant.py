@@ -36,15 +36,10 @@ import urllib.request
 from pathlib import Path
 
 import encyclopedia
+import retrieval
 
-MAX_ROUNDS = 3
-ROUND_TOKENS = 1800
 PREFETCH_HITS = 6
 PREFETCH_FULL_PAGES = 3
-PAGE_CHARS = 2800
-TOOL_PAGE_CHARS = 3500
-ARTICLE_CHARS = 10000
-MAX_HISTORY = 12
 DEFAULT_CONTEXT = 32768
 PAGE_IMAGE_WIDTH = 900
 MAX_PAGE_IMAGES = 2
@@ -540,8 +535,8 @@ def _is_inkling(model_name):
 
 
 # --------------------------------------------------------------- retrieval --
-def _page_body(texts, p, limit):
-    return re.sub(r'[ \t]{2,}', ' ', texts[p - 1]).strip()[:limit] if 0 < p <= len(texts) else ''
+def _page_body(texts, p):
+    return re.sub(r'[ \t]{2,}', ' ', texts[p - 1]).strip() if 0 < p <= len(texts) else ''
 
 
 def _src(r, page=None, t=None, excerpt='', excerpt_len=600, **extra):
@@ -594,17 +589,21 @@ TOOLS = [
         'parameters': {'type': 'object', 'properties': {
             'query': {'type': 'string', 'description': 'Plain-word search query'},
             'kind': {'type': 'string', 'enum': ['any', 'manual', 'video', 'encyclopedia']},
-            'limit': {'type': 'integer', 'minimum': 1, 'maximum': 8},
+            'limit': {'type': 'integer', 'minimum': 1},
         }, 'required': ['query']},
     }},
     {'type': 'function', 'function': {
         'name': 'read',
-        'description': 'Read a source by id or citation key (S#): PDF/HTML pages, ZIM article (optional `section`), video transcript (optional `query`), or `guide:<id>` (omit `id` to list guides).',
+        'description': 'Read a source by id or citation key (S#): PDF/HTML pages, ZIM article (optional `section`, `offset`, `limit`), video transcript (optional `query`, `start`/`end` seconds, `offset`, `limit`), or `guide:<id>` (omit `id` to list guides).',
         'parameters': {'type': 'object', 'properties': {
             'id': {'type': 'string', 'description': 'doc id, zim:... id, video id, guide:<id>, S#, or "guides"'},
-            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'maxItems': 3, 'description': 'PDF page numbers (max 3)'},
+            'pages': {'type': 'array', 'items': {'type': 'integer'}, 'description': 'PDF page numbers'},
             'section': {'type': 'string', 'description': 'Encyclopedia heading prefix (e.g. Treatment)'},
             'query': {'type': 'string', 'description': 'Topic words for a video transcript'},
+            'start': {'type': 'number', 'minimum': 0, 'description': 'Start timestamp in seconds for a video transcript'},
+            'end': {'type': 'number', 'minimum': 0, 'description': 'End timestamp in seconds for a video transcript'},
+            'offset': {'type': 'integer', 'minimum': 0, 'description': 'Character offset (encyclopedia article) or cue offset (video transcript) to continue reading'},
+            'limit': {'type': 'integer', 'minimum': 1, 'description': 'Maximum characters (encyclopedia article) or cues (video transcript) to return'},
         }},
     }},
     {'type': 'function', 'function': {
@@ -681,23 +680,34 @@ def _render_page_part(r, page_num):
 
 
 def _format_guide(t):
+    def fmt_item(i, bullet):
+        note = f" - {i['note']}" if i.get('note') else ''
+        if i.get('doc'):
+            p = f", page {i['page']}" if i.get('page') else ''
+            label = i.get('label') or (i.get('src') or {}).get('title', '')
+            return f"{bullet}{label} (id={i['doc']}{p}){note}"
+        if i.get('zim'):
+            z = 'zim:' + i['zim'].strip('/').removeprefix('zim/')
+            label = i.get('label') or i.get('title') or z
+            return f"{bullet}{label} (id={z}){note}"
+        return None
+
     lines = [f"Guide: {t.get('title', t['id'])} (id=guide:{t['id']})"]
     if t.get('intro'):
         lines.append(t['intro'])
-    for c in t.get('choices', [])[:12]:
+    for c in t.get('choices', []):
         head = f"- {c.get('label', '')}" + (f" ({c['hint']})" if c.get('hint') else '')
         lines.append(head)
-        for i in c.get('read', [])[:4]:
-            if i.get('doc'):
-                p = f", page {i['page']}" if i.get('page') else ''
-                note = f" — {i['note']}" if i.get('note') else ''
-                lines.append(f"  * {i.get('label') or (i.get('src') or {}).get('title', '')} (id={i['doc']}{p}){note}")
-            elif i.get('zim'):
-                z = 'zim:' + i['zim'].strip('/').removeprefix('zim/')
-                lines.append(f"  * {i.get('label', z)} (id={z})")
+        if c.get('goto'):
+            target = str(c['goto']).split('/', 1)[0]
+            lines.append(f"  * See guide:{target} ({c['goto']})")
+        for i in c.get('read', []):
+            line = fmt_item(i, '  * ')
+            if line:
+                lines.append(line)
     if t.get('limits'):
         lines.append('When to stop and get help:')
-        for lim in t['limits'][:10]:
+        for lim in t['limits']:
             if lim.get('text'):
                 src = lim.get('src') or {}
                 ref = f" (id={lim['doc']}" + (f", page {lim['page']}" if lim.get('page') else '') + ')' if lim.get('doc') else ''
@@ -709,22 +719,22 @@ def _format_guide(t):
             continue
         lines.append(heading)
         if key == 'route':
-            for st in items[:8]:
+            for st in items:
                 lines.append(f"- {st.get('title', '')}: {st.get('goal', '')}".rstrip(': '))
-                for i in st.get('read', [])[:3]:
-                    if i.get('doc'):
-                        p = f", page {i['page']}" if i.get('page') else ''
-                        lines.append(f"  * {i.get('label', '')} (id={i['doc']}{p})")
+                for i in st.get('read', []):
+                    line = fmt_item(i, '  * ')
+                    if line:
+                        lines.append(line)
         else:
-            for i in items[:6]:
-                if i.get('doc'):
-                    p = f", page {i['page']}" if i.get('page') else ''
-                    lines.append(f"- {i.get('label', '')} (id={i['doc']}{p})")
+            for i in items:
+                line = fmt_item(i, '- ')
+                if line:
+                    lines.append(line)
     gaps = t.get('gaps') or {}
     if gaps.get('missing'):
-        lines.append('Not covered by this guide: ' + '; '.join(gaps['missing'][:4]))
+        lines.append('Not covered by this guide: ' + '; '.join(gaps['missing']))
     if gaps.get('disagree'):
-        lines.append('Sources disagree: ' + '; '.join(gaps['disagree'][:4]))
+        lines.append('Sources disagree: ' + '; '.join(gaps['disagree']))
     return '\n'.join(lines)
 
 
@@ -757,8 +767,29 @@ def _read_guide(gid, sess):
     return _src_block(k, src, body), {'kind': 'guide', 'id': gid, 'title': t.get('title') or gid}
 
 
-def _read_article(doc_id, section, sess):
-    sec = str(section or '')[:80]
+def _fmt_ts(t):
+    if t is None:
+        return '?'
+    sec = max(0, int(t))
+    return f'{sec // 60}:{sec % 60:02d}'
+
+
+def _parse_num_opt(val, cast, minimum):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = cast(val)
+    except (TypeError, ValueError):
+        return None
+    return max(minimum, n)
+
+
+def _tool_char_budget(n_ctx):
+    return max(4000, _history_char_budget(n_ctx, len(SYSTEM)) // 2)
+
+
+def _read_article(doc_id, section, sess, offset=None, limit=None, n_ctx=DEFAULT_CONTEXT):
+    sec = str(section or '')
     if not S.ENC:
         return 'No encyclopedias are loaded in this library.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'none'}
     if sec and not S.ENC.matched(doc_id, sec):
@@ -766,34 +797,111 @@ def _read_article(doc_id, section, sess):
         if heads:
             return (f'No section of {doc_id} matches {sec!r}. Available sections: {"; ".join(heads)}.',
                     {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'section'})
-    got = S.ENC.read(doc_id, sec, ARTICLE_CHARS)
-    if not got:
-        return f'No encyclopedia article with id {doc_id!r}. Use `search` to find one.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'unknown'}
-    r, body = got
-    src = _src(r, None, None, body, **({'section': sec} if sec else {}))
-    return _src_block(sess.add(src), src, body), {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'title': r['title']}
+    start = _parse_num_opt(offset, int, 0) or 0
+    lim = _parse_num_opt(limit, int, 1)
+    eff_limit = lim if lim is not None else _tool_char_budget(n_ctx)
+    if hasattr(S.ENC, 'read_slice'):
+        got = S.ENC.read_slice(doc_id, section=sec or None, offset=start, limit=eff_limit)
+        if not got:
+            return f'No encyclopedia article with id {doc_id!r}. Use `search` to find one.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'unknown'}
+        r, chunk, total_chars, next_offset = got
+    else:
+        got = S.ENC.read(doc_id, sec, eff_limit)
+        if not got:
+            return f'No encyclopedia article with id {doc_id!r}. Use `search` to find one.', {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'error': 'unknown'}
+        r, chunk = got
+        total_chars, next_offset = len(chunk), None
+    if start >= total_chars and total_chars > 0:
+        return (f'Offset {start} is past the end of {doc_id} ({total_chars} characters total).',
+                {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'title': r['title'], 'offset': start, 'total_chars': total_chars, 'truncated': False})
+    body = chunk
+    if next_offset is not None:
+        sec_arg = f', section={sec!r}' if sec else ''
+        body = chunk + f'\n[...article continues: showing chars {start}-{next_offset} of {total_chars}. Call read(id={doc_id!r}{sec_arg}, offset={next_offset}) for more.]'
+    src = _src(r, None, None, chunk, **({'section': sec} if sec else {}))
+    summary = {'kind': 'article', 'id': doc_id, 'doc_id': doc_id, 'title': r['title'],
+               'offset': start, 'total_chars': total_chars, 'truncated': next_offset is not None}
+    if next_offset is not None:
+        summary['next_offset'] = next_offset
+    return _src_block(sess.add(src), src, body), summary
 
 
-def _read_video(r, video_id, query, sess):
+def _read_video(r, video_id, query, sess, start=None, end=None, offset=None, limit=None, n_ctx=DEFAULT_CONTEXT):
     pub = S.public(r)
-    q = str(query or '')[:200]
-    wins = S.INDEX.semantic(q, 4, doc=video_id) if (q and S.INDEX) else []
-    if not wins:
-        cues = (S.transcript(video_id) or {}).get('cues') or []
+    q = str(query or '').strip()
+    start_s = _parse_num_opt(start, float, 0.0)
+    end_s = _parse_num_opt(end, float, 0.0)
+    off = _parse_num_opt(offset, int, 0) or 0
+    lim = _parse_num_opt(limit, int, 1)
+    cues = (S.transcript(video_id) or {}).get('cues') or []
+    no_tx = ('This video has no saved transcript or captions, so its content cannot be read.',
+             {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'], 'error': 'no transcript'})
+    notes, wins = [], []
+    if start_s is not None or end_s is not None:
         if not cues:
-            return ('This video has no saved transcript or captions, so its content cannot be read.',
-                    {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'], 'error': 'no transcript'})
-        if q:
+            return no_tx
+        wins = [c for c in cues if c.get('t') is not None and (start_s is None or c['t'] >= start_s) and (end_s is None or c['t'] <= end_s)]
+        if not wins:
+            timed = [c['t'] for c in cues if c.get('t') is not None]
+            span = f'{_fmt_ts(min(timed))}-{_fmt_ts(max(timed))}' if timed else 'untimed'
+            return (f'No transcript cues in that time range; transcript spans {span} ({len(cues)} cues).',
+                    {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'], 'total_cues': len(cues), 'shown_cues': 0, 'omitted_cues': len(cues)})
+    elif q:
+        all_near = S.INDEX.semantic(q, None, doc=video_id) if S.INDEX else []
+        if all_near:
+            above = [w for w in all_near if w.get('sem', 0) >= retrieval.FLOOR]
+            wins = above if above else (all_near if lim is not None else [])
+        if not wins:
+            if not cues:
+                return no_tx
             words = [w for w in re.findall(r'[a-z0-9]{3,}', q.lower()) if w not in S.STOP]
             matched = [c for c in cues if any(w in (c.get('text') or '').lower() for w in words)] if words else []
-            wins = matched[:8] or cues[:12]
-        else:
-            wins = cues[:12]
-    out = []
-    for w in sorted(wins, key=lambda item: item.get('t') or 0):
-        src = _src(r, None, w.get('t'), w.get('text') or '')
-        out.append(_src_block(sess.add(src), src, (w.get('text') or '')[:1200]))
-    return '\n\n'.join(out), {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title']}
+            if matched:
+                wins = matched
+            else:
+                wins = cues
+                notes.append(f'No transcript lines matched {q!r}; showing transcript cues instead.')
+    else:
+        if not cues:
+            return no_tx
+        wins = cues
+
+    ordered = sorted(wins, key=lambda item: item.get('t') or 0)
+    total_cues = len(ordered)
+    if off >= total_cues:
+        return (f'Offset {off} is past the end of the transcript ({total_cues} cues total).',
+                {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'], 'total_cues': total_cues, 'shown_cues': 0, 'omitted_cues': total_cues})
+    remaining = ordered[off:] if lim is None else ordered[off:off + lim]
+    budget = _tool_char_budget(n_ctx)
+    out, shown_wins, chars = [], [], 0
+    for w in remaining:
+        text = w.get('text') or ''
+        if shown_wins and chars + len(text) > budget:
+            break
+        src = _src(r, None, w.get('t'), text)
+        out.append(_src_block(sess.add(src), src, text))
+        shown_wins.append(w)
+        chars += len(text)
+    shown_count = len(shown_wins)
+    next_offset = off + shown_count if off + shown_count < total_cues else None
+    omitted_cues = total_cues - shown_count
+    if next_offset is not None:
+        omitted_after = total_cues - next_offset
+        shown_span = f"{_fmt_ts(shown_wins[0].get('t'))}-{_fmt_ts(shown_wins[-1].get('t'))}"
+        rem_span = f"{_fmt_ts(ordered[next_offset].get('t'))}-{_fmt_ts(ordered[-1].get('t'))}"
+        notes.append(
+            f'Showing {shown_count} of {total_cues} cues ({shown_span}); {omitted_after} later cues omitted ({rem_span}). '
+            f'Call read(id={video_id!r}, offset={next_offset}) or pass start/end seconds for more.'
+        )
+    elif off > 0:
+        notes.append(f'Showing cues {off + 1}-{off + shown_count} of {total_cues} ({off} earlier cues omitted before offset={off}).')
+    if notes:
+        out.append('\n'.join(notes))
+    summary = {'kind': 'video', 'id': video_id, 'video_id': video_id, 'title': pub['title'],
+               'total_cues': total_cues, 'shown_cues': shown_count, 'omitted_cues': omitted_cues}
+    if next_offset is not None:
+        summary['next_offset'] = next_offset
+    return '\n\n'.join(out), summary
 
 
 def _read_pages(r, doc_id, raw_pages, want_visual, sess, vision=False, default_page=1):
@@ -803,7 +911,7 @@ def _read_pages(r, doc_id, raw_pages, want_visual, sess, vision=False, default_p
     elif isinstance(raw_pages, (int, str)):
         raw_pages = [raw_pages]
     pages = []
-    for p in list(raw_pages)[:3]:
+    for p in list(raw_pages):
         try:
             pages.append(int(p))
         except (TypeError, ValueError):
@@ -815,7 +923,7 @@ def _read_pages(r, doc_id, raw_pages, want_visual, sess, vision=False, default_p
         if not 1 <= p <= max(1, len(texts)):
             out.append(f'(page {p} does not exist; the document has {len(texts)} pages)')
             continue
-        raw_body = _page_body(texts, p, TOOL_PAGE_CHARS)
+        raw_body = _page_body(texts, p)
         attached_img = False
         if vision and r['kind'] == 'pdf' and len(img_parts) < MAX_PAGE_IMAGES and (want_visual or len(raw_body) < SPARSE_PAGE_CHARS):
             part = _render_page_part(r, p)
@@ -838,18 +946,18 @@ def _read_pages(r, doc_id, raw_pages, want_visual, sess, vision=False, default_p
     return text_out, summary
 
 
-def run_tool(name, args, sess, vision=False):
+def run_tool(name, args, sess, vision=False, n_ctx=DEFAULT_CONTEXT):
     if not isinstance(args, dict):
         args = {}
     orig_name = name
     name = _TOOL_ALIASES.get(name, name)
 
     if name == 'search':
-        q = str(args.get('query') or '')[:200].strip()
+        q = str(args.get('query') or '').strip()
         if not q:
             return 'Provide a non-empty query string.', {'query': '', 'count': 0}
         try:
-            limit = max(1, min(8, int(args.get('limit') or 6)))
+            limit = max(1, int(args.get('limit') or 6))
         except (TypeError, ValueError):
             limit = 6
         kind = str(args.get('kind') or 'any')
@@ -874,10 +982,11 @@ def run_tool(name, args, sess, vision=False):
                 return f'Provide an id for {orig_name}.', {'id': '', 'error': 'unknown'}
             return _read_guide('', sess)
         if target.startswith(encyclopedia.ARTICLE_PREFIX) or orig_name == 'read_article':
-            return _read_article(target, args.get('section'), sess)
+            return _read_article(target, args.get('section'), sess, offset=args.get('offset'), limit=args.get('limit'), n_ctx=n_ctx)
         r = S.catalog()['by_id'].get(target)
         if r and r['kind'] == 'video':
-            return _read_video(r, target, args.get('query'), sess)
+            return _read_video(r, target, args.get('query'), sess, start=args.get('start'), end=args.get('end'),
+                               offset=args.get('offset'), limit=args.get('limit'), n_ctx=n_ctx)
         if orig_name == 'get_timed_transcript':
             return f'No video with id {target!r} in the library.', {'kind': 'video', 'id': target, 'video_id': target, 'error': 'unknown'}
         if r and r['kind'] != 'metadata':
@@ -888,14 +997,14 @@ def run_tool(name, args, sess, vision=False):
                 {'id': target, 'error': 'unknown'})
 
     if name == 'lookup_place':
-        q = str(args.get('query') or '')[:100].strip()
+        q = str(args.get('query') or '').strip()
         if not q:
             return 'Provide a place name or "LAT,LON" coordinates.', {'query': '', 'count': 0}
         pl = S.places(q, 5)
         if not pl:
             return 'No place with that name in the offline gazetteer. Try the nearest larger town or "LAT,LON".', {'query': q, 'count': 0}
         lines = []
-        for p in pl[:3]:
+        for p in pl:
             k = sess.add({'kind': 'place', 'title': p['name'], 'publisher': p.get('source') or 'Gazetteer',
                           'lat': p['lat'], 'lon': p['lon'], 'excerpt': f"{p['kind']} · {p['detail']}"})
             note = '' if p.get('onMap') else ' — no installed offline street map covers this place'
@@ -981,17 +1090,17 @@ def normalize_about(about=None, context=None):
     """Accept either an `about` string ('doc:ID:PAGE', 'guide:ID', 'topic:ID', 'video:ID:T')
     or a `context` dict ({'guide': ...} or {'doc': ..., 'page': ...} or {'video': ..., 't': ...})."""
     if about:
-        return str(about)[:200]
+        return str(about)
     if not isinstance(context, dict):
         return None
     if context.get('guide'):
-        return f"guide:{str(context['guide'])[:120]}"
+        return f"guide:{context['guide']}"
     if context.get('doc'):
-        doc = str(context['doc'])[:160]
+        doc = str(context['doc'])
         page = context.get('page')
         return f'doc:{doc}:{int(page)}' if isinstance(page, int) or (isinstance(page, str) and page.isdigit()) else f'doc:{doc}:1'
     if context.get('video'):
-        v = str(context['video'])[:160]
+        v = str(context['video'])
         t = context.get('t')
         return f'video:{v}:{int(t)}' if isinstance(t, (int, float)) else f'video:{v}:0'
     return None
@@ -1019,7 +1128,7 @@ def context_for(about, sess):
         if not r:
             return None
         texts = S.page_texts(r)
-        body = _page_body(texts, p, 4000)
+        body = _page_body(texts, p)
         src = _src(r, p, None, body)
         k = sess.add(src)
         return ("The person is looking at this page right now (questions like 'this' refer to it):\n"
@@ -1033,15 +1142,20 @@ def context_for(about, sess):
         pub = S.public(r)
         cues = (S.transcript(v) or {}).get('cues') or []
         t = int(t_raw) if t_raw.isdigit() else 0
-        near = [c for c in cues if c.get('t') is not None and t - 60 <= c['t'] <= t + 120][:10] or cues[:10]
+        near = [c for c in cues if c.get('t') is not None and t - 60 <= c['t'] <= t + 120]
+        used_window = bool(near)
+        if not near:
+            near = cues
         if not near:
             return f'The person is watching the video "{pub["title"]}" (id {v}), which has no transcript, so its content cannot be read.'
         txt = ' '.join(c['text'] for c in near)
         src = _src(r, None, near[0].get('t'), txt)
         k = sess.add(src)
+        omitted = len(cues) - len(near)
+        omitted_note = f' ({omitted} other transcript cues outside this window; use `read` with `start`/`end` or `query` for the rest)' if omitted > 0 and used_window else ''
         return (f'The person is watching this video (around {t // 60}:{t % 60:02d}):\n'
-                + _src_block(k, src, txt[:3000])
-                + f'\nVideo id for `read`: {v}')
+                + _src_block(k, src, txt)
+                + f'\nVideo id for `read`: {v}{omitted_note}')
     if kind in ('topic', 'guide'):
         t = next((x for x in S.topics_resolved() if x['id'] == rest), None)
         if not t:
@@ -1058,7 +1172,7 @@ def context_for(about, sess):
 
 def _prefetch(question, sess):
     """Auto-prefetched round-1 library search: top 6 hybrid hits + full page text for up to 3 relevant PDF pages."""
-    hits = S.hybrid(question[:300], PREFETCH_HITS)
+    hits = S.hybrid(question, PREFETCH_HITS)
     if not hits:
         return [], 'An initial library search for the latest question found nothing. Try `search` with other wording or `read` with no `id` to browse situation guides once; if still nothing, say the library does not cover it.'
     by_id = S.catalog()['by_id']
@@ -1072,7 +1186,7 @@ def _prefetch(question, sess):
         if full_pages < PREFETCH_FULL_PAGES and score_ok and h.get('kind') == 'pdf' and h.get('page'):
             r = by_id.get(h['doc_id'])
             if r:
-                full = _page_body(S.page_texts(r), h['page'], PAGE_CHARS)
+                full = _page_body(S.page_texts(r), h['page'])
                 if full:
                     body = full
                     full_pages += 1
@@ -1134,7 +1248,8 @@ class _ThinkStripper:
 def _history_char_budget(n_ctx, system_chars):
     ctx = n_ctx if isinstance(n_ctx, int) and n_ctx >= 1024 else DEFAULT_CONTEXT
     sys_tokens = (system_chars // 3) + 600
-    avail = max(2048, ctx - sys_tokens - ROUND_TOKENS)
+    reply_reserve = max(1024, min(4096, ctx // 4))
+    avail = max(1024, ctx - sys_tokens - reply_reserve)
     return avail * 3
 
 
@@ -1188,7 +1303,8 @@ def _parse_tool_args(raw):
 def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180):
     """POST <base_url>/chat/completions (streaming or plain JSON).
 
-    Returns ('ok', content, tool_calls) | ('stopped', '', []) | ('http_error', status, detail) | ('error', detail, []).
+    Returns ('ok', content, tool_calls, finish_reason) | ('stopped', '', [], None)
+            | ('http_error', status, detail, None) | ('error', detail, [], None).
     """
     req = urllib.request.Request(
         base_url.rstrip('/') + '/chat/completions',
@@ -1205,9 +1321,9 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
             detail = ''
         finally:
             e.close()
-        return ('http_error', e.code, detail or f'HTTP {e.code}')
+        return ('http_error', e.code, detail or f'HTTP {e.code}', None)
     except OSError as e:
-        return ('error', f'Could not reach the local model server ({e}).', [])
+        return ('error', f'Could not reach the local model server ({e}).', [], None)
 
     try:
         ctype = (resp.headers.get('Content-Type') or '').lower()
@@ -1215,9 +1331,11 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
         if 'text/event-stream' not in ctype:
             raw = resp.read(4_000_000).decode('utf-8', 'replace')
             if cancelled():
-                return ('stopped', '', [])
+                return ('stopped', '', [], None)
             data = json.loads(raw)
-            msg = (data.get('choices') or [{}])[0].get('message') or {}
+            choice = (data.get('choices') or [{}])[0]
+            finish_reason = choice.get('finish_reason')
+            msg = choice.get('message') or {}
             raw_content = msg.get('content') or ''
             content = stripper.push(raw_content) + stripper.finish()
             if content:
@@ -1228,13 +1346,14 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
                 fn = c.get('function') or {}
                 if fn.get('name'):
                     calls.append({'id': c.get('id') or f'call_{i}', 'name': fn['name'], 'args': _parse_tool_args(fn.get('arguments'))})
-            return ('ok', content, calls)
+            return ('ok', content, calls, finish_reason)
 
         content_parts = []
         calls_by_idx = {}
+        finish_reason = None
         while True:
             if cancelled():
-                return ('stopped', '', [])
+                return ('stopped', '', [], None)
             raw_line = resp.readline()
             if not raw_line:
                 break
@@ -1251,6 +1370,8 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
             choices = chunk.get('choices') or []
             if not choices:
                 continue
+            if choices[0].get('finish_reason'):
+                finish_reason = choices[0]['finish_reason']
             delta = choices[0].get('delta') or {}
             piece = delta.get('content')
             if isinstance(piece, str) and piece:
@@ -1277,11 +1398,11 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
             slot = calls_by_idx[idx]
             if slot['name']:
                 calls.append({'id': slot['id'] or f'call_{idx}', 'name': slot['name'], 'args': _parse_tool_args(slot['arguments'])})
-        return ('ok', ''.join(content_parts), calls)
+        return ('ok', ''.join(content_parts), calls, finish_reason)
     except (OSError, ValueError) as e:
         if cancelled():
-            return ('stopped', '', [])
-        return ('error', f'The local model server stopped answering ({e}).', [])
+            return ('stopped', '', [], None)
+        return ('error', f'The local model server stopped answering ({e}).', [], None)
     finally:
         try:
             resp.close()
@@ -1301,7 +1422,7 @@ def _context_page_image(about):
     texts = S.page_texts(r)
     if not 1 <= page_num <= max(1, len(texts)):
         return None
-    if len(_page_body(texts, page_num, 4000)) >= SPARSE_PAGE_CHARS:
+    if len(_page_body(texts, page_num)) >= SPARSE_PAGE_CHARS:
         return None
     return _render_page_part(r, page_num)
 
@@ -1327,7 +1448,6 @@ def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrot
             'model': model,
             'messages': msgs,
             'temperature': 0,
-            'max_tokens': ROUND_TOKENS,
             'stream': True,
         }
         if tools and state['use_tools']:
@@ -1649,7 +1769,7 @@ def _chat_via_omarchy_agent(agent_info, msgs, sess, emit, cancelled, t0):
     _emit_done(answer, sess, tool_log, agent_info['model'], agent_info['url'], t0, emit, backend='omarchy_agent')
 
 
-def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend=None):
+def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend=None, truncated=False):
     # Normalize grouped citations ([S1, S3] -> [S1][S3]) and validate against sources gathered in this turn.
     answer = GROUPED.sub(lambda m: ''.join(f'[{k}]' for k in re.findall(r'[SM]\d+', m.group(0))), answer)
     used = list(dict.fromkeys(CITE.findall(answer)))
@@ -1678,6 +1798,8 @@ def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend
     }
     if backend:
         payload['backend'] = backend
+    if truncated:
+        payload['truncated'] = True
     emit(payload)
 
 
@@ -1715,8 +1837,8 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
         emit({'type': 'status', 'status': 'found', 'count': len(hits)})
     # Keep a single invariant system message at index 0 and all prior turns untouched so
     # local servers (llama-server) keep a warm KV prefix cache across multi-turn chats.
-    for m in cleaned[-MAX_HISTORY:]:
-        msgs.append({'role': m['role'], 'content': m['content'][:6000]})
+    for m in cleaned:
+        msgs.append({'role': m['role'], 'content': m['content']})
     if turn_context:
         prefix = '\n\n'.join(turn_context)
         last_user_idx = max((i for i, m in enumerate(msgs) if m.get('role') == 'user'), default=None)
@@ -1770,15 +1892,20 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
             req_state = {'use_reasoning_effort': _is_inkling(wire_model) or _is_inkling(chosen_model), 'use_tools': True, 'use_vision': has_vision}
 
             answer = ''
+            truncated = False
             tool_log = []
+            seen_calls = set()
+            rnd = 0
+            force_final = False
+            empty_retries = 0
+            stale_rounds = 0
 
-            for rnd in range(MAX_ROUNDS + 1):
-                last = rnd == MAX_ROUNDS
-                if last:
+            while True:
+                if force_final:
                     msgs.append({'role': 'user', 'content': '[Stop calling tools now. Write the final answer using only the sources already retrieved, with their keys. If they are not enough, say what is missing under "Not found in the library:".]'})
                 _compact_messages(msgs, n_ctx)
                 set_status('thinking' if rnd == 0 else 'reading')
-                tools = None if last else _tools_for(req_state['use_vision'], include_places=include_places)
+                tools = None if force_final else _tools_for(req_state['use_vision'], include_places=include_places)
                 outcome = _round_request(base_url, key, wire_model, msgs, tools, req_state, cancelled, wrote)
                 if outcome[0] == 'stopped':
                     emit({'type': 'status', 'status': 'stopped'})
@@ -1791,14 +1918,45 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
                     emit({'type': 'error', 'error': 'model_unavailable', 'text': outcome[1], 'sources': list(sess.sources.values())})
                     return
 
-                _, content, calls = outcome
-                if not calls:
+                _, content, calls, finish_reason = outcome
+                if not calls or force_final:
                     answer = content.strip()
-                    if answer or last:
+                    if answer:
+                        if finish_reason == 'length':
+                            truncated = True
+                            notice = '\n\n[Note: This reply was cut off at the model output length limit. Ask to continue or narrow the question for the rest.]'
+                            wrote(notice)
+                            answer += notice
                         break
-                    msgs.append({'role': 'user', 'content': '[Your reply was empty. Answer the question now using the provided sources.]'})
+                    if force_final or empty_retries >= 1:
+                        if finish_reason == 'length':
+                            emit({'type': 'error', 'error': 'length',
+                                  'text': 'The model reached its output length limit before writing a visible answer. Try a shorter question or a larger context window.',
+                                  'sources': list(sess.sources.values())})
+                            return
+                        break
+                    empty_retries += 1
+                    retry_note = (
+                        '[Your reply reached the output length limit before producing visible text. Give a concise direct answer now using the provided sources.]'
+                        if finish_reason == 'length'
+                        else '[Your reply was empty. Answer the question now using the provided sources.]'
+                    )
+                    msgs.append({'role': 'user', 'content': retry_note})
+                    rnd += 1
                     continue
 
+                call_keys = [
+                    (_TOOL_ALIASES.get(c['name'], c['name']), json.dumps(c['args'], sort_keys=True, ensure_ascii=False))
+                    for c in calls
+                ]
+                if all(ck in seen_calls for ck in call_keys):
+                    if content:
+                        emit({'type': 'delta', 'text': '', 'reset': True})
+                    force_final = True
+                    rnd += 1
+                    continue
+
+                sources_before = len(sess.sources)
                 msgs.append({
                     'role': 'assistant',
                     'content': content or '',
@@ -1807,16 +1965,20 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
                         for c in calls
                     ],
                 })
-                for c in calls:
+                had_non_error = False
+                for c, ck in zip(calls, call_keys):
                     if cancelled():
                         emit({'type': 'status', 'status': 'stopped'})
                         return
+                    seen_calls.add(ck)
                     set_status('searching')
                     emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'start'})
                     try:
-                        result, summary = run_tool(c['name'], c['args'], sess, vision=req_state['use_vision'])
+                        result, summary = run_tool(c['name'], c['args'], sess, vision=req_state['use_vision'], n_ctx=n_ctx)
                     except Exception as e:
                         result, summary = f'Tool failed: {type(e).__name__}', {'error': type(e).__name__}
+                    if not summary.get('error') and summary.get('count', 1) != 0:
+                        had_non_error = True
                     tool_log.append({'name': c['name'], 'args': c['args'], 'summary': summary})
                     emit({'type': 'tool', 'name': c['name'], 'args': c['args'], 'phase': 'done', 'summary': summary})
                     msgs.append({'role': 'tool', 'tool_call_id': c['id'], 'content': result})
@@ -1824,11 +1986,21 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
                 if content:
                     emit({'type': 'delta', 'text': '', 'reset': True})
 
+                if len(sess.sources) == sources_before and not had_non_error:
+                    stale_rounds += 1
+                else:
+                    stale_rounds = 0
+                rnd += 1
+                _compact_messages(msgs, n_ctx)
+                budget = _history_char_budget(n_ctx, _msg_chars(msgs[0]))
+                if stale_rounds >= 3 or sum(_msg_chars(m) for m in msgs) > budget:
+                    force_final = True
+
             if not answer:
                 emit({'type': 'error', 'error': 'empty', 'text': 'The model did not produce an answer. The passages it found are listed below.',
                       'sources': list(sess.sources.values())})
                 return
 
-            _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit)
+            _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, truncated=truncated)
     except _ModelStartError as e:
         emit({'type': 'error', 'error': 'model_unavailable', 'text': str(e), 'sources': list(sess.sources.values())})

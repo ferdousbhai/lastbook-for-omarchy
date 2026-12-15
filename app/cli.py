@@ -32,11 +32,10 @@ if (HERE.parent / 'lib').is_dir():   # the installed package: its lib/ before th
 
 KINDS = ('any', 'manual', 'video', 'encyclopedia')
 ROUTES = ('read', 'wiki', 'watch', 'guide', 'web', 'search', 'shelf', 'map', 'section', 'manage', 'chat')   # native/src/ui.rs Route::from_key
-MAX_PAGES = 10
 READ_FIRST = 4       # search --read: the best results whose whole page comes with them
 SERVE_LINE = 65536   # search --serve: the bytes of one question's line; a longer one is refused, not kept in memory
-PAGE_CHARS = 3200   # as the built-in assistant had it: four of them fit a small model's context
-ARTICLE_CHARS = 20000
+PAGE_WIDTH_MIN = 160
+PAGE_WIDTH_MAX = 4096   # aligned with server.PAGE_WIDTH_MAX and native/src/reader.rs
 
 
 class Failed(Exception):
@@ -49,10 +48,13 @@ class Parser(argparse.ArgumentParser):
         sys.exit(1)
 
 
-def bounded(low, high):
+def bounded(low, high=None):
     def parse(v):
         n = int(v)
-        if not low <= n <= high:
+        if high is None:
+            if n < low:
+                raise argparse.ArgumentTypeError(f'must be at least {low}')
+        elif not low <= n <= high:
             raise argparse.ArgumentTypeError(f'must be a number from {low} to {high}')
         return n
     parse.__name__ = 'number'
@@ -60,17 +62,33 @@ def bounded(low, high):
 
 
 def page_list(v):
-    """'3,4,7-9' -> [3, 4, 7, 8, 9]."""
+    """'3,4,7-9' -> [(3, 3), (4, 4), (7, 9)] (validated against document length before expansion)."""
     out = []
     for part in v.split(','):
         m = re.fullmatch(r'\s*(\d+)\s*(?:-\s*(\d+)\s*)?', part)
         if not m or int(m[1]) < 1 or (m[2] and int(m[2]) < int(m[1])):
             raise argparse.ArgumentTypeError('pages look like 3,4,5 or 3-5')
-        if m[2] and int(m[2]) - int(m[1]) >= MAX_PAGES:
-            raise argparse.ArgumentTypeError(f'at most {MAX_PAGES} pages per call')
-        out.extend(range(int(m[1]), int(m[2] or m[1]) + 1))
-    if len(out) > MAX_PAGES:
-        raise argparse.ArgumentTypeError(f'at most {MAX_PAGES} pages per call')
+        start = int(m[1])
+        end = int(m[2] or m[1])
+        out.append((start, end))
+    return out
+
+
+def _expand_pages(specs, total):
+    """Expand ints or (start, end) ranges after verifying bounds against `total` pages."""
+    out = []
+    for spec in specs:
+        if isinstance(spec, tuple):
+            start, end = spec
+            if end > total:
+                bad = start if start > total else total + 1
+                raise Failed(f'Page {bad} does not exist: the document has {total} pages')
+            out.extend(range(start, end + 1))
+        else:
+            p = int(spec)
+            if p > total:
+                raise Failed(f'Page {p} does not exist: the document has {total} pages')
+            out.append(p)
     return out
 
 
@@ -85,13 +103,14 @@ def parser():
         for names, opts in args:
             p.add_argument(*names, **opts)
         return p
-    cmd('search', (['query'], {'nargs': '?'}), (['--kind'], {'choices': KINDS, 'default': 'any'}), (['--limit'], {'type': bounded(1, 20), 'default': 8}),
+    cmd('search', (['query'], {'nargs': '?'}), (['--kind'], {'choices': KINDS, 'default': 'any'}), (['--limit'], {'type': bounded(1), 'default': 8}),
         (['--read'], {'action': 'store_true'}), (['--scores'], {'action': 'store_true'}), (['--keyword-only'], {'action': 'store_true'}),
         (['--serve'], {'action': 'store_true'}), (['--idle'], {'type': bounded(1, 86400), 'default': 600}))
-    cmd('read', (['doc_id'], {}), (['--pages'], {'type': page_list}), (['--section'], {}))
-    cmd('page', (['doc_id'], {}), (['page'], {'type': bounded(1, 100000)}), (['--out'], {}), (['--width'], {'type': bounded(160, 1600), 'default': 1200}))
-    cmd('transcript', (['video_id'], {}), (['--query'], {}))
-    cmd('place', (['query'], {}), (['--nearby'], {}))
+    cmd('read', (['doc_id'], {}), (['--pages'], {'type': page_list}), (['--section'], {}),
+        (['--offset'], {'type': bounded(0), 'default': 0}), (['--limit'], {'type': bounded(1), 'default': None}))
+    cmd('page', (['doc_id'], {}), (['page'], {'type': bounded(1, 100000)}), (['--out'], {}), (['--width'], {'type': bounded(PAGE_WIDTH_MIN, PAGE_WIDTH_MAX), 'default': 1200}))
+    cmd('transcript', (['video_id'], {}), (['--query'], {}), (['--limit'], {'type': bounded(1), 'default': None}))
+    cmd('place', (['query'], {}), (['--nearby'], {}), (['--limit'], {'type': bounded(1), 'default': None}))
     cmd('guides')
     cmd('guide', (['id'], {}))
     cmd('ask', (['question'], {}), (['--json'], {'action': 'store_true', 'dest': 'as_json'}), (['--model'], {}), (['--url'], {}),
@@ -156,7 +175,7 @@ def head(S, r):
     if r.get('encyclopedia'):
         out['encyclopedia'] = r['encyclopedia']
     if r.get('notes'):
-        out['notes'] = r['notes'][:300]
+        out['notes'] = r['notes']
     return out
 
 
@@ -171,7 +190,7 @@ def document(S, doc_id):
 def search(S, a, served=False):
     keyword_only = bool(getattr(a, 'keyword_only', False))
     scores = bool(getattr(a, 'scores', False))
-    out = {'query': a.query, 'results': S.hybrid(a.query[:200], a.limit, a.kind, meaning=not keyword_only)}
+    out = {'query': a.query, 'results': S.hybrid(a.query, a.limit, a.kind, meaning=not keyword_only)}
     if a.read:
         # The whole page behind each of the best few, so one command is often enough to answer from: what the built-in
         # assistant was handed with every question. PDF pages only: a result elsewhere has no page to give.
@@ -179,7 +198,7 @@ def search(S, a, served=False):
         for hit in out['results'][:READ_FIRST]:
             if hit['kind'] == 'pdf' and hit.get('page'):
                 texts = S.page_texts(by_id[hit['doc_id']])
-                if hit['page'] <= len(texts) and (text := re.sub(r'[ \t]{2,}', ' ', texts[hit['page'] - 1]).strip()[:PAGE_CHARS]):
+                if hit['page'] <= len(texts) and (text := re.sub(r'[ \t]{2,}', ' ', texts[hit['page'] - 1]).strip()):
                     hit['text'] = text
                     del hit['excerpt']   # a piece of that page
     # What the window's cards use and an agent does not, and where a result is not (no page, no moment), are left out:
@@ -271,13 +290,25 @@ def serve(S, a, out, fd=0):
 def read(S, a):
     r = document(S, a.doc_id)
     if r['kind'] == 'article':
-        section = (a.section or '')[:80]
+        section = a.section or ''
         if section and not S.ENC.matched(a.doc_id, section):
             heads = S.ENC.headings(a.doc_id) or []
             raise Failed(f'No section of {a.doc_id} has a heading containing {section!r}. '
                          + ('Its sections: ' + '; '.join(heads) if heads else 'It has no section headings') + '.')
-        _, text = S.ENC.read(a.doc_id, section, ARTICLE_CHARS)
-        return {**head(S, r), 'section': a.section or None, 'texts': [{'text': text}]}
+        offset = getattr(a, 'offset', 0) or 0
+        limit = getattr(a, 'limit', None)
+        if hasattr(S.ENC, 'read_slice'):
+            _, text, total_chars, next_offset = S.ENC.read_slice(a.doc_id, section=section or None, offset=offset, limit=limit)
+        else:
+            _, text = S.ENC.read(a.doc_id, section, limit)
+            total_chars, next_offset = len(text), None
+        out = {**head(S, r), 'section': a.section or None, 'total_chars': total_chars, 'texts': [{'text': text}]}
+        if offset or limit is not None:
+            out['offset'] = offset
+        if next_offset is not None:
+            out['truncated'] = True
+            out['next_offset'] = next_offset
+        return out
     if r['kind'] == 'video':
         raise Failed(f'{a.doc_id} is a video: lastbook transcript {a.doc_id}')
     if r['kind'] == 'transcript':
@@ -285,10 +316,7 @@ def read(S, a):
     texts = S.page_texts(r)
     if not texts:
         raise Failed(f'{a.doc_id} has no text the engine can read' + (': lastbook page shows a PDF page as a picture' if r['kind'] == 'pdf' else ''))
-    pages = a.pages or [1]
-    missing = [p for p in pages if p > len(texts)]
-    if missing:
-        raise Failed(f'Page {missing[0]} does not exist: the document has {len(texts)} pages')
+    pages = _expand_pages(a.pages or [1], len(texts))
     out = [{'page': p, 'text': re.sub(r'[ \t]{2,}', ' ', texts[p - 1]).strip()} for p in pages]
     if r['kind'] == 'pdf':
         for t in out:
@@ -329,16 +357,35 @@ def transcript(S, a):
         raise Failed(f'No video with id {a.video_id!r} in the library. Find ids with: lastbook search --kind video')
     got = S.transcript(a.video_id) or {}
     cues = got.get('cues') or []
+    limit = getattr(a, 'limit', None)
     out = {**head(S, r), 'duration': S.public(r).get('duration'), 'source': got.get('source'), 'query': a.query or None}
     if a.query and cues:
         # The passages nearest the question by meaning; without Recall, the lines that share a word with it.
-        near = S.INDEX.semantic(a.query[:200], 4, doc=a.video_id)
-        if near:
-            cues = [{'t': w['t'], 'text': w['text']} for w in sorted(near, key=lambda w: w['t'] or 0)]
+        all_near = S.INDEX.semantic(a.query, None, doc=a.video_id)
+        kept = []
+        omitted = 0
+        if all_near:
+            if limit is not None:
+                kept = all_near[:limit]
+                omitted = len(all_near) - len(kept)
+            else:
+                import retrieval
+                kept = [w for w in all_near if w.get('sem', 0) >= retrieval.FLOOR]
+        if kept:
+            cues = [{'t': w['t'], 'text': w['text']} for w in sorted(kept, key=lambda w: w['t'] or 0)]
+            out['matched_by'] = 'meaning'
+            if omitted > 0:
+                out['omitted'] = omitted
         else:
             words = [w for w in re.findall(r'[a-z0-9]{3,}', a.query.lower()) if w not in S.STOP]
             cues = [c for c in cues if any(w in c['text'].lower() for w in words)]
-        out['matched_by'] = 'meaning' if near else 'words'
+            if limit is not None and len(cues) > limit:
+                out['omitted'] = len(cues) - limit
+                cues = cues[:limit]
+            out['matched_by'] = 'words'
+    elif limit is not None and len(cues) > limit:
+        out['omitted'] = len(cues) - limit
+        cues = cues[:limit]
     return {**out, 'lines': cues}
 
 
@@ -353,7 +400,8 @@ def place(S, a):
     except ValueError as e:
         print(f'lastbook: {e}', file=sys.stderr)
         sys.exit(1)
-    places = S.places(a.query[:100], 5)
+    limit = getattr(a, 'limit', None)
+    places = S.places(a.query) if limit is None else S.places(a.query, limit)
     out = {'query': a.query, 'places': places}
     if kinds:
         # Help points only around a place that is surely the one asked for, and only where a street-level map covers it:
@@ -374,7 +422,7 @@ def place(S, a):
         else:
             out['nearby_of'], out['covered'] = first['name'], first['onMap']
             if first['onMap']:
-                out['nearby'] = S.near(first['lat'], first['lon'], kinds, 5)
+                out['nearby'] = S.near(first['lat'], first['lon'], kinds) if limit is None else S.near(first['lat'], first['lon'], kinds, limit)
             else:
                 from engine.setup import maps
                 installed = [r['name'] for r in maps.installed(S.GEO)['regions']]
@@ -500,6 +548,8 @@ def ask(S, a, out=None):
         'url': done.get('url'),
         'latency': done.get('latency'),
     }
+    if done.get('truncated'):
+        payload['truncated'] = True
     if out is None:
         return payload
     if a.as_json:
