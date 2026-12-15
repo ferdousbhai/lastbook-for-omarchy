@@ -1,8 +1,8 @@
-Lastbook for Omarchy v1.5.8 speeds up the built-in offline assistant with KV-cache prefix reuse, tighter tool schemas, context-window compaction, and `omarchy-local-ai` discovery.
+Lastbook for Omarchy v1.5.9 adds an Auto/Local/Cloud assistant backend switcher, replaces the Encyclopedias hub with grouped sidebar entries, and polishes library setup and page find/focus behavior.
 
-- Multi-turn KV-cache reuse and compaction: keeps a single stable system prompt across turns, attaches page context and prefetched snippets to the latest user message, trims oversized tool outputs and older turns to fit model `n_ctx`, and skips weak tail prefetch expansions.
-- Leaner tools and cleaner output: trims tool schemas, omits `lookup_place` when asking about the current page or when no offline maps exist, strips inline `<think>` blocks during streaming, and keeps the default Omarchy agent fallback strictly CLI-based.
-- Faster local model discovery: probes local endpoints with a 150ms TCP check and integrates with `omarchy-local-ai` discovery, `start`, and `hold`.
+- Assistant backend switcher: choose Auto, Local AI, or your default Omarchy cloud agent (`omarchy default agent`) directly from the chat panel or CLI.
+- Grouped Encyclopedias sidebar and smoother setup: lists installed encyclopedias directly as grouped sidebar entries instead of a separate hub page, pre-selects the installed library pack in setup, and trims redundant setup chrome.
+- Find and focus fixes: re-runs active page find once WebKit finishes loading, keeps idle search focus from stealing focus while typing, and eliminates a WebKit copy race in QA.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
