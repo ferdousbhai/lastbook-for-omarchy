@@ -23,9 +23,7 @@ jobs:
   test:
     # Arch itself: the package's Python, GTK 4 and WebKitGTK 6.
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
-      options: --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g
+    container: archlinux:latest
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
