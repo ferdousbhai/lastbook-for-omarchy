@@ -19,13 +19,27 @@ done
 output=$(realpath -m "${2:-dist/$architecture}")
 mkdir -p "$output"
 # In bin/arch-run's root /tmp is memory (arch-chroot's tmpfs, half the RAM): the build tree, several GB, goes on the
-# disk beside the output instead. The artifact upload takes only the package and source-commit.txt from there.
+# disk beside the output under a fixed path so PKGBUILD --remap-path-prefix=$srcdir=/build hits sccache.
 if [[ ${LASTBOOK_ARCH_ROOT:-} == 1 ]]; then
-  work=$(mktemp -d -p "$output" .build.XXXXXX)
+  work="$output/.build"
+  rm -rf "$work"
+  mkdir -p "$work"
 else
   work=$(mktemp -d)
 fi
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN ]]; then
+    "$SCCACHE_BIN" --show-stats || true
+    "$SCCACHE_BIN" --stop-server >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN ]]; then
+  "$SCCACHE_BIN" --start-server || true
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  export RUSTC_WRAPPER="$SCCACHE_BIN" CARGO_INCREMENTAL=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+fi
 source_commit=$(git -c safe.directory="$PWD" rev-parse HEAD)
 # The PKGBUILD packs `git archive HEAD` of the checkout it sits in: a fresh clone holds exactly the commit.
 git -c safe.directory="$PWD/.git" clone --quiet --no-hardlinks "$PWD" "$work/source"
