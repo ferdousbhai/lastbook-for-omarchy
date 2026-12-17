@@ -9,7 +9,9 @@ architecture=${1:?Usage: bin/build-packages <x86_64|aarch64> [output-directory]}
 [[ $(uname -m) == "$architecture" ]] || { echo 'Build on a host of the requested architecture.' >&2; exit 1; }
 if (( EUID == 0 )); then
   [[ ${LASTBOOK_ARCH_ROOT:-} == 1 ]] || { echo 'Run as a regular Arch user.' >&2; exit 1; }
-  pacman -S --noconfirm --needed base-devel "${makedepends[@]}" "${depends[@]}"
+  # Install only build/link/scan dependencies; makepkg runs with --nodeps and runtime-only
+  # depends (GStreamer/ffmpeg plugins, numpy) are never executed during packaging or scanning.
+  pacman -S --noconfirm --needed base-devel "${makedepends[@]}" python glib2 gtk4 webkitgtk-6.0 sqlite gcc-libs
   pacman -Scc --noconfirm
   # Arch installs rustc under /usr, so sccache hashes all of /usr/lib/*.so and invalidates
   # the Rust cache on any unrelated library update. Isolate rustc's sysroot to rust/LLVM libs.
@@ -67,6 +69,9 @@ sources=$(realpath -m "${SRCDEST:-$PWD/dist/sources}")
 if ! mkdir -p "$sources" 2>/dev/null || [[ ! -w $sources ]]; then
   sources=$output/.sources
   mkdir -p "$sources"
+fi
+if command -v ld.lld >/dev/null 2>&1; then
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
 fi
 (cd "$work/source/packaging/arch" && SRCDEST="$sources" PKGDEST="$output" PKGEXT=.pkg.tar.zst makepkg --force --nodeps)
 package=$output/$pkgname-$pkgver-$pkgrel-$architecture.pkg.tar.zst

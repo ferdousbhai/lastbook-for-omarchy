@@ -23,10 +23,14 @@ jobs:
   test:
     # Arch itself: the package's Python, GTK 4 and WebKitGTK 6.
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      options: --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     # GitHub sets CI=true, so a test that needs a tool this job lacks (lsof, libzim) fails here where it would skip on a
     # contributor's computer: a skipped check proves nothing, and a green run would hide it (app/tests, tests/install_test.sh).
     steps:
@@ -34,6 +38,7 @@ jobs:
       # is test_bridge's check that the engine listens on no socket.
       - name: Install Arch packages
         run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
           pacman -Syu --noconfirm --needed git curl base-devel rust pkgconf gtk4 webkitgtk-6.0 sqlite \
             gstreamer gst-plugins-base python python-numpy lsof
       # With its history, so that the commit main was at before a push is there to compare with.
@@ -108,10 +113,10 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             native/target
-          key: cargo-deps-${{ steps.deps-key.outputs.versions }}-${{ steps.deps-key.outputs.deps }}
+          key: cargo-deps-lld-${{ steps.deps-key.outputs.versions }}-${{ steps.deps-key.outputs.deps }}
           restore-keys: |
-            cargo-deps-${{ steps.deps-key.outputs.versions }}-
-            cargo-deps-
+            cargo-deps-lld-${{ steps.deps-key.outputs.versions }}-
+            cargo-deps-lld-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.scope.outputs.groups != 'none'
         with:
@@ -150,7 +155,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Install Arch packages
-        run: pacman -Syu --noconfirm --needed git python quickshell qt6-declarative
+        run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git python quickshell qt6-declarative
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           git config --global --add safe.directory "$PWD"
