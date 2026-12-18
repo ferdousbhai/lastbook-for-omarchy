@@ -1567,7 +1567,10 @@ def _kill_pgroup(proc):
     deadline = time.time() + 0.25
     while time.time() < deadline:
         if proc.poll() is not None:
-            return
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                return
         time.sleep(0.025)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -1753,9 +1756,11 @@ def _chat_via_omarchy_agent(agent_info, msgs, sess, emit, cancelled, t0):
     state = {'answer': '', 'saw_delta': False, 'saw_msg_text': False, 'last_agy_step': None}
     buf = b''
     fd = proc.stdout.fileno()
+    was_cancelled = False
     try:
         while True:
             if cancelled():
+                was_cancelled = True
                 _kill_pgroup(proc)
                 emit({'type': 'status', 'status': 'stopped'})
                 return
@@ -1792,16 +1797,18 @@ def _chat_via_omarchy_agent(agent_info, msgs, sess, emit, cancelled, t0):
     finally:
         if proc.stdout:
             proc.stdout.close()
-        err_bytes = b''
-        if proc.stderr:
-            try:
-                err_bytes = proc.stderr.read(4096)
-            except OSError:
-                pass
-            proc.stderr.close()
         if proc.poll() is None:
             _kill_pgroup(proc)
         rc = proc.wait()
+        err_bytes = b''
+        if proc.stderr:
+            if not was_cancelled:
+                try:
+                    if select.select([proc.stderr.fileno()], [], [], 0.2)[0]:
+                        err_bytes = os.read(proc.stderr.fileno(), 4096)
+                except OSError:
+                    pass
+            proc.stderr.close()
 
     if cancelled():
         emit({'type': 'status', 'status': 'stopped'})
