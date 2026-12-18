@@ -21,6 +21,8 @@ URLs, or shell commands are accepted from the local model. Opens no socket on im
 """
 import base64
 import contextlib
+import fcntl
+import http.client
 import json
 import os
 import re
@@ -29,6 +31,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -45,7 +48,6 @@ PAGE_IMAGE_WIDTH = 900
 MAX_PAGE_IMAGES = 2
 SPARSE_PAGE_CHARS = 40
 TCP_PROBE_TIMEOUT = 0.15
-HOLD_RELEASE_WAIT = 2.0
 DEFAULT_URLS = ('http://127.0.0.1:9931/v1', 'http://127.0.0.1:8080/v1')
 DISABLED_VALUES = {'none', 'off', 'false', '0', 'disabled'}
 OMARCHY_AGENT_ALIASES = {
@@ -318,9 +320,13 @@ class _ModelStartError(Exception):
     pass
 
 
+_RECIPE_ID = re.compile(r'^[a-z0-9]+([.-][a-z0-9]+)*$')
+
+
 @contextlib.contextmanager
 def _hold_omarchy_model(info, set_status=None):
-    """Start (if idle) and hold an `omarchy-local-ai` model for the duration of a chat turn."""
+    """Start (if idle) and hold an `omarchy-local-ai` model for the duration of a chat turn
+    via a direct shared `flock(LOCK_SH)` on `$HOME/.local/state/omarchy/agent-local/holds/<rid>`."""
     recipe = info.get('_recipe')
     if not recipe:
         yield info
@@ -341,25 +347,28 @@ def _hold_omarchy_model(info, set_status=None):
         refreshed = _discover_omarchy_local_ai()
         if refreshed and refreshed.get('_recipe') == recipe:
             current = refreshed
-    hold_proc = None
-    try:
-        hold_proc = subprocess.Popen([cmd, 'hold', recipe], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        hold_proc = None
+    hold_fd = None
+    if _RECIPE_ID.fullmatch(recipe):
+        try:
+            holds_dir = Path.home() / '.local' / 'state' / 'omarchy' / 'agent-local' / 'holds'
+            os.makedirs(holds_dir, exist_ok=True)
+            fd = os.open(str(holds_dir / recipe), os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                hold_fd = fd
+            except OSError:
+                os.close(fd)
+        except OSError:
+            hold_fd = None
     try:
         yield current
     finally:
-        if hold_proc is not None:
+        if hold_fd is not None:
             try:
-                if hold_proc.stdin:
-                    hold_proc.stdin.close()
+                # Close fd without unlinking: kernel releases LOCK_SH immediately while preserving inode identity.
+                os.close(hold_fd)
             except OSError:
                 pass
-            try:
-                hold_proc.wait(timeout=HOLD_RELEASE_WAIT)
-            except subprocess.TimeoutExpired:
-                hold_proc.kill()
-                hold_proc.wait()
 
 
 def _find_agent_binary(name, home):
@@ -1300,33 +1309,64 @@ def _parse_tool_args(raw):
         return {}
 
 
-def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180):
+def _shutdown_conn_socket(conn):
+    """Shut down an active HTTP/HTTPS connection's underlying socket so blocking reads wake immediately."""
+    sock = getattr(conn, 'sock', None)
+    if isinstance(sock, socket.socket):
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+
+
+def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180, on_cancel=None):
     """POST <base_url>/chat/completions (streaming or plain JSON).
 
     Returns ('ok', content, tool_calls, finish_reason) | ('stopped', '', [], None)
             | ('http_error', status, detail, None) | ('error', detail, [], None).
     """
-    req = urllib.request.Request(
-        base_url.rstrip('/') + '/chat/completions',
-        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-        headers=_headers(api_key, json_body=True),
-        method='POST',
-    )
-    try:
-        resp = _OPENER.open(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        try:
-            detail = e.read(4096).decode('utf-8', 'replace').strip()
-        except OSError:
-            detail = ''
-        finally:
-            e.close()
-        return ('http_error', e.code, detail or f'HTTP {e.code}', None)
-    except OSError as e:
-        return ('error', f'Could not reach the local model server ({e}).', [], None)
+    if cancelled():
+        return ('stopped', '', [], None)
 
+    url = base_url.rstrip('/') + '/chat/completions'
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if not host:
+        return ('error', f'Could not reach the local model server (invalid URL: {base_url}).', [], None)
+    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    target = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    headers = _headers(api_key, json_body=True)
+
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
+    conn_lock = threading.Lock()
+    active_conn = [None]
+
+    def abort():
+        with conn_lock:
+            c = active_conn[0]
+        if c is not None:
+            _shutdown_conn_socket(c)
+
+    unregister = on_cancel(abort) if on_cancel is not None else None
+    resp = None
     try:
-        ctype = (resp.headers.get('Content-Type') or '').lower()
+        conn.connect()
+        with conn_lock:
+            active_conn[0] = conn
+        if cancelled():
+            return ('stopped', '', [], None)
+        conn.request('POST', target, body=body, headers=headers)
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            try:
+                detail = resp.read(4096).decode('utf-8', 'replace').strip()
+            except OSError:
+                detail = ''
+            return ('http_error', resp.status, detail or f'HTTP {resp.status}', None)
+
+        ctype = (resp.getheader('Content-Type') or '').lower()
         stripper = _ThinkStripper()
         if 'text/event-stream' not in ctype:
             raw = resp.read(4_000_000).decode('utf-8', 'replace')
@@ -1356,6 +1396,8 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
                 return ('stopped', '', [], None)
             raw_line = resp.readline()
             if not raw_line:
+                if cancelled():
+                    return ('stopped', '', [], None)
                 break
             line = raw_line.decode('utf-8', 'replace').strip()
             if not line or not line.startswith('data:'):
@@ -1399,13 +1441,19 @@ def _stream_completion(base_url, api_key, payload, cancelled, wrote, timeout=180
             if slot['name']:
                 calls.append({'id': slot['id'] or f'call_{idx}', 'name': slot['name'], 'args': _parse_tool_args(slot['arguments'])})
         return ('ok', ''.join(content_parts), calls, finish_reason)
-    except (OSError, ValueError) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         if cancelled():
             return ('stopped', '', [], None)
+        if resp is None:
+            return ('error', f'Could not reach the local model server ({e}).', [], None)
         return ('error', f'The local model server stopped answering ({e}).', [], None)
     finally:
+        with conn_lock:
+            active_conn[0] = None
+        if unregister is not None:
+            unregister()
         try:
-            resp.close()
+            conn.close()
         except OSError:
             pass
 
@@ -1441,7 +1489,7 @@ def _strip_images(messages):
     return out, changed
 
 
-def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrote):
+def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrote, on_cancel=None):
     """Run one completion round with Inkling reasoning_effort calibration and HTTP 400 fallbacks."""
     while True:
         payload = {
@@ -1456,7 +1504,7 @@ def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrot
         if state['use_reasoning_effort']:
             payload['chat_template_kwargs'] = {'reasoning_effort': 'none'}
 
-        res = _stream_completion(base_url, api_key, payload, cancelled, wrote)
+        res = _stream_completion(base_url, api_key, payload, cancelled, wrote, on_cancel=on_cancel)
         if res[0] == 'http_error' and res[1] == 400:
             if state['use_reasoning_effort']:
                 state['use_reasoning_effort'] = False
@@ -1803,7 +1851,7 @@ def _emit_done(answer, sess, tool_log, chosen_model, base_url, t0, emit, backend
     emit(payload)
 
 
-def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, api_key=None, context=None, backend=None):
+def chat(messages, about=None, emit=None, cancelled=None, on_cancel=None, url=None, model=None, api_key=None, context=None, backend=None):
     """Run one source-grounded assistant turn, emitting SSE-friendly event dicts.
 
     Events emitted:
@@ -1906,7 +1954,7 @@ def chat(messages, about=None, emit=None, cancelled=None, url=None, model=None, 
                 _compact_messages(msgs, n_ctx)
                 set_status('thinking' if rnd == 0 else 'reading')
                 tools = None if force_final else _tools_for(req_state['use_vision'], include_places=include_places)
-                outcome = _round_request(base_url, key, wire_model, msgs, tools, req_state, cancelled, wrote)
+                outcome = _round_request(base_url, key, wire_model, msgs, tools, req_state, cancelled, wrote, on_cancel=on_cancel)
                 if outcome[0] == 'stopped':
                     emit({'type': 'status', 'status': 'stopped'})
                     return

@@ -384,10 +384,27 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
         self.assertLess(len(bloated), 4)
 
     def test_omarchy_local_ai_discovery_start_and_hold(self):
-        srv = MockOpenAI({'data': [{'id': 'qwen3'}]}, lambda _b, _h: sse_text(['Boil for 1 minute [S1].']))
-        self.addCleanup(srv.close)
+        import fcntl
 
         fake_home = TMP / 'omarchy-local-home'
+        hold_path = fake_home / '.local' / 'state' / 'omarchy' / 'agent-local' / 'holds' / 'qwen3'
+        lock_blocked_during_turn = []
+
+        def reply(_b, _h):
+            # While the chat turn is running, _hold_omarchy_model must hold flock(LOCK_SH) directly on holds/qwen3.
+            self.assertTrue(hold_path.exists())
+            with open(hold_path, 'a', encoding='utf-8') as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    lock_blocked_during_turn.append(False)
+                except BlockingIOError:
+                    lock_blocked_during_turn.append(True)
+            return sse_text(['Boil for 1 minute [S1].'])
+
+        srv = MockOpenAI({'data': [{'id': 'qwen3'}]}, reply)
+        self.addCleanup(srv.close)
+
         state_dir = fake_home / '.local' / 'state' / 'omarchy' / 'agent-local'
         cfg_dir = fake_home / '.config' / 'omarchy' / 'agent-local'
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -405,8 +422,7 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
         fake_cmd = TMP / 'fake-omarchy-local-ai'
         fake_cmd.write_text(
             '#!/bin/sh\n'
-            f'echo "$1 $2" >> "{log_file}"\n'
-            'if [ "$1" = "hold" ]; then cat >/dev/null; fi\n',
+            f'echo "$1 $2" >> "{log_file}"\n',
             encoding='utf-8',
         )
         fake_cmd.chmod(0o755)
@@ -427,8 +443,63 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
             self.assertIn('Boil for 1 minute [S1].', done['answer'])
             self.assertEqual(srv.requests[-1][2].get('Authorization'), 'Bearer local-secret')
 
+        # Only `start` is spawned; hold is taken in-process via flock(LOCK_SH) without unlinking on release.
         calls = log_file.read_text(encoding='utf-8').splitlines()
-        self.assertEqual(calls, ['start qwen3', 'hold qwen3'])
+        self.assertEqual(calls, ['start qwen3'])
+        self.assertEqual(lock_blocked_during_turn, [True])
+        self.assertTrue(hold_path.exists())
+        with open(hold_path, 'a', encoding='utf-8') as probe:
+            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+
+    def test_cancel_shuts_down_stalled_stream_socket_immediately(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def stalled_reply(_b, _h):
+            started.set()
+            release.wait(15)
+            return sse_text(['too late'])
+
+        srv = MockOpenAI({'data': [{'id': 'qwen3'}]}, stalled_reply)
+        self.addCleanup(release.set)
+        self.addCleanup(srv.close)
+
+        cancel_ev = threading.Event()
+        cancel_cbs = []
+
+        def on_cancel(fn):
+            cancel_cbs.append(fn)
+            return lambda: cancel_cbs.remove(fn) if fn in cancel_cbs else None
+
+        events = []
+        done_ev = threading.Event()
+
+        def worker():
+            try:
+                assistant.chat(
+                    [{'role': 'user', 'content': 'boil water'}],
+                    emit=events.append,
+                    cancelled=cancel_ev.is_set,
+                    on_cancel=on_cancel,
+                    url=srv.url,
+                )
+            finally:
+                done_ev.set()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(5), 'mock server never received chat request')
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        cancel_ev.set()
+        for fn in list(cancel_cbs):
+            fn()
+        self.assertTrue(done_ev.wait(3.0), 'cancel stalled instead of shutting down socket')
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertTrue(any(e.get('type') == 'status' and e.get('status') == 'stopped' for e in events), events)
+        release.set()
+        t.join(timeout=2)
 
 
 class ToolsetTests(unittest.TestCase):

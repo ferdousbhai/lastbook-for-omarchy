@@ -121,6 +121,8 @@ class Exchange:
         self.b, self.method, self.target, self.raw, self.sink, self.lane = bridge, method, target, raw, sink, lane
         self.path = urllib.parse.unquote(target.split('?', 1)[0])
         self.stopped = False
+        self._cancel_lock = threading.Lock()
+        self._cancel_cbs = []
         self.hbuf = bytearray()
         self.head_done = False
         self.status = None
@@ -148,8 +150,38 @@ class Exchange:
         short = self.announced is not None and not self.swallow and self.sent < self.announced and self.status not in (204, 304)
         self.sink.finish(not (short or self.cut))
 
+    def on_cancel(self, fn):
+        """Register `fn()` to run immediately when cancel() is called (or at once if already stopped). Returns an unregister callable."""
+        fire_now = False
+        with self._cancel_lock:
+            if self.stopped:
+                fire_now = True
+            else:
+                self._cancel_cbs.append(fn)
+        if fire_now:
+            try:
+                fn()
+            except Exception:
+                pass
+            return lambda: None
+
+        def unregister():
+            with self._cancel_lock:
+                try:
+                    self._cancel_cbs.remove(fn)
+                except ValueError:
+                    pass
+        return unregister
+
     def cancel(self):
-        self.stopped = True
+        with self._cancel_lock:
+            self.stopped = True
+            cbs, self._cancel_cbs = self._cancel_cbs, []
+        for fn in cbs:
+            try:
+                fn()
+            except Exception:
+                pass
 
     def write(self, b):
         if self.stopped:

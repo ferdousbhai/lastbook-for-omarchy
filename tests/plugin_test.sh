@@ -220,106 +220,90 @@ serve='serve [search][--serve][--limit][8]'
 refused='refused [search][--serve][--limit][8]'
 command() { printf 'begin [search][--limit][8][--][%s]\nend' "$1"; }
 hostile='--data /tmp "$(touch pwned)"; `touch pwned` '"'x'"
-expect list "$status
-$serve
+expect list "$serve
 ask [treat a burn]
 [open][--][video-campfire-burns][185]"
-expect markup "$status
-$serve
+expect markup "$serve
 ask [markup]
 [open][--][safe-water]"
-expect one-argument "$status
-$serve
+expect one-argument "$serve
 ask [$hostile]"
-expect one-line "$status
-$serve
+expect one-line "$serve
 ask [burn status --serve x y [2J]
 ask [$(printf 'q%.0s' {1..5000})]"
-expect latest-wins "$status
-$serve
+expect latest-wins "$serve
 ask [slow]
 ask [burn]"
-expect no-match "$status
-$serve
+expect no-match "$serve
 ask [none]"
-expect served "$status
-$serve
+expect served "$serve
 ask [burn]
 ask [none]
 ask [words]
 serve stopped
-$status
 $serve
 ask [treat a burn]"
-expect server-dies "$status
-$serve
+expect server-dies "$serve
 ask [burn]
 ask [die]
 serve ended
 $(command die)
 $(command none)"
-expect server-leaves "$status
-$serve
+expect server-leaves "$serve
 ask [leave]
 serve ended
 $serve
 ask [burn]"
-expect server-failing "$status
-$serve
+expect server-failing "$serve
 ask [failing]
 ask [burn]"
-expect server-wrong "$status
-$serve
+expect server-wrong "$serve
 ask [wrong]
 serve stopped
 $(command wrong)"
-expect server-huge "$status
-$serve
+expect server-huge "$serve
 ask [huge]
 serve stopped
 $(command huge)"
-expect server-chatter "$status
-$serve
+expect server-chatter "$serve
 ask [chatter]
 serve stopped
 $(command none)"
-expect server-babble "$status
-$serve
+expect server-babble "$serve
 serve stopped
+$status
 $(command burn)"
-expect server-unready "$status
-$serve
+expect server-unready "$serve
 serve stopped
+$status
 $(command burn)"
-expect server-stall "$status
-$serve
+expect server-stall "$serve
 ask [stall]"
-# Without the mode, what 1.5.1 is asked: the option once, refused, then a command a question, as before it.
-expect old-fallback "$status
-$refused
+# Without the mode, what 1.5.1 is asked: the option once, refused, then status and a command a question, as before it.
+expect old-fallback "$refused
+$status
 $(command burn)
 $(command none)"
-expect old-list "$status
-$refused
+expect old-list "$refused
+$status
 $(command 'treat a burn')
 [open][--][video-campfire-burns][185]"
-expect old-markup "$status
-$refused
+expect old-markup "$refused
+$status
 $(command markup)
 [open][--][safe-water]"
-expect old-one-argument "$status
-$refused
+expect old-one-argument "$refused
+$status
 $(command "$hostile")"
-expect old-latest-wins "$status
-$refused
+expect old-latest-wins "$refused
+$status
 $(command slow)
 $(command burn)"
-expect old-no-match "$status
-$refused
+expect old-no-match "$refused
+$status
 $(command none)"
-expect no-library 'begin [status]
-end
-[]'
+expect no-library "$serve
+[]"
 expect missing ''
 [[ ! -e pwned && ! -e $work/pwned && ! -e $work/config/pwned ]] || fail "a question was run as a command"
 echo "ok   one question at a time; a served question is one line, and the question and the id of a command single arguments"

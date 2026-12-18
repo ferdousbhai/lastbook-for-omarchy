@@ -6,7 +6,7 @@ Against a local HTTPS test server, as app/tests/test_setup.py does (a certificat
 `allowed` and TLS context; the product's allowlist is not touched). No real internet. Never packaged.
 The floors are made small for the run (STALL_*, GIVE_UP_*); FloorTests checks the real numbers with made-up seconds.
 """
-import contextlib, errno, hashlib, http.server, io, os, shutil, sys, tempfile, threading, time, unittest
+import contextlib, errno, hashlib, http.server, io, json, os, shutil, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -521,6 +521,136 @@ class DiskTests(ServerCase):
             self.dl().run()
         self.assertEqual(e.exception.code, 'disk')
         self.assertEqual(self.files.log, [])                # nothing was asked of the server
+
+
+class HardeningTests(unittest.TestCase):
+    """Singleton TLS context, keep-alive pooling, gzip small fetches, Retry-After/jitter, and HTTP 416 recovery."""
+
+    def test_tls_context_is_cached_singleton(self):
+        self.assertIs(download.tls_context(), download.tls_context())
+
+    def test_retry_delay_fixes_backoff_off_by_one_and_honors_retry_after(self):
+        with mock.patch.object(download, 'BACKOFF', (2, 4, 8, 15, 30, 30)), \
+             mock.patch.object(download.random, 'uniform', lambda _a, _b: 1.0):
+            self.assertEqual(download._retry_delay(1), 2.0)
+            self.assertEqual(download._retry_delay(2), 4.0)
+            self.assertEqual(download._retry_delay(1, retry_after=7.5), 7.5)
+        self.assertEqual(download._parse_retry_after('12'), 12.0)
+        self.assertEqual(download._parse_retry_after('9999'), download.MAX_RETRY_AFTER)
+        self.assertIsNone(download._parse_retry_after('not-a-date'))
+
+    def test_keepalive_pool_gzip_and_416_reset(self):
+        import gzip
+        tmp = Path(tempfile.mkdtemp(prefix='lastbook-harden-')).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        blob = os.urandom(64 * 1024)
+        text_payload = (b'{"hello": "world", "padding": "' + b'a' * 4000 + b'"}')
+        gz_payload = gzip.compress(text_payload)
+        bomb_payload = gzip.compress(b'z' * 50_000)
+
+        state = {'conns': 0, 'accept_encodings': [], 'status_416_once': True, 'retry_after_once': True}
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *a):
+                pass
+
+            def setup(self):
+                state['conns'] += 1
+                super().setup()
+
+            def do_GET(self):
+                name = self.path.lstrip('/')
+                state['accept_encodings'].append((name, self.headers.get('Accept-Encoding')))
+                if name == 'manifest.json':
+                    body = gz_payload if 'gzip' in (self.headers.get('Accept-Encoding') or '') else text_payload
+                    self.send_response(200)
+                    if 'gzip' in (self.headers.get('Accept-Encoding') or ''):
+                        self.send_header('Content-Encoding', 'gzip')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if name == 'bomb.json':
+                    self.send_response(200)
+                    self.send_header('Content-Encoding', 'gzip')
+                    self.send_header('Content-Length', str(len(bomb_payload)))
+                    self.end_headers()
+                    self.wfile.write(bomb_payload)
+                    return
+                if name == 'pack.zip':
+                    self.send_response(200)
+                    self.send_header('Content-Length', '4')
+                    self.end_headers()
+                    self.wfile.write(b'PK\x03\x04')
+                    return
+                if name == 'rate.bin' and state['retry_after_once']:
+                    state['retry_after_once'] = False
+                    self.send_response(429)
+                    self.send_header('Retry-After', '0.05')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                rng = self.headers.get('Range')
+                if name == 'reset416.bin' and rng and state['status_416_once']:
+                    state['status_416_once'] = False
+                    self.send_response(416)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if rng:
+                    a, _, b = rng.split('=')[1].partition('-')
+                    s, e = int(a), min(int(b), len(blob) - 1) if b else len(blob) - 1
+                    chunk = blob[s:e + 1]
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    self.send_header('ETag', '"ka1"')
+                    self.send_header('Content-Length', str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header('ETag', '"ka1"')
+                self.send_header('Content-Length', str(len(blob)))
+                self.end_headers()
+                self.wfile.write(blob)
+
+        srv, ctx, base = fixture.start_server(tmp, state, KeepAliveHandler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        # 1. Sequential fetch_range requests reuse one pooled TLS connection.
+        c = download.Control()
+        for i in range(6):
+            got = download.fetch_range(f'{base}/blob.bin', i * 1024, 1024, c, allowed=ALLOWED, context=ctx)
+            self.assertEqual(got, blob[i * 1024:(i + 1) * 1024])
+        self.assertEqual(state['conns'], 1)
+
+        # 2. fetch_small sends gzip for JSON/TXT, decompresses it, enforces decompressed size cap, and uses identity for .zip.
+        self.assertEqual(download.fetch_small(f'{base}/manifest.json', limit=10_000, allowed=ALLOWED, context=ctx), text_payload)
+        self.assertIsNone(download.fetch_small(f'{base}/bomb.json', limit=10_000, allowed=ALLOWED, context=ctx))
+        self.assertEqual(download.fetch_small(f'{base}/pack.zip', limit=10_000, allowed=ALLOWED, context=ctx), b'PK\x03\x04')
+        by_name = dict(state['accept_encodings'])
+        self.assertEqual(by_name['manifest.json'], 'gzip')
+        self.assertEqual(by_name['pack.zip'], 'identity')
+
+        # 3. HTTP 416 on a stale .part resets and completes cleanly from byte 0.
+        dest = tmp / 'dl' / 'reset416.bin'
+        dest.parent.mkdir(parents=True)
+        Path(str(dest) + '.part').write_bytes(b'x' * 8192)
+        Path(str(dest) + '.part.json').write_text(json.dumps({
+            'url': f'{base}/reset416.bin', 'size': len(blob), 'sha256': hashlib.sha256(blob).hexdigest(),
+            'etag': '"ka1"', 'bytes_done': 8192,
+        }))
+        out_path = download.Download(f'{base}/reset416.bin', dest, len(blob), hashlib.sha256(blob).hexdigest(),
+                                     download.Control(), allowed=ALLOWED, context=ctx).run()
+        self.assertEqual(Path(out_path).read_bytes(), blob)
+
+        # 4. 429 with Retry-After succeeds cleanly on retry.
+        with mock.patch.object(download, 'BACKOFF', (0.01,) * 6):
+            got = download.fetch_range(f'{base}/rate.bin', 0, 512, download.Control(), allowed=ALLOWED, context=ctx)
+        self.assertEqual(got, blob[:512])
 
 
 if __name__ == '__main__':

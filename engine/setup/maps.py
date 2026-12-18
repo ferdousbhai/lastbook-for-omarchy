@@ -215,7 +215,7 @@ MAX_DIRECTORY = 64 * 1024 * 1024    # one directory, as sent and as unpacked
 MAX_ENTRIES = 4_000_000             # entries in one directory
 MAX_ID = 1 << 56                    # tile ids and run lengths: zoom 26 has 4^26 tiles
 MAX_DEPTH = 4                       # directories inside directories
-LEAVES_KEPT = 8                     # leaf directories held at once: tiles are read in id order, so the same few are asked for again
+LEAVES_KEPT = 256                   # leaf directories held at once so measure() -> run() hits cache without re-fetching
 BAD_INDEX = 'The map server sent a map index Lastbook could not read. Try again later.'
 
 

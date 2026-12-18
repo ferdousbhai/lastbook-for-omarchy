@@ -270,6 +270,8 @@ class Serving(unittest.TestCase):
         p = self.start('--limit', '3')
         hello = json.loads(p.stdout.readline())
         self.assertEqual((hello['serving'], hello['limit'], hello['kind'], hello['idle']), ('search', 3, 'any', 600))
+        self.assertIsInstance(hello.get('counts'), dict)
+        self.assertGreater(hello['counts'].get('documents', 0), 0)
         for query in ('boil water', 'zzzqqqxxx', 'boil water'):   # the same process answers them all, and the same question twice
             code, alone, err = run('search', query, '--limit', '3')
             self.assertEqual(code, 0, err)
@@ -348,6 +350,21 @@ class Serving(unittest.TestCase):
         code, out, err = run('search', '--serve', data=None)
         self.assertEqual((code, out), (1, None))
         self.assertIn('No library yet', err)
+
+    def test_server_lazy_imports_assistant(self):
+        proc = subprocess.run(
+            [sys.executable, '-B', '-c',
+             'import os, sys; sys.path[:0] = [os.environ["LB_ROOT"], os.environ["LB_ROOT"] + "/app"]; '
+             'import server; server.init(no_index=True); '
+             'before = "assistant" in sys.modules; '
+             'mod = server.assistant; '
+             'after = ("assistant" in sys.modules) and (mod.S is server); '
+             'print(before, after)'],
+            capture_output=True, text=True,
+            env={**ENV, 'LASTBOOK_DATA': str(SMALL), 'LB_ROOT': str(ROOT)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), 'False True')
 
 
 class ExitCodes(unittest.TestCase):

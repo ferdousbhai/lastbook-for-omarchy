@@ -73,7 +73,10 @@ def serve():
     log('serve ' + call)
     if mode == 'unready':
         time.sleep(60)
-    say('Loading the library…' if mode == 'babble' else {'serving': 'search', 'version': '1.5.2', 'limit': 8, 'kind': 'any', 'idle': 600})
+    say('Loading the library…' if mode == 'babble' else {
+        'serving': 'search', 'version': '1.5.2', 'limit': 8, 'kind': 'any', 'idle': 600,
+        'counts': {'documents': 314, 'pdfs': 148, 'pages': 12894, 'videos': 41, 'encyclopedias': 2},
+    })
     for line in sys.stdin:
         query = line.rstrip('\n')
         log(f'ask [{query}]')
@@ -103,6 +106,14 @@ if args == ['search', '--serve', '--limit', '8'] and mode not in ('old', 'nolibr
     serve()
     sys.exit(0)
 if args[:2] == ['search', '--serve']:
+    if mode == 'hang':
+        log('serve ' + call)
+        time.sleep(60)
+        sys.exit(1)
+    if mode == 'nolibrary':
+        log('serve ' + call)
+        print('lastbook: No library yet: run `lastbook` to set one up.', file=sys.stderr)
+        sys.exit(1)
     log('refused ' + call)
     # As 1.5.1 says it, at once and before it looks for a library.
     print('lastbook: the following arguments are required: query', file=sys.stderr)

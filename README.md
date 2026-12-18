@@ -64,7 +64,7 @@ If an update appears unchanged, run `omarchy restart shell` once ([omacom/omarch
 o.bind("SUPER + CTRL + L", "Lastbook search", { panel = "ferdousbhai.lastbook" })
 ```
 
-Or toggle from a script: `omarchy-shell shell toggle ferdousbhai.lastbook`. The plugin only runs `lastbook status` on open, one persistent `lastbook search --serve --limit 8` while open (falling back to per-query `lastbook search --limit 8 -- QUESTION`), and `lastbook open -- DOC_ID [PAGE]` on Enter. Zero network use, zero polling while closed, bounded plain-text rendering only.
+Or toggle from a script: `omarchy-shell shell toggle ferdousbhai.lastbook`. The plugin only runs one persistent `lastbook search --serve --limit 8` while open (which emits library counts in its ready line; older binaries fall back to `lastbook status` + per-query `lastbook search --limit 8 -- QUESTION`), and `lastbook open -- DOC_ID [PAGE]` on Enter. Zero network use, zero polling while closed, bounded plain-text rendering only.
 
 ## How it differs from Lastbook
 

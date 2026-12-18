@@ -36,9 +36,20 @@ LIB = lastbook_paths.LIB
 CACHE = HERE / 'derived' / 'cache'
 WORLD_PLACEDB = HERE / 'derived' / 'geo' / 'world-places.sqlite'   # GeoNames: countries, regions, places of 500+ (engine/setup/maps.py builds it in setup)
 import engine.library as library  # noqa: E402  (the Handler base, the search index's path, the ZIM reader)
-import retrieval, encyclopedia, assistant  # noqa: E402
+import retrieval, encyclopedia  # noqa: E402
 INDEX = None  # retrieval.Index, created in init()
 ENC = None    # encyclopedia.Encyclopedias (ZIM articles as passages), created in init()
+_assistant_mod = None
+
+
+def _assistant():
+    """Lazy-import assistant.py so CLI commands and search --serve avoid parsing it until chat/ask is used."""
+    global _assistant_mod
+    if _assistant_mod is None:
+        import assistant as mod
+        mod.init(sys.modules[__name__])
+        _assistant_mod = mod
+    return _assistant_mod
 
 _pdf_lock = threading.Lock()  # PDFium is not thread-safe
 
@@ -1402,8 +1413,12 @@ def _build_handler():
                     self.wfile.flush()
                 except library.CLIENT_GONE:
                     gone[0] = True
+                    if ex is not None:
+                        ex.cancel()
             try:
-                assistant.chat(msgs, about=about, context=context, emit=emit, cancelled=is_cancelled, url=url, model=model, backend=backend)
+                _assistant().chat(msgs, about=about, context=context, emit=emit, cancelled=is_cancelled,
+                                  on_cancel=ex.on_cancel if ex is not None else None,
+                                  url=url, model=model, backend=backend)
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -1467,7 +1482,7 @@ def _build_handler():
                     a = ENC.random(qs.get('file'))
                     return self.send_json(a or {'error': 'No article with text was found in the encyclopedias.'}, 200 if a else 404)
                 if path == '/api/assistant/status':
-                    return self.send_json(assistant.status(backend=qs.get('backend') or None))
+                    return self.send_json(_assistant().status(backend=qs.get('backend') or None))
                 if path == '/api/library':
                     s = json.loads((LIB / 'summary.json').read_text(encoding='utf-8'))
                     sources = (catalog()['by_path'].get(SOURCES_PAGE) or {}).get('id')
@@ -1493,6 +1508,8 @@ def __getattr__(name):
         return _setup_api()
     if name == 'saved_pages':
         return _saved_pages()
+    if name == 'assistant':
+        return _assistant()
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
@@ -1503,6 +1520,7 @@ def init(no_index=False):
     # Without the indexer this process only reads the index (the command line, beside a window that may be indexing).
     INDEX = retrieval.Index(catalog, trust, library.DB, excluded_fn=excluded_videos)
     ENC = encyclopedia.Encyclopedias(LIB, catalog, library.open_zim, INDEX)
-    assistant.init(sys.modules[__name__])
+    if (mod := sys.modules.get('assistant')) is not None:
+        mod.init(sys.modules[__name__])
     if not no_index:
         threading.Thread(target=INDEX.run_forever, daemon=True).start()

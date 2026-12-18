@@ -226,7 +226,7 @@ def search(S, a, served=False):
 def serve(S, a, out, fd=0):
     """`search --serve`: the library is loaded; now one question a line on standard input (UTF-8, the whole line is the
     question: nothing in it is read as an option), and for each one line on standard output, the JSON `search` prints
-    for it, in order. The first line of all says it is ready: {"serving": "search", "version", "limit", "kind", "idle"}.
+    for it, in order. The first line of all says it is ready: {"serving": "search", "version", "limit", "kind", "idle", "counts"}.
     A question that fails is answered {"query", "error"} and the next is still read. An empty line has no results.
     Ends (exit 0) when the input closes, when nothing has been asked for a.idle seconds, so that a forgotten one does
     not linger, or when nobody reads the answers any more."""
@@ -248,7 +248,8 @@ def serve(S, a, out, fd=0):
     try:
         if not getattr(a, 'keyword_only', False):
             nudge(S)
-        ready = {'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle}
+        ready = {'serving': 'search', 'version': app_main.version(), 'limit': a.limit, 'kind': a.kind, 'idle': a.idle,
+                 'counts': library_counts(S)}
         if getattr(a, 'scores', False):
             ready['scores'] = True
         if getattr(a, 'keyword_only', False):
@@ -714,12 +715,21 @@ def nudge(S, m=None):
         return False
 
 
-def status(S, a):
-    from engine.setup import maps
+def library_counts(S, zims=None):
+    """Document counts for `status` and the `search --serve` ready line."""
     try:
         summary = json.loads((S.LIB / 'summary.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         summary = {}
+    if zims is None:
+        zims = S.zim_names()
+    return {'documents': summary.get('resources', len(S.catalog()['by_id'])), 'pdfs': summary.get('pdfs'),
+            'pages': summary.get('pdf_pages'), 'web_pages': summary.get('web_pages'), 'videos': summary.get('videos'),
+            'encyclopedias': len(zims)}
+
+
+def status(S, a):
+    from engine.setup import maps
     zims = S.zim_names()
     m = meaning(S)
     if m['state'] == 'idle' and nudge(S, m):
@@ -727,8 +737,7 @@ def status(S, a):
     import main as app_main
     return {'version': app_main.version(),
             'library': str(S.LIB), 'data': str(S.HERE),
-            'counts': {'documents': summary.get('resources', len(S.catalog()['by_id'])), 'pdfs': summary.get('pdfs'), 'pages': summary.get('pdf_pages'),
-                       'web_pages': summary.get('web_pages'), 'videos': summary.get('videos'), 'encyclopedias': len(zims)},
+            'counts': library_counts(S, zims=zims),
             'encyclopedias': zims,
             'meaning_search': m,
             'maps': maps.installed(S.HERE / 'derived' / 'geo'),

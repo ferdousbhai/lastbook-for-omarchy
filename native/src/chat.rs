@@ -110,6 +110,7 @@ pub struct ChatPage {
     /// Latest `/api/assistant/status` response, used for quiet empty-state guidance.
     server_status: RefCell<Option<Value>>,
     live: RefCell<Option<Live>>,
+    redraw_timer: RefCell<Option<glib::SourceId>>,
 }
 
 fn store_path() -> PathBuf {
@@ -249,6 +250,7 @@ impl ChatPage {
             backend: Cell::new(prefs.backend),
             server_status: RefCell::new(None),
             live: RefCell::new(None),
+            redraw_timer: RefCell::new(None),
         });
         page.sync_backend_tabs();
         for (idx, target) in [Backend::Auto, Backend::Local, Backend::Cloud].into_iter().enumerate() {
@@ -313,13 +315,6 @@ impl ChatPage {
         });
 
         page.fill_list();
-        // Re-render streamed Markdown at most every 60 ms.
-        let p = Rc::downgrade(&page);
-        glib::timeout_add_local(Duration::from_millis(60), move || {
-            let Some(p) = p.upgrade() else { return glib::ControlFlow::Break };
-            p.redraw_live();
-            glib::ControlFlow::Continue
-        });
         page
     }
 
@@ -736,6 +731,7 @@ impl ChatPage {
                 let reset = ev["reset"].as_bool().unwrap_or(false);
                 let text = ev["text"].as_str().unwrap_or_default().to_owned();
                 drop(live);
+                let mut armed = false;
                 if let Some(l) = self.live.borrow_mut().as_mut() {
                     if reset {
                         l.text.clear();
@@ -743,6 +739,10 @@ impl ChatPage {
                         l.text.push_str(&text);
                     }
                     l.dirty = true;
+                    armed = true;
+                }
+                if armed {
+                    self.schedule_redraw();
                 }
             }
             "done" => {
@@ -776,6 +776,26 @@ impl ChatPage {
         }
     }
 
+    fn schedule_redraw(self: &Rc<Self>) {
+        if self.redraw_timer.borrow().is_some() {
+            return;
+        }
+        let p = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            if let Some(p) = p.upgrade() {
+                p.redraw_timer.borrow_mut().take();
+                p.redraw_live();
+            }
+        });
+        *self.redraw_timer.borrow_mut() = Some(id);
+    }
+
+    fn cancel_redraw_timer(&self) {
+        if let Some(id) = self.redraw_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
     fn redraw_live(self: &Rc<Self>) {
         let (text, body) = {
             let mut live = self.live.borrow_mut();
@@ -791,6 +811,7 @@ impl ChatPage {
     }
 
     async fn finish(self: &Rc<Self>, mut msg: Msg) {
+        self.cancel_redraw_timer();
         let Some(chat) = self.live.borrow().as_ref().map(|l| l.chat.clone()) else { return };
         if msg.content.is_empty()
             && msg.sources.is_empty()

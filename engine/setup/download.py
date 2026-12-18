@@ -17,16 +17,21 @@ Tests pass their own `allowed` and `context` to reach a local test server. The p
 """
 import collections
 import contextlib
+import datetime
+import email.utils
 import errno
 import hashlib
 import http.client
 import json
 import os
+import random
 import socket
 import ssl
+import stat
 import threading
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 
 ALLOWED_HOSTS = frozenset({
@@ -41,6 +46,11 @@ CHUNK = 1024 * 1024
 SAVE_EVERY = 2.0                    # seconds between saves of the partial file's .json
 NETWORK_TRIES = 6                   # broken connections in a row, with no progress between them, before giving up
 BACKOFF = (2, 4, 8, 15, 30, 30)
+MAX_RETRY_AFTER = 60.0
+POOL_IDLE_TTL = 30.0
+POOL_MAX_PER_KEY = 4
+POOL_MAX_TOTAL = 16
+_BINARY_EXTS = ('.zip', '.gz', '.tgz', '.bz2', '.xz', '.zst', '.pmtiles', '.zim')
 # A connection that still sends a byte now and then never trips TIMEOUT, yet gets nowhere. Lastbook is made for bad
 # networks, so both floors below sit under the slowest line that is still working, not under a comfortable one:
 #   - STALL: one connection whose answer arrives at under 1 KiB a second (8 kbit/s), averaged over two whole minutes of
@@ -111,17 +121,72 @@ def roots_path():
     return Path(__file__).with_name('roots.pem')
 
 
+_TLS_LOCK = threading.Lock()
+_TLS_CACHE = [None, None]           # [stat_key, SSLContext]
+
+
 def tls_context():
     """TLS 1.2 or later, hostname checked, and trust in the roots of roots.pem only: never the system's store (see
-    packaging/setup_roots.py for why and which). With the file missing, nothing is downloaded."""
+    packaging/setup_roots.py for why and which). Cached as a singleton while roots.pem is unchanged so TLS session
+    tickets are preserved across requests. With the file missing, nothing is downloaded."""
     roots = roots_path()
-    if not roots.is_file():
+    try:
+        st = os.stat(roots)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError('not a regular file')
+    except OSError:
         raise Failed('network', 'This copy of Lastbook is missing its list of trusted download servers, so it cannot download. '
-                                'Download Lastbook again.')
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)          # check_hostname on and CERT_REQUIRED; no default certificates loaded
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_verify_locations(cafile=str(roots))
-    return ctx
+                                'Download Lastbook again.') from None
+    key = (str(roots), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _TLS_LOCK:
+        if _TLS_CACHE[0] == key and _TLS_CACHE[1] is not None:
+            return _TLS_CACHE[1]
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)          # check_hostname on and CERT_REQUIRED; no default certificates loaded
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_verify_locations(cafile=str(roots))
+        _TLS_CACHE[0], _TLS_CACHE[1] = key, ctx
+        return ctx
+
+
+class _RetryableHTTP(OSError):
+    """A 429 or 5xx answer: retried with backoff, honoring Retry-After when given."""
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value):
+    """Seconds to wait from a Retry-After header (delta-seconds or HTTP-date), clamped to MAX_RETRY_AFTER, or None."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if secs != secs or secs < 0:    # NaN or negative
+            return 0.0
+        return min(secs, MAX_RETRY_AFTER)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        secs = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        return min(max(secs, 0.0), MAX_RETRY_AFTER)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _retry_delay(tries, retry_after=None):
+    """Jittered exponential backoff from BACKOFF (1-indexed tries), honoring Retry-After when longer."""
+    base = BACKOFF[min(max(tries - 1, 0), len(BACKOFF) - 1)]
+    wait = base * random.uniform(0.8, 1.2) if base > 0 else 0.0
+    if retry_after is not None:
+        wait = max(wait, retry_after)
+    return wait
 
 
 class Stalled(OSError):
@@ -243,6 +308,75 @@ def _hold(control, conn):
         hold(conn)
 
 
+_POOL_LOCK = threading.Lock()
+_POOL = collections.OrderedDict()   # (host, port, id(context)) -> list[(HTTPSConnection, monotonic_ts)]
+
+
+def _pool_take(host, port, context, timeout):
+    key = (host, port, id(context))
+    now = time.monotonic()
+    stale = []
+    chosen = None
+    with _POOL_LOCK:
+        bucket = _POOL.get(key)
+        while bucket:
+            conn, ts = bucket.pop()
+            if now - ts <= POOL_IDLE_TTL and conn.sock is not None:
+                chosen = conn
+                break
+            stale.append(conn)
+        if bucket is not None and not bucket:
+            _POOL.pop(key, None)
+    for conn in stale:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    if chosen is not None:
+        try:
+            chosen.timeout = timeout
+            chosen.sock.settimeout(timeout)
+            return chosen
+        except OSError:
+            try:
+                chosen.close()
+            except OSError:
+                pass
+    return None
+
+
+def _pool_put(host, port, context, conn):
+    key = (host, port, id(context))
+    now = time.monotonic()
+    evicted = []
+    with _POOL_LOCK:
+        bucket = _POOL.setdefault(key, [])
+        # Drop expired entries in this bucket first.
+        kept = []
+        for c, ts in bucket:
+            if now - ts <= POOL_IDLE_TTL and c.sock is not None:
+                kept.append((c, ts))
+            else:
+                evicted.append(c)
+        if len(kept) >= POOL_MAX_PER_KEY:
+            evicted.append(kept.pop(0)[0])
+        kept.append((conn, now))
+        _POOL[key] = kept
+        _POOL.move_to_end(key)
+        total = sum(len(b) for b in _POOL.values())
+        while total > POOL_MAX_TOTAL and _POOL:
+            oldest_key, oldest_bucket = next(iter(_POOL.items()))
+            evicted.append(oldest_bucket.pop(0)[0])
+            total -= 1
+            if not oldest_bucket:
+                _POOL.pop(oldest_key, None)
+    for c in evicted:
+        try:
+            c.close()
+        except OSError:
+            pass
+
+
 def _close(control, conn):
     _hold(control, None)
     try:
@@ -251,38 +385,78 @@ def _close(control, conn):
         pass
 
 
-def _open(url, start, etag, allowed, context, timeout, end=None, control=None):
+def _release(control, conn, resp=None):
+    """Release a connection back to the host keep-alive pool if its response finished cleanly, else close it."""
+    _hold(control, None)
+    pool_key = getattr(conn, '_lb_pool_key', None)
+    if (pool_key is not None and resp is not None and not resp.will_close and conn.sock is not None
+            and (control is None or not control.ev.is_set())):
+        try:
+            if not resp.isclosed() and resp.length == 0:
+                resp.read()
+            if resp.isclosed():
+                _pool_put(*pool_key, conn)
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _open(url, start, etag, allowed, context, timeout, end=None, control=None, accept_encoding='identity'):
     """(connection, response, final url) for a GET from byte `start`, after following allowed redirects. With `end`, exactly
     bytes start..end are asked for (always as a Range, from byte 0 too) and no If-Range is sent. The connection is the
-    `control`'s to hang up from when it is open until the caller closes it (_close)."""
+    `control`'s to hang up from when it is open until the caller releases or closes it (_release / _close)."""
     for _ in range(MAX_REDIRECTS + 1):
         if not url_allowed(url, allowed):
             raise Failed('network', 'Lastbook refused to download from an address it does not know.')
         u = urllib.parse.urlsplit(url)
-        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout, context=context)
-        headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity'}
+        host, port = u.hostname, u.port or 443
+        target = (u.path or '/') + ('?' + u.query if u.query else '')
+        headers = {'User-Agent': USER_AGENT, 'Accept-Encoding': accept_encoding}
         if end is not None:
             headers['Range'] = f'bytes={start}-{end}'
         elif start:
             headers['Range'] = f'bytes={start}-'
             if etag:
                 headers['If-Range'] = etag
-        try:
-            conn.connect()
-            _hold(control, conn)
-            if control is not None:
-                control.check()         # stopped while it was opening: stop() had no connection to hang up yet
-            conn.request('GET', (u.path or '/') + ('?' + u.query if u.query else ''), headers=headers)
-            r = conn.getresponse()
-        except BaseException:
-            _close(control, conn)
-            if control is not None:
-                control.check()         # hung up by a pause or cancel, not broken
-            raise
+        pooled = _pool_take(host, port, context, timeout)
+        attempts = ((pooled, True), (None, False)) if pooled is not None else ((None, False),)
+        conn = r = None
+        for cand, reused in attempts:
+            conn = cand if cand is not None else http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+            conn._lb_pool_key = (host, port, context)
+            try:
+                if not reused:
+                    conn.connect()
+                _hold(control, conn)
+                if control is not None:
+                    control.check()         # stopped while it was opening: stop() had no connection to hang up yet
+                conn.request('GET', target, headers=headers)
+                r = conn.getresponse()
+                break
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionError, OSError):
+                _close(control, conn)
+                if control is not None:
+                    control.check()         # hung up by a pause or cancel, not broken
+                if reused:
+                    continue                # idle pooled socket closed by server: reconnect cleanly once
+                raise
+            except BaseException:
+                _close(control, conn)
+                if control is not None:
+                    control.check()         # hung up by a pause or cancel, not broken
+                raise
         if r.status in (301, 302, 303, 307, 308):
             loc = r.getheader('Location')
-            r.close()
-            _close(control, conn)
+            if not r.will_close and r.length is not None and r.length <= 4096:
+                try:
+                    r.read(4096)
+                except (OSError, http.client.HTTPException):
+                    pass
+            _release(control, conn, r)
             if not loc:
                 raise Failed('network', 'The download server sent Lastbook to an address that does not exist. Try again later.')
             url = urllib.parse.urljoin(url, loc)
@@ -344,9 +518,10 @@ def fetch_range(url, start, length, control, allowed=None, context=None, timeout
         watch.start()
         try:
             conn, r, _ = _open(url, start + had, None, allowed, context, timeout, end=start + length - 1, control=control)
+            reusable = False
             try:
                 if r.status == 429 or 500 <= r.status < 600:
-                    raise OSError(f'HTTP {r.status}')     # the server is busy or briefly broken: tried again below, as a broken connection is
+                    raise _RetryableHTTP(f'HTTP {r.status}', _parse_retry_after(r.getheader('Retry-After')))
                 if r.status != 206:
                     raise Failed('network', f'The map server refused part of the map (HTTP {r.status}). Try again later.')
                 cr = _content_range(r.getheader('Content-Range'))
@@ -364,9 +539,13 @@ def fetch_range(url, start, length, control, allowed=None, context=None, timeout
                     out += piece
                     if got:
                         got(len(piece))
+                reusable = True
                 return bytes(out)
             finally:
-                _close(control, conn)
+                if reusable:
+                    _release(control, conn, r)
+                else:
+                    _close(control, conn)
         except ssl.SSLCertVerificationError:
             raise Failed('network', NOT_THE_SERVER) from None
         except (OSError, http.client.HTTPException) as e:
@@ -375,7 +554,7 @@ def fetch_range(url, start, length, control, allowed=None, context=None, timeout
             if tries >= NETWORK_TRIES:
                 raise Failed('network', f'The connection to the map server keeps breaking ({type(e).__name__}). Try again later.')
             print(f'setup: a map part broke at {len(out)} of {length} (from byte {start}): {type(e).__name__}: {e}; trying again', flush=True)
-            wait = BACKOFF[min(max(tries - 1, 0), len(BACKOFF) - 1)]
+            wait = _retry_delay(tries, getattr(e, 'retry_after', None))
             watch.failed(wait)
             watch.check()
             control.sleep(wait)
@@ -383,19 +562,47 @@ def fetch_range(url, start, length, control, allowed=None, context=None, timeout
 
 def fetch_small(url, limit=1 << 20, allowed=None, context=None, timeout=10, control=None):
     """One small GET (the manifest, the list of map builds, the place names). Bytes, or None on any failure: an answer
-    that is not 200, is cut short, is longer than `limit` or stalls. With a `control`, raises Stopped when paused or cancelled."""
+    that is not 200, is cut short, is longer than `limit` or stalls. Enables gzip for non-binary JSON/TXT payloads with
+    strict decompressed size caps. With a `control`, raises Stopped when paused or cancelled."""
+    accept = 'identity' if urllib.parse.urlsplit(url).path.lower().endswith(_BINARY_EXTS) else 'gzip'
     try:
-        conn, r, _ = _open(url, 0, None, allowed, context or tls_context(), timeout, control=control)
+        conn, r, _ = _open(url, 0, None, allowed, context or tls_context(), timeout, control=control, accept_encoding=accept)
+        reusable = False
         try:
             if r.status != 200:
                 return None
+            encoding = (r.getheader('Content-Encoding') or '').strip().lower()
+            if encoding == 'gzip':
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out = bytearray()
+                wire = 0
+                for piece in _body(r, limit + 1, control, to_end=True):
+                    wire += len(piece)
+                    if wire > limit:
+                        return None
+                    out += decomp.decompress(piece, limit + 1 - len(out))
+                    if len(out) > limit or decomp.unconsumed_tail:
+                        return None
+                if r.length:
+                    return None
+                out += decomp.flush(limit + 1 - len(out))
+                if len(out) > limit or not decomp.eof:
+                    return None
+                reusable = True
+                return bytes(out)
             data = b''.join(_body(r, limit + 1, control, to_end=True))
             if r.length:        # the connection closed before the length the server gave
                 return None
-            return data if len(data) <= limit else None
+            if len(data) > limit:
+                return None
+            reusable = True
+            return data
         finally:
-            _close(control, conn)
-    except (OSError, http.client.HTTPException, Failed, ValueError):
+            if reusable:
+                _release(control, conn, r)
+            else:
+                _close(control, conn)
+    except (OSError, http.client.HTTPException, Failed, ValueError, zlib.error):
         return None
 
 
@@ -557,7 +764,7 @@ class Download:
                 if tries >= NETWORK_TRIES:
                     raise Failed('network', f'The connection kept breaking ({type(e).__name__}). Check the internet connection, then try again.')
                 print(f'setup: download broke at {start} of {self.size}: {type(e).__name__}: {e}; trying again', flush=True)
-                wait = BACKOFF[min(tries, len(BACKOFF) - 1)]
+                wait = _retry_delay(tries, getattr(e, 'retry_after', None))
                 self.watch.failed(wait)
                 self.watch.check()      # what is on disk stays: trying again later carries on from it
                 self.control.sleep(wait)
@@ -578,10 +785,13 @@ class Download:
         begun, and _Local when it is this computer's file that cannot be written."""
         watch = getattr(self, 'watch', None)
         conn, r, final = _open(self.url, start, etag, self.allowed, ctx, self.timeout, control=self.control)
+        reusable = False
         try:
             if r.status >= 400:
+                if r.status == 416 and start > 0:
+                    raise _Restart(None)
                 if 500 <= r.status < 600 or r.status == 429:     # busy, not refused: tried again after a wait
-                    raise OSError(f'HTTP {r.status}')
+                    raise _RetryableHTTP(f'HTTP {r.status}', _parse_retry_after(r.getheader('Retry-After')))
                 raise Failed('network', f'The download server refused the file (HTTP {r.status}).')
             new_etag = r.getheader('ETag')
             if r.status == 206:
@@ -628,9 +838,13 @@ class Download:
             with _local():
                 meta['bytes_done'] = start
                 write_json(self.meta, meta)
+            reusable = True
             return start, etag
         finally:
-            _close(self.control, conn)
+            if reusable:
+                _release(self.control, conn, r)
+            else:
+                _close(self.control, conn)
 
 
 class _Restart(Exception):
