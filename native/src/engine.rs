@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! The Python engine (app/engine_pipe.py) as a child process: JSON lines on its standard input and output, no port.
+//! The Python engine (app/engine_pipe.py) as a child process: length-prefixed binary frames on stdin/stdout, no port.
 //!
-//! One request a line ({"id", "method", "path", "body"}); answers come back as a head, pieces ("chunk" text or "b64"
-//! bytes) and an end, all carrying the id (docs/ENGINE.md). The engine leaves when its input closes, which happens
-//! however this program ends.
+//! Each frame is `[magic: 0x01][header_len: u32 BE][payload_len: u32 BE][header_json][raw_payload]` (docs/ENGINE.md).
+//! Requests send `{"id", "method", "path"}` + raw body bytes; answers return head, raw data frames (zero Base64), and
+//! end, all carrying the id. The engine leaves when its input closes, which happens however this program ends.
 
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -109,6 +109,10 @@ pub mod chan {
     }
 
     impl<T> Receiver<T> {
+        pub fn try_recv(&self) -> Option<T> {
+            self.0.state.lock().unwrap_or_else(|e| e.into_inner()).queue.pop_front()
+        }
+
         pub async fn recv(&self) -> Result<T, ()> {
             poll_fn(|cx| {
                 let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,24 +146,65 @@ pub mod chan {
     }
 }
 
+pub const FRAME_MAGIC: u8 = 0x01;
+const MAX_HEADER: usize = 1024 * 1024;
+const MAX_PAYLOAD: usize = 65 * 1024 * 1024;
+
+fn write_frame(w: &mut impl Write, header: &[u8], payload: &[u8]) -> io::Result<()> {
+    let hlen = u32::try_from(header.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame header too large"))?;
+    let plen = u32::try_from(payload.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame payload too large"))?;
+    let mut prefix = [0u8; 9];
+    prefix[0] = FRAME_MAGIC;
+    prefix[1..5].copy_from_slice(&hlen.to_be_bytes());
+    prefix[5..9].copy_from_slice(&plen.to_be_bytes());
+    w.write_all(&prefix)?;
+    w.write_all(header)?;
+    if !payload.is_empty() {
+        w.write_all(payload)?;
+    }
+    w.flush()
+}
+
+fn read_frame(r: &mut impl Read) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut prefix = [0u8; 9];
+    match r.read_exact(&mut prefix[..1]) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    if prefix[0] != FRAME_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid engine frame magic"));
+    }
+    r.read_exact(&mut prefix[1..])?;
+    let hlen = u32::from_be_bytes(prefix[1..5].try_into().unwrap()) as usize;
+    let plen = u32::from_be_bytes(prefix[5..9].try_into().unwrap()) as usize;
+    if hlen > MAX_HEADER || plen > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "engine frame exceeds size limit"));
+    }
+    let mut header = vec![0u8; hlen];
+    r.read_exact(&mut header)?;
+    let mut payload = vec![0u8; plen];
+    if plen > 0 {
+        r.read_exact(&mut payload)?;
+    }
+    Ok(Some((header, payload)))
+}
+
 #[derive(Deserialize)]
-struct EngineLine {
+struct EngineHeader {
     id: Option<u64>,
     head: Option<u16>,
     #[serde(rename = "type")]
     ctype: Option<String>,
-    chunk: Option<String>,
-    b64: Option<String>,
+    data: Option<bool>,
     end: Option<bool>,
 }
 
 #[derive(Serialize)]
-struct RequestLine<'a> {
+struct RequestHeader<'a> {
     id: u64,
     method: &'a str,
     path: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<&'a Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -321,9 +366,10 @@ impl Engine {
         let mut guard = ChildGuard(Some(child));
         let stdin = guard.0.as_mut().unwrap().stdin.take().expect("piped");
         let mut out = BufReader::new(guard.0.as_mut().unwrap().stdout.take().expect("piped"));
-        let mut first = String::new();
-        out.read_line(&mut first).map_err(|e| EngineError(format!("the engine did not start: {e}")))?;
-        let head: Value = serde_json::from_str(&first).map_err(|_| EngineError("the engine did not start".into()))?;
+        let (first, _) = read_frame(&mut out)
+            .map_err(|e| EngineError(format!("the engine did not start: {e}")))?
+            .ok_or_else(|| EngineError("the engine did not start".into()))?;
+        let head: Value = serde_json::from_slice(&first).map_err(|_| EngineError("the engine did not start".into()))?;
         let ready: Ready = match head.get("ready") {
             Some(r) if !r.is_null() => serde_json::from_value(r.clone()).map_err(|e| EngineError(e.to_string()))?,
             _ => return Err(EngineError(head.get("error").and_then(Value::as_str).unwrap_or("no library").to_owned())),
@@ -334,26 +380,18 @@ impl Engine {
         std::thread::Builder::new()
             .name("engine-read".into())
             .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = out.read_line(&mut line) else { break };
-                    if n == 0 {
-                        break;
-                    }
-                    let Ok(msg) = serde_json::from_str::<EngineLine>(&line) else { continue };
+                while let Ok(Some((header, payload))) = read_frame(&mut out) {
+                    let Ok(msg) = serde_json::from_slice::<EngineHeader>(&header) else { continue };
                     let Some(id) = msg.id else {
-                        if let Ok(notice) = serde_json::from_str::<Value>(&line) {
+                        if let Ok(notice) = serde_json::from_slice::<Value>(&header) {
                             let _ = notice_tx.send(notice);
                         }
                         continue;
                     };
                     let piece = if let Some(s) = msg.head {
                         Piece::Head(s, msg.ctype.unwrap_or_default())
-                    } else if let Some(c) = msg.chunk {
-                        Piece::Bytes(c.into_bytes())
-                    } else if let Some(b) = msg.b64 {
-                        Piece::Bytes(gtk::glib::base64_decode(&b))
+                    } else if msg.data == Some(true) {
+                        Piece::Bytes(payload)
                     } else if let Some(ok) = msg.end {
                         Piece::End(ok)
                     } else {
@@ -380,9 +418,9 @@ impl Engine {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = chan::unbounded();
         self.waiters.lock().unwrap().insert(id, tx);
-        let mut buf = serde_json::to_vec(&RequestLine { id, method, path, body }).unwrap_or_default();
-        buf.push(b'\n');
-        let wrote = self.stdin.lock().unwrap().as_mut().is_some_and(|s| s.write_all(&buf).is_ok());
+        let header = serde_json::to_vec(&RequestHeader { id, method, path }).unwrap_or_default();
+        let payload = body.map(|b| serde_json::to_vec(b).unwrap_or_default()).unwrap_or_default();
+        let wrote = self.stdin.lock().unwrap().as_mut().is_some_and(|s| write_frame(s, &header, &payload).is_ok());
         if !wrote
             && let Some(tx) = self.waiters.lock().unwrap().remove(&id)
         {
@@ -393,8 +431,9 @@ impl Engine {
 
     /// Stops request `id`. The engine sends nothing more for it, so its answer ends here.
     pub fn cancel(&self, id: u64) {
+        let header = format!("{{\"cancel\":{id}}}");
         if let Some(s) = self.stdin.lock().unwrap().as_mut() {
-            let _ = s.write_all(format!("{{\"cancel\":{id}}}\n").as_bytes());
+            let _ = write_frame(s, header.as_bytes(), &[]);
         }
         if let Some(tx) = self.waiters.lock().unwrap().remove(&id) {
             let _ = tx.send(Piece::End(false));
@@ -515,23 +554,37 @@ mod tests {
 
     use super::*;
 
-    /// A stand-in engine: a shell that says `lines` and then reads until its input closes, as the engine does.
-    fn stand_in(lines: &str) -> Command {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(format!("{lines}\ncat >/dev/null"));
+    /// A stand-in engine: a tiny Python script that speaks length-prefixed binary frames on stdin/stdout.
+    fn stand_in(script: &str) -> Command {
+        let prelude = r#"
+import json, struct, sys, time
+OUT = sys.stdout.buffer
+IN = sys.stdin.buffer
+def send(h, p=b''):
+    hb = json.dumps(h, separators=(',', ':')).encode('utf-8')
+    OUT.write(struct.pack('>BII', 1, len(hb), len(p)) + hb + p)
+    OUT.flush()
+def recv():
+    m = IN.read(1)
+    if not m: return None
+    hl, pl = struct.unpack('>II', IN.read(8))
+    return json.loads(IN.read(hl)), IN.read(pl)
+"#;
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.arg("-B").arg("-c").arg(format!("{prelude}\n{script}\nwhile recv() is not None:\n    pass\n"));
         cmd
     }
 
     #[test]
     fn the_engine_is_connected_once_it_says_it_is_ready() {
-        let engine = Engine::connect(stand_in(r#"sleep 0.1; echo '{"ready":{"setup":true,"version":"9"}}'"#), "test").unwrap();
+        let engine = Engine::connect(stand_in(r#"time.sleep(0.1); send({'ready': {'setup': True, 'version': '9'}})"#), "test").unwrap();
         assert!(engine.ready.setup);
         assert_eq!(engine.ready.version.as_deref(), Some("9"));
     }
 
     #[test]
     fn what_the_engine_says_unasked_arrives_as_a_notice() {
-        let engine = Engine::connect(stand_in(r#"echo '{"ready":{"setup":true}}'; echo '{"job":"done"}'"#), "test").unwrap();
+        let engine = Engine::connect(stand_in(r#"send({'ready': {'setup': True}}); send({'job': 'done'})"#), "test").unwrap();
         assert_eq!(engine.notices.recv_blocking().unwrap(), json!({"job": "done"}));
     }
 
@@ -539,24 +592,51 @@ mod tests {
     fn an_answer_is_put_together_and_one_cut_short_is_no_answer() {
         let engine = Engine::connect(
             stand_in(concat!(
-                r#"echo '{"ready":{"setup":true}}'; "#,
-                r#"read a; echo '{"id":1,"head":200,"type":"text/html"}'; echo '{"id":1,"chunk":"<p>é"}'; echo '{"id":1,"b64":"IQ=="}'; echo '{"id":1,"end":true}'; "#,
-                r#"read b; echo '{"id":2,"head":200,"type":"text/html"}'; echo '{"id":2,"b64":"IQ=="}'; echo '{"id":2,"end":false}'"#
+                "send({'ready': {'setup': True}})\n",
+                "h1, p1 = recv()\n",
+                "send({'id': h1['id'], 'head': 200, 'type': 'text/html'})\n",
+                "send({'id': h1['id'], 'data': True}, '<p>é'.encode('utf-8'))\n",
+                "send({'id': h1['id'], 'data': True}, b'!\\x00\\xff')\n",
+                "send({'id': h1['id'], 'end': True})\n",
+                "h2, p2 = recv()\n",
+                "send({'id': h2['id'], 'head': 200, 'type': 'text/html'})\n",
+                "send({'id': h2['id'], 'data': True}, b'!')\n",
+                "send({'id': h2['id'], 'end': False})\n",
+                "h3, p3 = recv()\n",
+                "send({'id': h3['id'], 'head': 200, 'type': 'application/json'})\n",
+                "send({'id': h3['id'], 'data': True}, p3)\n",
+                "send({'id': h3['id'], 'end': True})\n",
             )),
             "test",
         )
         .unwrap();
         let ctx = gtk::glib::MainContext::new();
-        assert_eq!(ctx.block_on(engine.fetch("/pages/a.html")), (200, "text/html".to_owned(), "<p>é!".as_bytes().to_vec()));
+        let mut expected = "<p>é!".as_bytes().to_vec();
+        expected.extend_from_slice(&[0x00, 0xff]);
+        assert_eq!(ctx.block_on(engine.fetch("/pages/a.html")), (200, "text/html".to_owned(), expected));
         assert_eq!(ctx.block_on(engine.fetch("/pages/b.html")).0, 0, "a page that stopped short is not shown as whole");
+        assert_eq!(ctx.block_on(engine.post("/api/echo", &json!({"k": "v"}))).unwrap(), json!({"k": "v"}));
     }
 
     #[test]
     fn an_engine_that_cannot_open_the_library_says_why() {
-        let Err(e) = Engine::connect(stand_in(r#"echo '{"error":"The library is on a disk that is not here."}'"#), "test") else {
+        let Err(e) = Engine::connect(stand_in(r#"send({'error': 'The library is on a disk that is not here.'})"#), "test") else {
             panic!("connected to an engine that had no library");
         };
         assert_eq!(e.to_string(), "The library is on a disk that is not here.");
+    }
+
+    #[test]
+    fn binary_frame_round_trip_and_invalid_magic_rejected() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, br#"{"id":7,"data":true}"#, &[0, 1, 2, 254, 255]).unwrap();
+        let mut cursor = io::Cursor::new(&wire);
+        let (h, p) = read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(h, br#"{"id":7,"data":true}"#);
+        assert_eq!(p, vec![0, 1, 2, 254, 255]);
+        assert!(read_frame(&mut cursor).unwrap().is_none());
+        let mut bad = io::Cursor::new(b"{not-binary}\n");
+        assert!(read_frame(&mut bad).is_err());
     }
 
     #[test]

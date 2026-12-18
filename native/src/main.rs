@@ -20,6 +20,7 @@ mod cards;
 mod chat;
 mod cli;
 mod engine;
+mod fast_cli;
 mod guides;
 mod library;
 mod map;
@@ -61,6 +62,9 @@ fn main() -> glib::ExitCode {
             // Not for `index`: the background service runs it at every login, which is not the person using Lastbook.
             if args.iter().all(|a| a != "index") {
                 cli::ensure_skill();
+            }
+            if let Some(code) = fast_cli::try_run(&args) {
+                std::process::exit(code);
             }
             eprintln!("lastbook: could not start the engine: {}", cli::run_engine(&args));
             std::process::exit(1);

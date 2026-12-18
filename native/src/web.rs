@@ -14,6 +14,10 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
     time::SystemTime,
@@ -76,6 +80,229 @@ const MAX_MATCHES: u32 = 1000;
 const PAGE_PREFIXES: &[&str] =
     &["/zim/", "/documents/", "/pages/", "/videos/", "/videos-external/", "/transcripts/", "/metadata/videos/", "/courses/", "/collections/", "/assets/"];
 const PAGE_FILES: &[&str] = &["/reader.css"];
+const SERVED_FOLDERS: &[&str] = &["documents", "pages", "videos", "videos-external", "transcripts", "metadata/videos", "courses", "collections", "assets"];
+const BIG_BODY: u64 = 64 * 1024 * 1024;
+const VIDEO_PIECE: u64 = 8 * 1024 * 1024;
+const VIDEO_CAP_SUFFIXES: &[&str] = &[".mp4", ".webm", ".mkv"];
+
+fn name_refused(parts: &[String]) -> bool {
+    let Some(last) = parts.last() else { return false };
+    let name = last.to_ascii_lowercase();
+    name.starts_with('.') || name.starts_with("video-auth") || name.contains("cookie") || name.ends_with(".info.json")
+}
+
+fn folder_refused(parts: &[String]) -> bool {
+    if parts.iter().any(|p| p.starts_with('.')) {
+        return true;
+    }
+    let lowered: Vec<String> = parts.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let joined = lowered.join("/");
+    if SERVED_FOLDERS.iter().any(|f| joined.starts_with(&format!("{f}/"))) {
+        return false;
+    }
+    lowered.iter().any(|p| matches!(p.as_str(), "tools" | "logs" | "work" | "runtime"))
+}
+
+fn parts_refused(parts: &[String], check_folders: bool) -> bool {
+    name_refused(parts) || (check_folders && folder_refused(parts))
+}
+
+fn mime_for(path: &Path, sample: &[u8]) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "css" => "text/css".into(),
+        "js" | "mjs" => "text/javascript".into(),
+        "svg" => "image/svg+xml".into(),
+        "png" => "image/png".into(),
+        "jpg" | "jpeg" => "image/jpeg".into(),
+        "gif" => "image/gif".into(),
+        "webp" => "image/webp".into(),
+        "avif" => "image/avif".into(),
+        "ico" => "image/x-icon".into(),
+        "bmp" => "image/bmp".into(),
+        "tif" | "tiff" => "image/tiff".into(),
+        "woff" => "font/woff".into(),
+        "woff2" => "font/woff2".into(),
+        "ttf" => "font/ttf".into(),
+        "otf" => "font/otf".into(),
+        "eot" => "application/vnd.ms-fontobject".into(),
+        "mp4" | "m4v" => "video/mp4".into(),
+        "webm" => "video/webm".into(),
+        "mkv" => "video/x-matroska".into(),
+        "mov" => "video/quicktime".into(),
+        "mp3" => "audio/mpeg".into(),
+        "ogg" | "oga" => "audio/ogg".into(),
+        "opus" => "audio/opus".into(),
+        "wav" => "audio/wav".into(),
+        "m4a" => "audio/mp4".into(),
+        "flac" => "audio/flac".into(),
+        "json" => "application/json".into(),
+        "txt" | "vtt" | "srt" => "text/plain".into(),
+        "xml" => "application/xml".into(),
+        "csv" => "text/csv".into(),
+        "wasm" => "application/wasm".into(),
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation".into(),
+        "zip" => "application/zip".into(),
+        _ => {
+            let (ctype, _) = gio::content_type_guess(Some(path), sample);
+            gio::content_type_get_mime_type(&ctype).map(|s| s.to_string()).unwrap_or_else(|| "application/octet-stream".into())
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum StaticAsset {
+    Served { bytes: Vec<u8>, mime: String },
+    ForwardToEngine,
+    Refused(&'static str),
+    NotFound,
+}
+
+/// Resolves and reads a non-HTML static library asset directly from disk with strict canonicalized `library-data/`
+/// read-only confinement matching `engine/library.py::file_ok`, `server.py::Handler`, and `app/bridge.py`.
+/// ZIM entries, HTML/HTM/XHTML pages (which require `saved_pages.rewrite`), directories, and PDFs (which must never
+/// reach WebKit raw) return `ForwardToEngine`.
+fn load_static_asset(library: &Path, target: &str) -> StaticAsset {
+    if library.as_os_str().is_empty() {
+        return StaticAsset::ForwardToEngine;
+    }
+    let no_frag = target.split('#').next().unwrap_or_default();
+    let (raw_path, raw_query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    if raw_query.split('&').any(|kv| kv.starts_with("pdf-page=")) {
+        return StaticAsset::ForwardToEngine;
+    }
+    if !raw_path.starts_with('/') || raw_path.starts_with("//") || raw_path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return StaticAsset::Refused("bad target");
+    }
+    let decoded_bytes = crate::engine::percent_decode_bytes(raw_path.as_bytes());
+    if decoded_bytes.contains(&0) {
+        return StaticAsset::Refused("nul byte");
+    }
+    let Ok(decoded) = std::str::from_utf8(&decoded_bytes) else {
+        return StaticAsset::Refused("invalid utf-8");
+    };
+    if decoded.starts_with("/zim/") {
+        return StaticAsset::ForwardToEngine;
+    }
+    if !for_pages(target) {
+        return StaticAsset::Refused("not for pages");
+    }
+    if decoded.contains("/..") || decoded.contains('\\') {
+        return StaticAsset::Refused("path traversal");
+    }
+    let trailing_slash = decoded.ends_with('/');
+    let mut asked_parts: Vec<String> = Vec::new();
+    for seg in decoded.trim_start_matches('/').split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return StaticAsset::Refused("path traversal");
+        }
+        asked_parts.push(seg.to_owned());
+    }
+    if asked_parts.is_empty() || parts_refused(&asked_parts, true) {
+        return StaticAsset::Refused("refused path");
+    }
+    let mut asked_path = PathBuf::from(library);
+    for seg in &asked_parts {
+        asked_path.push(seg);
+    }
+    if trailing_slash {
+        return StaticAsset::ForwardToEngine;
+    }
+    let meta = match std::fs::metadata(&asked_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StaticAsset::NotFound,
+        Err(_) => return StaticAsset::Refused("unreadable"),
+    };
+    if meta.is_dir() {
+        return StaticAsset::ForwardToEngine;
+    }
+    if !meta.is_file() {
+        return StaticAsset::Refused("not a regular file");
+    }
+    if meta.nlink() > 1 {
+        return StaticAsset::Refused("hard link refused");
+    }
+    let Ok(real) = std::fs::canonicalize(&asked_path) else {
+        return StaticAsset::Refused("cannot canonicalize");
+    };
+    let mut confined = false;
+    for folder in SERVED_FOLDERS {
+        let Ok(folder_real) = std::fs::canonicalize(library.join(folder)) else { continue };
+        if let Ok(rel) = real.strip_prefix(&folder_real) {
+            let mut full_parts: Vec<String> = folder.split('/').map(str::to_owned).collect();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(s) => full_parts.push(s.to_string_lossy().into_owned()),
+                    _ => return StaticAsset::Refused("bad component"),
+                }
+            }
+            if parts_refused(&full_parts, true) {
+                return StaticAsset::Refused("refused target");
+            }
+            confined = true;
+            break;
+        }
+    }
+    if !confined {
+        let Ok(lib_real) = std::fs::canonicalize(library) else {
+            return StaticAsset::Refused("library missing");
+        };
+        if let Ok(rel) = real.strip_prefix(&lib_real) {
+            let parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() == 1 && parts[0] == "reader.css" && !parts_refused(&parts, true) {
+                confined = true;
+            }
+        }
+    }
+    if !confined {
+        return StaticAsset::Refused("outside library");
+    }
+    let lower_asked = decoded.to_ascii_lowercase();
+    let lower_real = real.to_string_lossy().to_ascii_lowercase();
+    let needs_html_rewrite = |p: &str| p.ends_with(".html") || p.ends_with(".htm") || p.ends_with(".xhtml");
+    if needs_html_rewrite(&lower_asked) || needs_html_rewrite(&lower_real) {
+        return StaticAsset::ForwardToEngine;
+    }
+    if lower_asked.ends_with(".pdf") || lower_real.ends_with(".pdf") {
+        return StaticAsset::ForwardToEngine;
+    }
+    let Ok(file) = File::open(&real) else {
+        return StaticAsset::Refused("open failed");
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return StaticAsset::Refused("stat failed");
+    };
+    if !fmeta.is_file() || fmeta.nlink() > 1 {
+        return StaticAsset::Refused("file changed");
+    }
+    let is_video = VIDEO_CAP_SUFFIXES.iter().any(|s| lower_asked.ends_with(s));
+    if !is_video && fmeta.len() > BIG_BODY {
+        return StaticAsset::Refused("too large");
+    }
+    let cap = if is_video { VIDEO_PIECE } else { BIG_BODY };
+    let mut bytes = Vec::with_capacity(fmeta.len().min(cap) as usize);
+    let read_limit = if is_video { VIDEO_PIECE } else { BIG_BODY + 1 };
+    if file.take(read_limit).read_to_end(&mut bytes).is_err() {
+        return StaticAsset::Refused("read failed");
+    }
+    if !is_video && (bytes.len() as u64) > BIG_BODY {
+        return StaticAsset::Refused("too large");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return StaticAsset::ForwardToEngine;
+    }
+    let mime = mime_for(&real, &bytes[..bytes.len().min(512)]);
+    StaticAsset::Served { bytes, mime }
+}
 
 /// The path of `target` (a path with its query and fragment) as the engine reads it: percent escapes decoded once,
 /// whatever bytes they make.
@@ -177,6 +404,28 @@ fn register_scheme(engine: Arc<Engine>) {
         let engine = engine.clone();
         let req = req.clone();
         glib::spawn_future_local(async move {
+            let library = engine.ready.library.clone();
+            let path_for_fs = path.clone();
+            let local = gio::spawn_blocking(move || load_static_asset(&library, &path_for_fs)).await.unwrap_or(StaticAsset::ForwardToEngine);
+            match local {
+                StaticAsset::Served { bytes, mime } => {
+                    let len = bytes.len() as i64;
+                    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+                    req.finish(&stream, len, (!mime.is_empty()).then_some(mime.as_str()));
+                    return;
+                }
+                StaticAsset::Refused(why) => {
+                    let mut e = glib::Error::new(gio::IOErrorEnum::PermissionDenied, &format!("{path}: {why}"));
+                    req.finish_error(&mut e);
+                    return;
+                }
+                StaticAsset::NotFound => {
+                    let mut e = glib::Error::new(gio::IOErrorEnum::NotFound, &format!("{path}: 404"));
+                    req.finish_error(&mut e);
+                    return;
+                }
+                StaticAsset::ForwardToEngine => {}
+            }
             let (status, ctype, body) = engine.fetch(&path).await;
             if status == 200 || status == 206 {
                 let len = body.len() as i64;
@@ -581,5 +830,90 @@ mod tests {
     fn an_article_takes_background_and_text_together() {
         let css = page_css(true, &tokens("#1a1b26", "#a9b1d6", false)).unwrap();
         assert!(css.contains("background: #1a1b26 !important; color: #a9b1d6 !important;"));
+    }
+
+    #[test]
+    fn static_assets_serve_directly_with_strict_confinement() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("lastbook-static-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = root.join("library-data");
+        let outside = root.join("outside");
+        let ext_vids = root.join("external-videos");
+        std::fs::create_dir_all(lib.join("assets")).unwrap();
+        std::fs::create_dir_all(lib.join("pages/sub")).unwrap();
+        std::fs::create_dir_all(lib.join("documents")).unwrap();
+        std::fs::create_dir_all(lib.join("courses/c1/tools")).unwrap();
+        std::fs::create_dir_all(lib.join("tools")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ext_vids).unwrap();
+
+        std::fs::write(lib.join("reader.css"), b"body{color:#111}").unwrap();
+        std::fs::write(lib.join("catalog.json"), b"[]").unwrap();
+        std::fs::write(lib.join("assets/logo.png"), b"\x89PNG\r\n\x1a\nDATA").unwrap();
+        std::fs::write(lib.join("pages/sub/style.css"), b"p{}").unwrap();
+        std::fs::write(lib.join("pages/sub/page.html"), b"<html></html>").unwrap();
+        std::fs::write(lib.join("documents/manual.pdf"), b"%PDF-1.4\n...").unwrap();
+        std::fs::write(lib.join("documents/disguised.bin"), b"%PDF-1.7\n...").unwrap();
+        std::fs::write(lib.join("documents/plain.txt"), b"hello").unwrap();
+        std::fs::write(lib.join("documents/x.info.json"), b"{}").unwrap();
+        std::fs::write(lib.join("documents/video-auth-copy.json"), b"{}").unwrap();
+        std::fs::write(lib.join("documents/.hidden"), b"secret").unwrap();
+        std::fs::write(lib.join("documents/my_cookie.txt"), b"secret").unwrap();
+        std::fs::write(lib.join("courses/c1/tools/app.js"), b"/* ok inside served folder */").unwrap();
+        std::fs::write(lib.join("tools/secret.txt"), b"CANARY").unwrap();
+        std::fs::write(outside.join("escape.txt"), b"CANARY").unwrap();
+        std::fs::write(ext_vids.join("clip.mp4"), vec![0xAB; (VIDEO_PIECE as usize) + 1024]).unwrap();
+
+        // Symlink out of library, symlink from served folder to library/tools, hard link, and allowed videos-external link.
+        symlink(outside.join("escape.txt"), lib.join("documents/out.txt")).unwrap();
+        symlink(lib.join("tools"), lib.join("courses/c1/tools-link")).unwrap();
+        std::fs::hard_link(outside.join("escape.txt"), lib.join("documents/hl.txt")).unwrap();
+        symlink(&ext_vids, lib.join("videos-external")).unwrap();
+
+        // Served directly from disk.
+        assert_eq!(load_static_asset(&lib, "/reader.css"), StaticAsset::Served { bytes: b"body{color:#111}".to_vec(), mime: "text/css".into() });
+        assert_eq!(load_static_asset(&lib, "/assets/logo.png"), StaticAsset::Served { bytes: b"\x89PNG\r\n\x1a\nDATA".to_vec(), mime: "image/png".into() });
+        assert_eq!(load_static_asset(&lib, "/pages/sub/style.css"), StaticAsset::Served { bytes: b"p{}".to_vec(), mime: "text/css".into() });
+        assert_eq!(
+            load_static_asset(&lib, "/courses/c1/tools/app.js"),
+            StaticAsset::Served { bytes: b"/* ok inside served folder */".to_vec(), mime: "text/javascript".into() }
+        );
+        // Video served directly and capped to VIDEO_PIECE.
+        match load_static_asset(&lib, "/videos-external/clip.mp4") {
+            StaticAsset::Served { bytes, mime } => {
+                assert_eq!(bytes.len() as u64, VIDEO_PIECE);
+                assert_eq!(mime, "video/mp4");
+            }
+            other => panic!("expected served video piece, got {other:?}"),
+        }
+
+        // Forwarded to Python (HTML rewrite, ZIM, PDFs including magic-byte PDFs, directories).
+        for fwd in ["/pages/sub/page.html", "/pages/sub/", "/pages/sub", "/zim/mdwiki.zim/Water", "/documents/manual.pdf", "/documents/manual.pdf?pdf-page=1", "/documents/disguised.bin"] {
+            assert_eq!(load_static_asset(&lib, fwd), StaticAsset::ForwardToEngine, "{fwd}");
+        }
+
+        // Refused (traversal, symlinks outside, symlinks to tools/, hard links, hidden/cookie/video-auth/.info.json, root files).
+        for bad in [
+            "/catalog.json",
+            "/documents/../catalog.json",
+            "/documents/%2e%2e/catalog.json",
+            "/documents/out.txt",
+            "/documents/hl.txt",
+            "/courses/c1/tools-link/secret.txt",
+            "/tools/secret.txt",
+            "/documents/x.info.json",
+            "/documents/video-auth-copy.json",
+            "/documents/.hidden",
+            "/documents/my_cookie.txt",
+            "/api/topics",
+            "/%61pi/topics",
+            "/documents/plain.txt%00.png",
+        ] {
+            assert!(matches!(load_static_asset(&lib, bad), StaticAsset::Refused(_)), "{bad}");
+        }
+        assert_eq!(load_static_asset(&lib, "/documents/missing.png"), StaticAsset::NotFound);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

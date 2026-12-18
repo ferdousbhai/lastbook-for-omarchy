@@ -4,7 +4,7 @@
   python3 -B app/tests/test_bridge.py [-v]
 
 Uses the made-up library in derived/app-build/testdata. Never packaged."""
-import base64, faulthandler, hashlib, json, os, shutil, socket, statistics, subprocess, sys, tempfile, threading, time, types, unittest
+import faulthandler, hashlib, json, os, shutil, socket, statistics, subprocess, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -605,7 +605,7 @@ class StreamTests(Both, unittest.TestCase):
 
 
 class Pipe(unittest.TestCase):
-    """app/engine_pipe.py: what goes out on the window's pipe, and lines that are not requests."""
+    """app/engine_pipe.py: length-prefixed binary frames on the window's pipe, and malformed frames."""
 
     @classmethod
     def setUpClass(cls):
@@ -617,60 +617,60 @@ class Pipe(unittest.TestCase):
 
     def setUp(self):
         self.sent, self.real_send = [], self.P.send
-        self.P.send = self.sent.append
+        self.P.send = lambda obj, payload=b'': self.sent.append((obj, payload))
 
     def tearDown(self):
         self.P.send = self.real_send
 
     def answered(self, rid, timeout=20):
-        self.assertTrue(wait_until(lambda: any(m.get('id') == rid and 'end' in m for m in self.sent), timeout), rid)
-        return [m for m in self.sent if m.get('id') == rid]
+        self.assertTrue(wait_until(lambda: any(m.get('id') == rid and 'end' in m for m, _ in self.sent), timeout), rid)
+        return [(m, p) for m, p in self.sent if m.get('id') == rid]
 
     def test_a_character_cut_between_chunks_arrives_whole(self):
-        self.P.answer(self.b, b'{"id": 1, "path": "/api/t/wide"}\n')
+        self.P.answer(self.b, b'{"id": 1, "path": "/api/t/wide"}')
         got = self.answered(1)
-        chunks = [m['chunk'] for m in got if 'chunk' in m]
-        self.assertGreater(len(chunks), 1)     # it did come in two
-        self.assertEqual(json.loads(''.join(chunks)), ['a' * (MiB - 3) + 'é'])
-        self.assertIs(got[-1]['end'], True)
+        chunks = [p for m, p in got if m.get('data')]
+        self.assertGreater(len(chunks), 1)     # it did come in two raw byte frames
+        self.assertEqual(json.loads(b''.join(chunks)), ['a' * (MiB - 3) + 'é'])
+        self.assertIs(got[-1][0]['end'], True)
 
-    def test_anything_but_json_comes_byte_for_byte(self):
+    def test_binary_and_html_come_byte_for_byte_without_base64(self):
         page = fixture.LIB / 'pages' / 'kinds' / 'cut.html'
         page.parent.mkdir(parents=True, exist_ok=True)
         page.write_bytes(b'<p>' + b'a' * (MiB - 4) + 'é'.encode() + b'</p>')
         slides = fixture.LIB / 'documents' / 'slides.pptx'
-        slides.write_bytes(b'PK\x03\x04\xff\xfe' * 100)
+        slides.write_bytes(b'PK\x03\x04\xff\xfe\x00' * 100)
         for rid, path in ((2, '/pages/kinds/cut.html'), (3, '/documents/slides.pptx')):
-            self.P.answer(self.b, json.dumps({'id': rid, 'path': path}))
+            self.P.answer(self.b, json.dumps({'id': rid, 'path': path}).encode('utf-8'))
             got = self.answered(rid)
-            self.assertFalse(any('chunk' in m for m in got), path)
-            body = b''.join(base64.b64decode(m['b64']) for m in got if 'b64' in m)
+            self.assertFalse(any('b64' in m or 'chunk' in m for m, _ in got), path)
+            body = b''.join(p for m, p in got if m.get('data'))
             if path.endswith('.pptx'):
                 self.assertEqual(body, slides.read_bytes())
             else:
                 self.assertIn(b'a' + 'é'.encode() + b'</p>', body)     # the page is rewritten, and comes as the engine wrote it
 
-    def test_a_line_that_is_not_a_request_is_passed_over(self):
-        bad = [b'5\n', b'null\n', b'[1]\n', b'"cancel"\n', b'{"cancel": 8}\n', b'{"id": [1], "path": "/api/t/echo"}\n', b'{"id": {"a": 1}}\n',
-               b'{"id": true, "path": "/api/t/echo"}\n', b'{"id": false, "path": "/api/t/echo"}\n',
-               b'{"id": null}\n', b'\xff\xfe{"id": 9}\n', b'{"id": 9, "path": "/api/\xff"}\n', b'\n', b'{not json\n']
-        for line in bad:
-            self.P.answer(self.b, line)
-        self.P.answer(self.b, b'{"id": 10, "path": "/api/t/echo"}\n')
-        self.assertEqual(self.answered(10)[0]['head'], 200)
-        self.assertEqual({m.get('id') for m in self.sent}, {10})
+    def test_a_frame_that_is_not_a_request_is_passed_over(self):
+        bad = [b'5', b'null', b'[1]', b'"cancel"', b'{"cancel": 8}', b'{"id": [1], "path": "/api/t/echo"}', b'{"id": {"a": 1}}',
+               b'{"id": true, "path": "/api/t/echo"}', b'{"id": false, "path": "/api/t/echo"}',
+               b'{"id": null}', b'\xff\xfe{"id": 9}', b'{"id": 9, "path": "/api/\xff"}', b'', b'{not json']
+        for hdr in bad:
+            self.P.answer(self.b, hdr)
+        self.P.answer(self.b, b'{"id": 10, "path": "/api/t/echo"}')
+        self.assertEqual(self.answered(10)[0][0]['head'], 200)
+        self.assertEqual({m.get('id') for m, _ in self.sent}, {10})
 
     def test_the_engine_waits_for_what_it_was_asked_and_no_longer(self):
         """main() leaves once nothing is being answered: an answered request, a refused one and one whose window has gone all end."""
         self.P.answer(self.b, b'{"id": "slow", "path": "/documents/t/slow?ms=300"}')
         self.assertTrue(wait_until(lambda: self.P._running == 1))
         for i in range(50):
-            self.P.answer(self.b, json.dumps({'id': i, 'path': '/api/t/echo'}))
+            self.P.answer(self.b, json.dumps({'id': i, 'path': '/api/t/echo'}).encode('utf-8'))
         self.P.answer(self.b, b'{"id": "bad", "method": "PUT", "path": "/"}')     # refused at once
         self.answered('slow')
         self.assertTrue(wait_until(lambda: self.P._running == 0))
 
-        def closed(obj):     # the window has gone: every write to its pipe fails
+        def closed(obj, payload=b''):     # the window has gone: every write to its pipe fails
             raise BrokenPipeError
         self.P.send = closed
         sink = self.P.PipeSink('gone')
@@ -680,18 +680,25 @@ class Pipe(unittest.TestCase):
         self.P.answer(self.b, b'{"id": "gone too", "path": "/api/t/echo"}')
         self.assertTrue(wait_until(lambda: self.P._running == 0))
 
-    def test_the_real_loop_lives_through_bad_lines(self):
-        """engine_pipe.py itself, on the made-up library: malformed lines, then a request that is answered."""
+    def test_the_real_loop_lives_through_bad_frames(self):
+        """engine_pipe.py itself, on the made-up library: malformed frames and stray lines, then a request that is answered."""
         with tempfile.TemporaryDirectory() as home:
             env = {**os.environ, 'XDG_CONFIG_HOME': home, 'XDG_DATA_HOME': home, 'PYTHONDONTWRITEBYTECODE': '1'}
             with subprocess.Popen([sys.executable, '-B', str(ROOT / 'app' / 'engine_pipe.py'), '--data', str(DATA)], env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-                self.assertIn('ready', json.loads(proc.stdout.readline()))
-                proc.stdin.write(b'null\n[1]\n{"id": [1]}\n\xff\xfe\n{"id": 1, "path": "/api/doc/pdfsmall"}\n')
+                ready_hdr, _ = self.P.read_frame(proc.stdout)
+                self.assertIn('ready', json.loads(ready_hdr))
+                # Stray non-frame text lines + framed invalid headers + valid request frame.
+                proc.stdin.write(b'null\n[1]\n\xff\xfe\n')
+                for bad in (b'{"id": [1]}', b'not-json', b'{"id": true}'):
+                    prefix = self.P._FRAME_HDR.pack(self.P.FRAME_MAGIC, len(bad), 0)
+                    proc.stdin.write(prefix + bad)
+                self.P.write_frame(proc.stdin, {'id': 1, 'path': '/api/doc/pdfsmall'})
                 proc.stdin.close()
-                got = [json.loads(proc.stdout.readline()) for _ in range(3)]
-                self.assertEqual([next(k for k in m if k != 'id') for m in got], ['head', 'chunk', 'end'])
-                self.assertEqual(json.loads(got[1]['chunk'])['id'], 'pdfsmall')
+                got = [self.P.read_frame(proc.stdout) for _ in range(3)]
+                hdrs = [json.loads(h) for h, _ in got]
+                self.assertEqual([next(k for k in m if k != 'id') for m in hdrs], ['head', 'data', 'end'])
+                self.assertEqual(json.loads(got[1][1])['id'], 'pdfsmall')
                 self.assertEqual(proc.wait(30), 0)
 
 

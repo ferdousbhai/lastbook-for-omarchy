@@ -743,6 +743,9 @@ class ServerBridgePipeTests(unittest.TestCase):
             self.assertIn('Someone is hurt or sick', req_msgs[-1]['content'])
 
     def test_pipe_streams_sse_chunks_and_cancels_in_flight_chat(self):
+        out_saved = sys.stdout
+        import engine_pipe as EP
+        sys.stdout = out_saved
         srv = MockOpenAI(
             {'data': [{'id': 'gemma-4-e4b'}]},
             lambda _b, _h: {**sse_text([f'word{i} ' for i in range(40)]), 'delay': 0.05},
@@ -754,27 +757,28 @@ class ServerBridgePipeTests(unittest.TestCase):
             [sys.executable, '-B', str(ROOT / 'app' / 'engine_pipe.py'), '--data', str(DATA)],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as proc:
-            ready = json.loads(proc.stdout.readline())
-            self.assertIn('ready', ready)
-            req = {'id': 42, 'method': 'POST', 'path': '/api/chat',
-                   'body': {'messages': [{'role': 'user', 'content': 'boil water'}]}}
-            proc.stdin.write((json.dumps(req) + '\n').encode('utf-8'))
-            proc.stdin.flush()
+            ready_hdr, _ = EP.read_frame(proc.stdout)
+            self.assertIn('ready', json.loads(ready_hdr))
+            body = json.dumps({'messages': [{'role': 'user', 'content': 'boil water'}]}).encode('utf-8')
+            EP.write_frame(proc.stdin, {'id': 42, 'method': 'POST', 'path': '/api/chat'}, body)
 
             saw_chunk = False
             ended = False
             for _ in range(100):
-                msg = json.loads(proc.stdout.readline())
+                frame = EP.read_frame(proc.stdout)
+                if frame is None:
+                    break
+                hdr, payload = frame
+                msg = json.loads(hdr)
                 if msg.get('id') != 42:
                     continue
-                if 'chunk' in msg and '"delta"' in msg['chunk'] and not saw_chunk:
+                if msg.get('data') and b'"delta"' in payload and not saw_chunk:
                     saw_chunk = True
-                    proc.stdin.write(b'{"cancel":42}\n')
-                    proc.stdin.flush()
+                    EP.write_frame(proc.stdin, {'cancel': 42})
                 if 'end' in msg:
                     ended = True
                     break
-            self.assertTrue(saw_chunk, 'SSE chunks arrived incrementally as UTF-8 text chunks')
+            self.assertTrue(saw_chunk, 'SSE chunks arrived incrementally as raw binary data frames')
             self.assertTrue(ended, 'cancelled chat stream terminated promptly')
             proc.stdin.close()
             self.assertEqual(proc.wait(timeout=15), 0)

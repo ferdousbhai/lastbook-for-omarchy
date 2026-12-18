@@ -5,24 +5,30 @@ Never packaged."""
 import json
 import os
 import runpy
+import struct
 import sys
 import threading
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 _lock = threading.Lock()
+_FRAME_HDR = struct.Struct('>BII')
 
 
-def send(obj):
-    """One line to the window; a timer's thread may send one too."""
+def send(obj, payload=b''):
+    """One binary frame to the window; a timer's thread may send one too."""
+    header = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     with _lock:
-        sys.stdout.write(json.dumps(obj) + '\n')
-        sys.stdout.flush()
+        sys.stdout.buffer.write(_FRAME_HDR.pack(1, len(header), len(payload)))
+        sys.stdout.buffer.write(header)
+        if payload:
+            sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
 
 
 def answer(rid, body, status=200):
     send({'id': rid, 'head': status, 'type': 'application/json'})
-    send({'id': rid, 'chunk': json.dumps(body)})
+    send({'id': rid, 'data': True}, json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
     send({'id': rid, 'end': True})
 
 
@@ -31,10 +37,37 @@ def data():
     return sys.argv[sys.argv.index('--data') + 1]
 
 
+def _read_exact(stream, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
 def requests():
     """Each request the window sends, but the cancels of one."""
-    for line in sys.stdin:
-        req = json.loads(line)
+    stream = sys.stdin.buffer
+    while True:
+        magic = stream.read(1)
+        if not magic:
+            return
+        if magic[0] != 1:
+            stream.readline()
+            continue
+        meta = _read_exact(stream, 8)
+        if meta is None:
+            return
+        hlen, plen = struct.unpack('>II', meta)
+        header = _read_exact(stream, hlen)
+        payload = _read_exact(stream, plen) if plen else b''
+        if header is None or payload is None:
+            return
+        req = json.loads(header)
+        if payload:
+            req['body'] = json.loads(payload)
         if 'cancel' not in req:
             yield req
 

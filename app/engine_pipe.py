@@ -1,29 +1,25 @@
-"""The engine for the native app: JSON lines on standard input and output, no port, no socket.
+"""The engine for the native app: length-prefixed binary frames on stdin/stdout, no port, no socket.
 
-The native window (native/, Rust and GTK 4) starts this as a child process and sends one request a line:
+Wire format (both directions):
+  [magic: 1 byte = 0x01][header_len: u32 BE][payload_len: u32 BE][header_json][raw_payload]
 
-  {"id": 7, "method": "GET", "path": "/api/find?q=water"}
-  {"id": 8, "method": "POST", "path": "/api/setup/start", "body": {...}}
+The native window (native/, Rust and GTK 4) starts this as a child process and sends request frames:
+  header:  {"id": 7, "method": "GET", "path": "/api/find?q=water"}   payload: b""
+  header:  {"id": 8, "method": "POST", "path": "/api/setup/start"}   payload: raw JSON body bytes
+  header:  {"cancel": 8}                                             payload: b""
 
-Each answer comes back as lines carrying the same id: one head, any number of pieces, one end:
+Each answer comes back as frames carrying the same id: one head, any number of raw data frames, one end:
+  header:  {"id": 7, "head": 200, "type": "application/json"}        payload: b""
+  header:  {"id": 7, "data": true}                                   payload: raw body bytes (zero Base64)
+  header:  {"id": 7, "end": true}                                    payload: b""
 
-  {"id": 7, "head": 200, "type": "application/json"}
-  {"id": 7, "chunk": "{\\"results\\": ..."}
-  {"id": 7, "end": true}
-
-A JSON answer's pieces are "chunk", text; anything else (pages, images, video) comes as "b64", base64, byte for byte.
-Pieces arrive as the engine writes them. "end" is false when the answer stopped short. A line that is not a request is
-passed over. Lines with no id are sent unasked: {"restart": folder} when setup has finished, and {"job": state} when a
-setup job's state changes. The first line out is {"ready": {...}} with the data and library folders, which the window reads
-files from directly (thumbnails, PDFs, videos): only answers that need the engine come through here.
-
-Requests run through app/bridge.py's Bridge (lanes, limits and the engine's own Handler):
-this process and the window are one program, split so the engine can stay in Python. It leaves when its standard input closes.
+Frames with no id are unsolicited notices: {"ready": {...}}, {"error": "..."}, {"restart": folder}, {"job": state}.
+Requests run through app/bridge.py's Bridge (lanes, limits and direct Handler dispatch): this process and the window
+are one program, split so the engine can stay in Python. It leaves when its standard input closes.
 """
-import base64
-import codecs
 import json
 import os
+import struct
 import sys
 import threading
 from pathlib import Path
@@ -33,7 +29,12 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 if (HERE.parent / 'lib').is_dir():   # the installed package: its lib/ before the system (engine/paths.py INSTALLED)
     sys.path.insert(2, str(HERE.parent / 'lib'))
 
-OUT = sys.stdout
+FRAME_MAGIC = 0x01
+_FRAME_HDR = struct.Struct('>BII')
+MAX_HEADER = 1024 * 1024
+MAX_PAYLOAD = 65 * 1024 * 1024
+
+OUT = sys.stdout.buffer
 sys.stdout = sys.stderr          # anything the engine prints goes to the log, never into the protocol
 _out_lock = threading.Lock()
 _open = threading.Condition()
@@ -41,43 +42,90 @@ _running = 0     # requests still being answered. Under _open.
 _active = {}     # rid -> bridge.Exchange for in-flight requests (cancel support). Under _open.
 
 
-def send(obj):
-    line = json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n'
+def encode_frame(obj, payload=b''):
+    header = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    return _FRAME_HDR.pack(FRAME_MAGIC, len(header), len(payload)), header, payload
+
+
+def write_frame(stream, obj, payload=b''):
+    prefix, header, payload = encode_frame(obj, payload)
+    stream.write(prefix)
+    stream.write(header)
+    if payload:
+        stream.write(payload)
+    stream.flush()
+
+
+def _read_exact(stream, n):
+    if n == 0:
+        return b''
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
+def read_frame(stream):
+    """Reads one length-prefixed binary frame from `stream`.
+    Returns (header_bytes, payload_bytes), or None on EOF. Stray non-frame lines return (b'', b'')."""
+    magic = stream.read(1)
+    if not magic:
+        return None
+    if magic[0] != FRAME_MAGIC:
+        stream.readline()
+        return b'', b''
+    meta = _read_exact(stream, 8)
+    if meta is None:
+        return None
+    hlen, plen = struct.unpack('>II', meta)
+    if hlen > MAX_HEADER or plen > MAX_PAYLOAD:
+        # Drain up to limit? Out-of-range lengths mean stream corruption; abort reading cleanly.
+        return None
+    header = _read_exact(stream, hlen)
+    if header is None:
+        return None
+    payload = _read_exact(stream, plen)
+    if payload is None:
+        return None
+    return header, payload
+
+
+def send(obj, payload=b''):
+    prefix, header, payload = encode_frame(obj, payload)
     with _out_lock:
-        OUT.write(line)
+        OUT.write(prefix)
+        OUT.write(header)
+        if payload:
+            OUT.write(payload)
         OUT.flush()
 
 
 class PipeSink:
-    """A bridge Sink that forwards an answer to the window as it is written."""
+    """A bridge Sink that forwards an answer to the window as raw binary frames."""
 
     def __init__(self, rid):
         global _running
         self.rid = rid
-        self.text = None     # for JSON / SSE answers: decoder keeping a character cut between two chunks whole
         self.done = False
         with _open:
             _running += 1
 
     def head(self, status, reason, headers):
         ctype = next((v for k, v in headers if k.lower() == 'content-type'), '')
-        if ctype.split(';')[0].strip() in ('application/json', 'text/event-stream'):
-            self.text = codecs.getincrementaldecoder('utf-8')('replace')
         send({'id': self.rid, 'head': status, 'type': ctype})
 
     def data(self, chunk):
-        if self.text:
-            chunk = self.text.decode(chunk)
-            if chunk:
-                send({'id': self.rid, 'chunk': chunk})
-        elif chunk:
-            send({'id': self.rid, 'b64': base64.b64encode(chunk).decode('ascii')})
+        if chunk:
+            send({'id': self.rid, 'data': True}, chunk)
 
     def finish(self, ok):
         global _running
         try:
-            if self.text and (rest := self.text.decode(b'', final=True)):     # a last character cut short
-                send({'id': self.rid, 'chunk': rest})
             send({'id': self.rid, 'end': bool(ok)})
         finally:     # also when the window has gone and the pipe is closed: the request is over, and main() is waiting to leave
             with _open:
@@ -87,12 +135,14 @@ class PipeSink:
                 _open.notify_all()
 
 
-def answer(bridge, line):
-    """One line from the window: a request handed to the bridge, or {"cancel": id} to stop an active request.
-    A line that is not one (not JSON, not an object, no id that can be answered) is passed over."""
+def answer(bridge, header_bytes, payload=b''):
+    """One frame from the window: a request handed to the bridge, or {"cancel": id} to stop an active request.
+    A frame that is not valid (not JSON, not an object, no id that can be answered) is passed over."""
+    if not header_bytes:
+        return
     try:
-        req = json.loads(line)
-    except ValueError:      # UnicodeDecodeError too: the line's bytes are not UTF-8
+        req = json.loads(header_bytes)
+    except ValueError:      # UnicodeDecodeError too: the header's bytes are not UTF-8
         return
     if not isinstance(req, dict):
         return
@@ -107,9 +157,16 @@ def answer(bridge, line):
     rid = req.get('id')
     if not isinstance(rid, (int, str)) or isinstance(rid, bool):
         return
-    body = req.get('body')
+    method = req.get('method', 'GET')
+    path = req.get('path', '/')
+    if payload:
+        body = payload
+    elif 'body' in req and req['body'] is not None:
+        body = json.dumps(req['body']).encode('utf-8')
+    else:
+        body = b'' if method == 'POST' else None
     sink = PipeSink(rid)
-    ex = bridge.start(req.get('method', 'GET'), req.get('path', '/'), json.dumps(body).encode() if body is not None else None, sink)
+    ex = bridge.start(method, path, body, sink)
     if ex is not None:
         with _open:
             if not sink.done:
@@ -141,7 +198,7 @@ def open_library(setup_api, settings_dir, note):
 
 def failed_start(note, e):
     """What the window says when the library does not open: with what setup did at this start (a switch undone), which
-    would otherwise never be told, since the notice rides on the ready line that is then never sent."""
+    would otherwise never be told, since the notice rides on the ready frame that is then never sent."""
     said = f'The engine could not open the library ({type(e).__name__}: {str(e)[:300]}).'
     return f'{note["error"]} {said}' if note and note.get('error') else said
 
@@ -206,8 +263,11 @@ def main():
         if note and note.get('error'):
             ready['notice'] = note['error']     # a switch that failed or was undone at this start, in a sentence
         send({'ready': ready})
-    for line in sys.stdin.buffer:
-        answer(bridge, line)
+    stdin = sys.stdin.buffer
+    while (frame := read_frame(stdin)) is not None:
+        header, payload = frame
+        if header:
+            answer(bridge, header, payload)
     with _open:   # the window has gone: finish what it asked for, then leave
         _open.wait_for(lambda: not _running, timeout=30)
     return 0

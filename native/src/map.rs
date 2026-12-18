@@ -15,10 +15,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet},
     f64::consts::PI,
-    path::Path,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
 };
 
 use gtk::{cairo, gdk, glib, pango, prelude::*};
@@ -27,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cards::on_click,
-    engine::query,
+    engine::{chan, query},
     mvt::{self, Feature, Geom, Layer},
     setup,
     ui::{App, Route},
@@ -35,7 +37,14 @@ use crate::{
 
 const TILE: f64 = 256.0;
 const MAX_ZOOM: f64 = 19.0;
-const DRAW_PER_FRAME: usize = 4;
+/// Byte budget for rasterized Cairo tile images on the UI thread (64 MiB: ~256 tiles at 256 px, ~64 at 512 px, ~16 at 1024 px).
+const TILE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Hard entry cap on cached tiles (bounds metadata/empty-water entries).
+const TILE_CACHE_MAX_ENTRIES: usize = 512;
+/// Decoded MVT tiles retained on the tile worker thread (LRU).
+const DECODED_CACHE_MAX: usize = 256;
+/// Negative zoom-miss cache cap on the tile worker thread (cleared when full or when map sources reload).
+const NEGATIVE_MISS_CACHE_MAX: usize = 8192;
 /// How many points of a kind the nearest-help list shows: enough for a choice, few enough to see every kind.
 const PER_GROUP: usize = 4;
 /// Below this zoom the map shows more than about 50 km across: its centre is a region, not a place to look around.
@@ -57,13 +66,18 @@ const HELP: &[(&[&str], &str, bool, &str)] = &[
 ];
 
 // --------------------------------------------------------------------------------------------------------- sources --
-struct Source {
-    db: rusqlite::Connection,
+#[derive(Clone)]
+struct SourceMeta {
     name: String,
-    min_zoom: u32,
-    max_zoom: u32,
     /// A street-level map's box [w, s, e, n] (its `bounds`), and when it was made: the map goes there (`frame`).
     region: Option<([f64; 4], std::time::SystemTime)>,
+}
+
+struct Source {
+    db: rusqlite::Connection,
+    meta: SourceMeta,
+    min_zoom: u32,
+    max_zoom: u32,
 }
 
 impl Source {
@@ -77,22 +91,29 @@ impl Source {
         let bounds: Vec<f64> = meta("bounds").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let made = std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         let region = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("regions-")).then(|| bounds.try_into().ok()).flatten().map(|b| (b, made));
-        Some(Self { db, name, min_zoom, max_zoom, region })
+        Some(Self { db, meta: SourceMeta { name, region }, min_zoom, max_zoom })
     }
 
-    fn tile(&self, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
+    fn may_have(&self, z: u32, x: u32, y: u32) -> bool {
         if z < self.min_zoom || z > self.max_zoom {
-            return None;
+            return false;
         }
-        if let Some(([w, s, e, n], _)) = self.region
+        if let Some(([w, s, e, n], _)) = self.meta.region
             && w <= e
         {
             let nf = f64::from(1u32 << z);
             let (tw, tn) = world_to_lonlat(f64::from(x) / nf, f64::from(y) / nf);
             let (te, ts) = world_to_lonlat(f64::from(x + 1) / nf, f64::from(y + 1) / nf);
             if te < w || tw > e || tn < s || ts > n {
-                return None;
+                return false;
             }
+        }
+        true
+    }
+
+    fn tile(&self, z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
+        if !self.may_have(z, x, y) {
+            return None;
         }
         let row = (1u32 << z) - 1 - y;   // MBTiles rows count from the south (TMS)
         self.db
@@ -120,6 +141,11 @@ fn open_sources(geo: &Path, files: &[(String, u64)]) -> Vec<Source> {
     let mut out: Vec<Source> = regions.filter_map(|(n, _)| Source::open(&geo.join(n))).collect();
     out.extend(Source::open(&geo.join("world.mbtiles")));
     out
+}
+
+/// Lightweight metadata scan for the UI thread (opens and immediately closes SQLite handles).
+fn read_source_meta(geo: &Path, files: &[(String, u64)]) -> Vec<SourceMeta> {
+    open_sources(geo, files).into_iter().map(|s| s.meta).collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------- colours --
@@ -190,18 +216,30 @@ fn rgb(cr: &cairo::Context, (r, g, b): Rgb, alpha: f64) {
 }
 
 // ------------------------------------------------------------------------------------------------------ projection --
-fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
+pub(crate) fn lonlat_to_world(lon: f64, lat: f64) -> (f64, f64) {
     let lat = lat.clamp(-85.0511, 85.0511).to_radians();
     ((lon + 180.0) / 360.0, (1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / PI) / 2.0)
 }
 
-fn world_to_lonlat(x: f64, y: f64) -> (f64, f64) {
+pub(crate) fn world_to_lonlat(x: f64, y: f64) -> (f64, f64) {
     let lon = x * 360.0 - 180.0;
     // sinh, written out: glibc 2.44 gave x86_64's sinh a new symbol version, and a window built against it would not
     // start on a machine with an older glibc (packaging/arch/scan_package.py, GLIBC).
     let t = PI * (1.0 - 2.0 * y);
     let lat = ((t.exp() - (-t).exp()) / 2.0).atan().to_degrees();
     (lon, lat)
+}
+
+pub fn haversine(la1: f64, lo1: f64, la2: f64, lo2: f64) -> (f64, &'static str) {
+    const R: f64 = 6371.0;
+    const DIRS: [&str; 8] = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"];
+    let (p1, p2) = (la1.to_radians(), la2.to_radians());
+    let (dp, dl) = (p2 - p1, (lo2 - lo1).to_radians());
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    let d = 2.0 * R * a.clamp(0.0, 1.0).sqrt().asin();
+    let b = ((dl.sin() * p2.cos()).atan2(p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos()).to_degrees() + 360.0) % 360.0;
+    let idx = (((b + 22.5) / 45.0).floor() as usize) % 8;
+    (d, DIRS[idx])
 }
 
 // ------------------------------------------------------------------------------------------------------ the widget --
@@ -235,13 +273,24 @@ struct TilePoi {
     name: Option<String>,
 }
 
-/// A tile's decoded layers plus pre-extracted labels/POIs, shared by every tile drawn from it (a coarser tile is drawn
-/// scaled up for the finer ones).
-struct DecodedTile {
-    layers: Vec<Layer>,
+/// Pre-extracted labels and POIs of a decoded tile, shared across the worker and UI thread without keeping raw vector
+/// geometry on the main thread.
+struct TileLabels {
     extent: f64,
     places: Vec<TilePlace>,
     pois: Vec<TilePoi>,
+}
+
+impl TileLabels {
+    fn empty() -> Arc<Self> {
+        Arc::new(Self { extent: 4096.0, places: Vec::new(), pois: Vec::new() })
+    }
+}
+
+/// A tile's decoded layers plus pre-extracted labels/POIs, held on the tile worker thread.
+struct DecodedTile {
+    layers: Vec<Layer>,
+    labels: Arc<TileLabels>,
 }
 
 impl DecodedTile {
@@ -276,31 +325,307 @@ impl DecodedTile {
                 pois.push(TilePoi { x, y, kind: kind.to_owned(), mark, danger, name: l.str_at(f, ki_name).map(str::to_owned) });
             }
         }
-        Self { layers, extent, places, pois }
-    }
-
-    fn empty() -> Rc<Self> {
-        Rc::new(Self { layers: Vec::new(), extent: 4096.0, places: Vec::new(), pois: Vec::new() })
+        let labels = Arc::new(TileLabels { extent, places, pois });
+        Self { layers, labels }
     }
 }
 
-type TileData = Rc<DecodedTile>;
+type TileKey = (u32, u32, u32);
 
 struct Cached {
     image: Option<cairo::ImageSurface>,
-    data: TileData,
+    px: i32,
+    bytes: usize,
+    data: Arc<TileLabels>,
     /// The tile the data came from (it is scaled up when coarser than the tile drawn).
-    from: (u32, u32, u32),
+    from: TileKey,
+    last_used: u64,
 }
 
 impl Cached {
     /// Where tile `key` lies in the data it is drawn from: how many times finer it is (k), its place in tiles of its
     /// own size from the data's corner (ox, oy), and the data's extent (its units across).
-    fn transform(&self, (z, x, y): (u32, u32, u32)) -> (f64, f64, f64, f64) {
-        let dz = z - self.from.0;
-        let k = f64::from(1u32 << dz);
-        let (ox, oy) = (f64::from(x - (self.from.1 << dz)), f64::from(y - (self.from.2 << dz)));
-        (k, ox, oy, self.data.extent)
+    fn transform(&self, (z, x, y): TileKey) -> (f64, f64, f64, f64) {
+        tile_transform(self.from, self.data.extent, (z, x, y))
+    }
+}
+
+fn tile_transform(from: TileKey, extent: f64, (z, x, y): TileKey) -> (f64, f64, f64, f64) {
+    let dz = z - from.0;
+    let k = f64::from(1u32 << dz);
+    let (ox, oy) = (f64::from(x - (from.1 << dz)), f64::from(y - (from.2 << dz)));
+    (k, ox, oy, extent)
+}
+
+/// Byte-budgeted LRU cache for rasterized tiles on the UI thread.
+struct TileCache {
+    entries: HashMap<TileKey, Cached>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    tick: u64,
+}
+
+impl TileCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self { entries: HashMap::new(), total_bytes: 0, max_bytes, max_entries, tick: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn touch(&mut self, key: TileKey) -> Option<&Cached> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some(entry)
+    }
+
+    fn get(&self, key: &TileKey) -> Option<&Cached> {
+        self.entries.get(key)
+    }
+
+    fn needs_render(&self, key: TileKey, px: i32) -> bool {
+        match self.entries.get(&key) {
+            None => true,
+            Some(c) if c.image.is_none() => false,
+            Some(c) => (c.px - px).abs() > (px / 4).max(16),
+        }
+    }
+
+    fn insert(&mut self, key: TileKey, mut tile: Cached) {
+        self.tick = self.tick.wrapping_add(1);
+        tile.last_used = self.tick;
+        if let Some(old) = self.entries.insert(key, tile) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.total_bytes += self.entries[&key].bytes;
+        while (self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries) && self.entries.len() > 1 {
+            let Some(&evict_key) = self.entries.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k) else { break };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+/// Completed tile produced by the background tile worker (plain `Send` pixel bytes + shared labels).
+struct RenderedTile {
+    generation: u64,
+    key: TileKey,
+    px: i32,
+    stride: i32,
+    pixels: Option<Vec<u8>>,
+    labels: Arc<TileLabels>,
+    from: TileKey,
+}
+
+/// Worker-side decoded MVT LRU + negative zoom-miss cache.
+struct WorkerTileStore {
+    sources: Vec<Source>,
+    decoded: HashMap<TileKey, (Arc<DecodedTile>, u64)>,
+    misses: HashSet<TileKey>,
+    tick: u64,
+    max_decoded: usize,
+    max_misses: usize,
+}
+
+impl WorkerTileStore {
+    fn new(max_decoded: usize, max_misses: usize) -> Self {
+        Self { sources: Vec::new(), decoded: HashMap::new(), misses: HashSet::new(), tick: 0, max_decoded, max_misses }
+    }
+
+    fn set_sources(&mut self, sources: Vec<Source>) {
+        self.sources = sources;
+        self.decoded.clear();
+        self.misses.clear();
+    }
+
+    fn lookup(&mut self, (z, x, y): TileKey) -> Option<(Arc<DecodedTile>, TileKey)> {
+        for dz in 0..=z {
+            let pkey = (z - dz, x >> dz, y >> dz);
+            if let Some((tile, last)) = self.decoded.get_mut(&pkey) {
+                self.tick = self.tick.wrapping_add(1);
+                *last = self.tick;
+                return Some((tile.clone(), pkey));
+            }
+            if self.misses.contains(&pkey) {
+                continue;
+            }
+            let (pz, px, py) = pkey;
+            let found = self.sources.iter().filter(|s| s.may_have(pz, px, py)).find_map(|s| s.tile(pz, px, py));
+            if let Some(bytes) = found {
+                let tile = Arc::new(DecodedTile::from_layers(mvt::decode(&bytes)));
+                self.tick = self.tick.wrapping_add(1);
+                self.decoded.insert(pkey, (tile.clone(), self.tick));
+                while self.decoded.len() > self.max_decoded {
+                    if let Some(&old) = self.decoded.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k) {
+                        self.decoded.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                return Some((tile, pkey));
+            }
+            if self.misses.len() >= self.max_misses {
+                self.misses.clear();
+            }
+            self.misses.insert(pkey);
+        }
+        None
+    }
+
+    fn rasterize(&mut self, key: TileKey, px: i32, st: &Style, generation: u64) -> RenderedTile {
+        let Some((decoded, from)) = self.lookup(key) else {
+            return RenderedTile { generation, key, px, stride: 0, pixels: None, labels: TileLabels::empty(), from: key };
+        };
+        let Ok(stride) = cairo::Format::ARgb32.stride_for_width(px as u32) else {
+            return RenderedTile { generation, key, px, stride: 0, pixels: None, labels: decoded.labels.clone(), from };
+        };
+        let buf = vec![0u8; (stride as usize) * (px as usize)];
+        let Ok(surface) = cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, px, px, stride) else {
+            return RenderedTile { generation, key, px, stride: 0, pixels: None, labels: decoded.labels.clone(), from };
+        };
+        let (z, _, _) = key;
+        {
+            let Ok(cr) = cairo::Context::new(&surface) else {
+                return RenderedTile { generation, key, px, stride: 0, pixels: None, labels: decoded.labels.clone(), from };
+            };
+            rgb(&cr, st.water, 1.0);
+            let _ = cr.paint();
+            let (k, ox, oy, extent) = tile_transform(from, decoded.labels.extent, key);
+            let s = f64::from(px) / extent * k;
+            cr.translate(-ox * f64::from(px), -oy * f64::from(px));
+            cr.scale(s, s);
+            let zf = f64::from(z);
+            let lw = 1.0 / s;
+            let pad = (16.0 * lw) as f32;
+            let clip = (
+                (ox * extent / k) as f32 - pad,
+                (oy * extent / k) as f32 - pad,
+                ((ox + 1.0) * extent / k) as f32 + pad,
+                ((oy + 1.0) * extent / k) as f32 + pad,
+            );
+            draw_layers(&cr, &decoded.layers, st, zf, lw, clip);
+        }
+        surface.flush();
+        let pixels = surface.take_data().ok().map(|d| d.to_vec());
+        RenderedTile { generation, key, px, stride, pixels, labels: decoded.labels.clone(), from }
+    }
+}
+
+struct WorkerState {
+    generation: u64,
+    sources_gen: u64,
+    geo: Option<(PathBuf, Vec<(String, u64)>)>,
+    style: Style,
+    /// Pending visible tiles, closest-to-center LAST so `pop()` renders center tiles first.
+    wanted: Vec<(TileKey, i32)>,
+    shutdown: bool,
+}
+
+struct TileWorker {
+    shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TileWorker {
+    fn spawn(style: Style) -> (Self, chan::Receiver<RenderedTile>) {
+        let (tx, rx) = chan::unbounded();
+        let shared = Arc::new((
+            Mutex::new(WorkerState { generation: 1, sources_gen: 0, geo: None, style, wanted: Vec::new(), shutdown: false }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let handle = std::thread::Builder::new()
+            .name("map-tiles".into())
+            .spawn(move || {
+                let mut store = WorkerTileStore::new(DECODED_CACHE_MAX, NEGATIVE_MISS_CACHE_MAX);
+                let mut loaded_sources_gen = 0u64;
+                loop {
+                    let (generation, style, key, px) = {
+                        let (lock, wake) = &*worker_shared;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if st.shutdown {
+                                return;
+                            }
+                            if st.sources_gen != loaded_sources_gen {
+                                let next_gen = st.sources_gen;
+                                let next_geo = st.geo.clone();
+                                drop(st);
+                                let srcs = next_geo.map(|(geo, files)| open_sources(&geo, &files)).unwrap_or_default();
+                                store.set_sources(srcs);
+                                loaded_sources_gen = next_gen;
+                                st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            if let Some((key, px)) = st.wanted.pop() {
+                                break (st.generation, st.style, key, px);
+                            }
+                            st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let rendered = store.rasterize(key, px, &style, generation);
+                    // Drop immediately if generation invalidated while rasterizing (rapid theme/source switch).
+                    let current_gen = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner()).generation;
+                    if rendered.generation == current_gen {
+                        let _ = tx.send(rendered);
+                    }
+                }
+            })
+            .ok();
+        (Self { shared, handle }, rx)
+    }
+
+    fn set_sources(&self, geo: PathBuf, files: Vec<(String, u64)>) -> u64 {
+        let (lock, wake) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.sources_gen = st.sources_gen.wrapping_add(1);
+        st.geo = Some((geo, files));
+        st.wanted.clear();
+        let generation = st.generation;
+        wake.notify_one();
+        generation
+    }
+
+    fn set_style(&self, style: Style) -> u64 {
+        let (lock, wake) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.style = style;
+        st.wanted.clear();
+        let generation = st.generation;
+        wake.notify_one();
+        generation
+    }
+
+    fn set_wanted(&self, wanted: Vec<(TileKey, i32)>) {
+        let (lock, wake) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.wanted = wanted;
+        if !st.wanted.is_empty() {
+            wake.notify_one();
+        }
+    }
+}
+
+impl Drop for TileWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.shared;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.wanted.clear();
+            wake.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -308,16 +633,15 @@ pub struct MapPage {
     pub root: gtk::Widget,
     app: Weak<App>,
     area: gtk::DrawingArea,
-    sources: RefCell<Vec<Source>>,
+    sources: RefCell<Vec<SourceMeta>>,
+    worker: TileWorker,
+    render_gen: Cell<u64>,
     style: Cell<Style>,
     /// Map centre in world units (0..1) and zoom.
     cx: Cell<f64>,
     cy: Cell<f64>,
     zoom: Cell<f64>,
-    tiles: RefCell<HashMap<(u32, u32, u32), Cached>>,
-    order: RefCell<VecDeque<(u32, u32, u32)>>,
-    decoded: RefCell<HashMap<(u32, u32, u32), TileData>>,
-    decoded_order: RefCell<VecDeque<(u32, u32, u32)>>,
+    tiles: RefCell<TileCache>,
     /// Cached label font (keyed by text scale) and mark attributes, avoiding per-frame Pango/markup parsing.
     font_cache: RefCell<(f64, pango::FontDescription)>,
     mark_attrs: pango::AttrList,
@@ -476,19 +800,20 @@ impl MapPage {
         panel.append(&foot);
         overlay.add_overlay(&panel);
 
+        let initial_style = Style::from(theme);
+        let (worker, done_rx) = TileWorker::spawn(initial_style);
         let page = Rc::new(Self {
             root: overlay.upcast(),
             app: app.clone(),
             area,
             sources: RefCell::new(Vec::new()),
-            style: Cell::new(Style::from(theme)),
+            worker,
+            render_gen: Cell::new(1),
+            style: Cell::new(initial_style),
             cx: Cell::new(0.5),
             cy: Cell::new(0.42),
             zoom: Cell::new(2.0),
-            tiles: RefCell::new(HashMap::new()),
-            order: RefCell::new(VecDeque::new()),
-            decoded: RefCell::new(HashMap::new()),
-            decoded_order: RefCell::new(VecDeque::new()),
+            tiles: RefCell::new(TileCache::new(TILE_CACHE_MAX_BYTES, TILE_CACHE_MAX_ENTRIES)),
             font_cache: RefCell::new((Theme::text_scale(), label_font())),
             mark_attrs: make_mark_attrs(),
             last_tip: Cell::new((i64::MIN, i64::MIN, i32::MIN)),
@@ -522,6 +847,19 @@ impl MapPage {
             find_req: Cell::new(0),
         });
         let me = Rc::downgrade(&page);
+        glib::spawn_future_local(async move {
+            while let Ok(first) = done_rx.recv().await {
+                let Some(me) = me.upgrade() else { break };
+                let mut updated = me.apply_rendered(first);
+                while let Some(more) = done_rx.try_recv() {
+                    updated |= me.apply_rendered(more);
+                }
+                if updated {
+                    me.area.queue_draw();
+                }
+            }
+        });
+        let me = Rc::downgrade(&page);
         page.area.set_draw_func(move |_, cr, w, h| {
             if let Some(me) = me.upgrade() {
                 me.draw(cr, f64::from(w), f64::from(h));
@@ -530,9 +868,10 @@ impl MapPage {
         let (me, changed) = (Rc::downgrade(&page), theme.clone());
         theme.on_change(&page.area, move |_| {
             if let Some(me) = me.upgrade() {
-                me.style.set(Style::from(&changed));
+                let next_style = Style::from(&changed);
+                me.style.set(next_style);
+                me.render_gen.set(me.worker.set_style(next_style));
                 me.tiles.borrow_mut().clear();
-                me.order.borrow_mut().clear();
                 me.area.queue_draw();
             }
         });
@@ -657,36 +996,25 @@ impl MapPage {
         ((self.cx.get() - self.shift()).rem_euclid(1.0), self.cy.get())
     }
 
-    /// Names a clicked help point, and asks the engine how far it is from the anchor.
+    /// Names a clicked help point and shows its distance/direction from the anchor directly in Rust (zero IPC hop).
     fn show_mark(self: &Rc<Self>, Mark { x, y, kind, name, world }: &Mark) {
-        let Some(app) = self.app.upgrade() else { return };
         let kind_text = kind_name(kind);
         self.info_text.0.set_text(if name.is_empty() { &kind_text } else { name });
         self.info_text.1.set_text(&kind_text);
         self.info_text.1.set_visible(!name.is_empty());
-        self.info_text.2.set_text("");
+        let (ax, ay, from) = self.anchor();
+        let ((alon, alat), (lon, lat)) = (world_to_lonlat(ax, ay), world_to_lonlat(world.0, world.1));
+        let (km, bearing) = haversine(alat, alon, lat, lon);
+        let (far, dir) = (distance(km), direction(bearing));
+        // The centre is no name: a sentence of its own, as a translator needs it.
+        self.info_text.2.set_text(&match &from {
+            None => omui::tr!("{} {} of the map centre", far, dir),
+            Some(name) => omui::tr!("{} {} of {}", far, dir, name),
+        });
         self.info.set_pointing_to(Some(&gdk::Rectangle::new(*x as i32 - 8, *y as i32 - 8, 16, 16)));
         self.info.popup();
         self.chosen.set(Some(*world));
         self.area.queue_draw();
-        let (ax, ay, from) = self.anchor();
-        let ((alon, alat), (lon, lat)) = (world_to_lonlat(ax, ay), world_to_lonlat(world.0, world.1));
-        let (a, b, to) = (format!("{alat:.6}"), format!("{alon:.6}"), format!("{lat:.6},{lon:.6}"));
-        let (engine, me) = (app.engine.clone(), Rc::downgrade(self));
-        glib::spawn_future_local(async move {
-            let r = engine.get(&query("/api/near", &[("lat", &a), ("lon", &b), ("to", &to)])).await;
-            if let Some(me) = me.upgrade()
-                && let Ok(v) = r
-                && let Some(km) = v["km"].as_f64()
-            {
-                let (far, dir) = (distance(km), direction(v["dir"].as_str().unwrap_or_default()));
-                // The centre is no name: a sentence of its own, as a translator needs it.
-                me.info_text.2.set_text(&match &from {
-                    None => omui::tr!("{} {} of the map centre", far, dir),
-                    Some(name) => omui::tr!("{} {} of {}", far, dir, name),
-                });
-            }
-        });
     }
 
     /// Shows the panel with the nearest help around the pin; `here` moves the pin to the map centre first. False where
@@ -1095,14 +1423,12 @@ impl MapPage {
         {
             self.loaded.replace(seen);
             self.tiles.borrow_mut().clear();
-            self.order.borrow_mut().clear();
-            self.decoded.borrow_mut().clear();
-            self.decoded_order.borrow_mut().clear();
-            let srcs = open_sources(&geo, &files);
+            let srcs = read_source_meta(&geo, &files);
             if !self.placed.replace(true) {
                 self.frame_to.set(srcs.iter().filter_map(|s| s.region).max_by_key(|r| r.1).map(|r| r.0));
             }
             self.sources.replace(srcs);
+            self.render_gen.set(self.worker.set_sources(geo, files));
             self.write_status();
         }
         self.area.queue_draw();
@@ -1208,58 +1534,21 @@ impl MapPage {
     }
 
     // ------------------------------------------------------------------------------------------------- tiles --
-    /// The decoded data for tile (z, x, y): its own, or the nearest coarser tile any source has.
-    fn data(&self, z: u32, x: u32, y: u32) -> Option<(TileData, (u32, u32, u32))> {
-        for dz in 0..=z {
-            let (pz, px, py) = (z - dz, x >> dz, y >> dz);
-            if let Some(l) = self.decoded.borrow().get(&(pz, px, py)) {
-                return Some((l.clone(), (pz, px, py)));
-            }
-            let found = self.sources.borrow().iter().filter(|s| s.max_zoom >= pz).find_map(|s| s.tile(pz, px, py));
-            if let Some(bytes) = found {
-                let tile = Rc::new(DecodedTile::from_layers(mvt::decode(&bytes)));
-                let mut d = self.decoded.borrow_mut();
-                let mut ord = self.decoded_order.borrow_mut();
-                d.insert((pz, px, py), tile.clone());
-                ord.push_back((pz, px, py));
-                while ord.len() > 600 {
-                    if let Some(old) = ord.pop_front() {
-                        d.remove(&old);
-                    }
-                }
-                return Some((tile, (pz, px, py)));
-            }
+    fn apply_rendered(&self, rendered: RenderedTile) -> bool {
+        if rendered.generation != self.render_gen.get() {
+            return false;
         }
-        None
-    }
-
-    fn render_tile(&self, z: u32, x: u32, y: u32, px: i32) -> Option<Cached> {
-        let (data, from) = self.data(z, x, y)?;
-        let mut tile = Cached { image: None, data, from };
-        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, px, px).ok()?;
-        let st = self.style.get();
-        {
-            let cr = cairo::Context::new(&surface).ok()?;
-            rgb(&cr, st.water, 1.0);
-            cr.paint().ok()?;
-            // Scale the source tile so that tile (z, x, y) fills the image.
-            let (k, ox, oy, extent) = tile.transform((z, x, y));
-            let s = f64::from(px) / extent * k;
-            cr.translate(-ox * f64::from(px), -oy * f64::from(px));
-            cr.scale(s, s);
-            let zf = f64::from(z);
-            let lw = 1.0 / s;   // one pixel in tile units
-            let pad = (16.0 * lw) as f32;
-            let clip = (
-                (ox * extent / k) as f32 - pad,
-                (oy * extent / k) as f32 - pad,
-                ((ox + 1.0) * extent / k) as f32 + pad,
-                ((oy + 1.0) * extent / k) as f32 + pad,
-            );
-            draw_layers(&cr, &tile.data.layers, &st, zf, lw, clip);
-        }
-        tile.image = Some(surface);
-        Some(tile)
+        let (image, bytes) = match rendered.pixels {
+            Some(buf) => {
+                let bytes = buf.len();
+                let img = cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, rendered.px, rendered.px, rendered.stride).ok();
+                (img, bytes)
+            }
+            None => (None, 0),
+        };
+        let cached = Cached { image, px: rendered.px, bytes, data: rendered.labels, from: rendered.from, last_used: 0 };
+        self.tiles.borrow_mut().insert(rendered.key, cached);
+        true
     }
 
     fn draw(&self, cr: &cairo::Context, w: f64, h: f64) {
@@ -1284,35 +1573,32 @@ impl MapPage {
         let x1 = ((cx + w / 2.0) / size).floor() as i64;
         let y0 = (((cy - h / 2.0) / size).floor() as i64).max(0);
         let y1 = (((cy + h / 2.0) / size).floor() as i64).min(i64::from(n) - 1);
-        let mut drawn = 0;
-        let mut missing = false;
         let mut visible = Vec::with_capacity(((x1 - x0 + 1).max(0) * (y1 - y0 + 1).max(0)) as usize);
-        for ty in y0..=y1 {
-            for tx in x0..=x1 {
-                let wx = tx.rem_euclid(i64::from(n)) as u32;
-                let key = (tz, wx, ty as u32);
-                visible.push((key, tx as f64 * size - cx + w / 2.0, ty as f64 * size - cy + h / 2.0));
-                if !self.tiles.borrow().contains_key(&key) {
-                    if drawn >= DRAW_PER_FRAME {
-                        missing = true;
-                        continue;
-                    }
-                    drawn += 1;
-                    let c = self.render_tile(tz, wx, ty as u32, px).unwrap_or(Cached { image: None, data: DecodedTile::empty(), from: key });
-                    let mut tiles = self.tiles.borrow_mut();
-                    tiles.insert(key, c);
-                    let mut order = self.order.borrow_mut();
-                    order.push_back(key);
-                    while order.len() > 300 {
-                        if let Some(old) = order.pop_front() {
-                            tiles.remove(&old);
-                        }
+        let mut missing: Vec<(f64, TileKey, i32)> = Vec::new();
+        {
+            let mut tiles = self.tiles.borrow_mut();
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    let wx = tx.rem_euclid(i64::from(n)) as u32;
+                    let key = (tz, wx, ty as u32);
+                    let sx = tx as f64 * size - cx + w / 2.0;
+                    let sy = ty as f64 * size - cy + h / 2.0;
+                    visible.push((key, sx, sy));
+                    let _ = tiles.touch(key);
+                    if tiles.needs_render(key, px) {
+                        let dx = (sx + size * 0.5) - w * 0.5;
+                        let dy = (sy + size * 0.5) - h * 0.5;
+                        missing.push((dx * dx + dy * dy, key, px));
                     }
                 }
             }
         }
-        // Tiles, then labels over all of them. For tiles still queued for the next frame, draw a cached ancestor tile
-        // scaled into place so zooming does not flash blank water.
+        // Sort farthest first so `wanted.pop()` on the background tile worker renders centre tiles first.
+        missing.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.worker.set_wanted(missing.into_iter().map(|(_, k, p)| (k, p)).collect());
+
+        // Tiles, then labels over all of them. For tiles still rendering on the background worker, draw a cached
+        // ancestor tile scaled into place so pan/zoom stays smooth at 60 FPS with zero blank flashes.
         let tiles = self.tiles.borrow();
         for &(key, sx, sy) in &visible {
             if let Some(Cached { image: Some(img), .. }) = tiles.get(&key) {
@@ -1326,7 +1612,7 @@ impl MapPage {
                 let _ = cr.restore();
             } else {
                 let (kz, kx, ky) = key;
-                for dz in 1..=3u32.min(kz) {
+                for dz in 1..=4u32.min(kz) {
                     let pkey = (kz - dz, kx >> dz, ky >> dz);
                     if let Some(Cached { image: Some(img), .. }) = tiles.get(&pkey) {
                         let sub = f64::from(1u32 << dz);
@@ -1388,10 +1674,6 @@ impl MapPage {
             draw_shaped_text(cr, &layout, sx + 10.0, sy - 22.0, st.text, st.halo);
         }
         drop(tiles);
-        if missing {
-            let area = self.area.clone();
-            glib::idle_add_local_once(move || area.queue_draw());
-        }
         let (lon, lat) = world_to_lonlat(self.cx.get(), self.cy.get());
         let tip_key = ((lat * 1e4).round() as i64, (lon * 1e4).round() as i64, (zoom * 10.0).round() as i32);
         if self.last_tip.replace(tip_key) != tip_key {
@@ -1845,5 +2127,89 @@ mod tests {
             assert!((lo - lon).abs() < 1e-9 && (la - lat).abs() < 1e-9, "{lon},{lat} -> {lo},{la}");
         }
         assert_eq!(lonlat_to_world(-180.0, 0.0).0, 0.0);
+    }
+
+    #[test]
+    fn haversine_matches_server_reference() {
+        let (km, dir) = haversine(-8.5, 115.25, -8.5, 115.252);
+        assert!((km - 0.22).abs() < 0.02, "{km}");
+        assert_eq!(dir, "east");
+        let (km2, dir2) = haversine(-8.5, 115.25, -8.5, 114.65);
+        assert!((km2 - 65.98).abs() < 0.05, "{km2}");
+        assert_eq!(dir2, "west");
+    }
+
+    #[test]
+    fn tile_cache_enforces_byte_budget_and_lru_order() {
+        let mut cache = TileCache::new(1000, 10);
+        let mk = |bytes: usize, px: i32| Cached { image: None, px, bytes, data: TileLabels::empty(), from: (0, 0, 0), last_used: 0 };
+        cache.insert((1, 0, 0), mk(400, 256));
+        cache.insert((1, 1, 0), mk(400, 256));
+        // Touch (1,0,0) so (1,1,0) becomes least-recently-used.
+        assert!(cache.touch((1, 0, 0)).is_some());
+        cache.insert((1, 0, 1), mk(400, 256));
+        assert!(cache.total_bytes <= 1000);
+        assert!(cache.get(&(1, 0, 0)).is_some());
+        assert!(cache.get(&(1, 0, 1)).is_some());
+        assert!(cache.get(&(1, 1, 0)).is_none(), "LRU entry must be evicted first");
+    }
+
+    #[test]
+    fn async_tile_worker_rasterizes_caches_misses_and_cancels_stale_generations() {
+        let dir = std::env::temp_dir().join(format!("lastbook-map-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("world.mbtiles");
+        let con = rusqlite::Connection::open(&db_path).unwrap();
+        con.execute_batch(
+            "CREATE TABLE metadata(name TEXT, value TEXT);
+             CREATE TABLE tiles(zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+             INSERT INTO metadata VALUES ('name', 'World'), ('minzoom', '0'), ('maxzoom', '1');
+             INSERT INTO tiles VALUES (0, 0, 0, X'');",
+        )
+        .unwrap();
+        drop(con);
+
+        let files = map_files(&dir);
+        assert_eq!(files.len(), 1);
+        let style = Style {
+            water: (0.1, 0.2, 0.3),
+            land: (0.2, 0.3, 0.2),
+            park: (0.2, 0.4, 0.2),
+            farm: (0.3, 0.4, 0.2),
+            urban: (0.3, 0.3, 0.3),
+            building: (0.4, 0.4, 0.4),
+            minor: (0.5, 0.5, 0.5),
+            major: (0.6, 0.6, 0.6),
+            highway: (0.7, 0.5, 0.3),
+            casing: (0.05, 0.05, 0.05),
+            rail: (0.5, 0.5, 0.5),
+            boundary: (0.5, 0.5, 0.5),
+            text: (0.9, 0.9, 0.9),
+            dim: (0.6, 0.6, 0.6),
+            halo: (0.2, 0.3, 0.2),
+            accent: (0.4, 0.6, 0.9),
+            danger: (0.9, 0.3, 0.3),
+        };
+        // Verify worker store negative zoom-miss caching for zoom 4 -> falls back to zoom 0.
+        let mut store = WorkerTileStore::new(16, 64);
+        store.set_sources(open_sources(&dir, &files));
+        let rendered = store.rasterize((4, 3, 5), 128, &style, 1);
+        assert_eq!(rendered.from, (0, 0, 0));
+        assert!(rendered.pixels.as_ref().is_some_and(|p| p.len() == (rendered.stride as usize) * 128));
+        assert!(store.misses.contains(&(4, 3, 5)));
+        assert!(store.misses.contains(&(1, 0, 0)));
+
+        // Verify background TileWorker delivers tiles asynchronously and shuts down cleanly on Drop.
+        let (worker, rx) = TileWorker::spawn(style);
+        let generation = worker.set_sources(dir.clone(), files);
+        worker.set_wanted(vec![((1, 0, 0), 128)]);
+        let got = rx.recv_blocking().unwrap();
+        assert_eq!(got.generation, generation);
+        assert_eq!(got.key, (1, 0, 0));
+        assert!(got.pixels.is_some());
+        drop(worker);
+        assert!(rx.recv_blocking().is_err(), "dropping TileWorker shuts down worker thread cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

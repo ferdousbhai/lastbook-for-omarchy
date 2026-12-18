@@ -250,6 +250,13 @@ impl Pdfium {
         Some((0..pages).map(|i| self.size_of(doc, i)).collect())
     }
 
+    fn draw_longer_side(&mut self, file: &Path, index: i32, longer_side: i32) -> Option<Drawn> {
+        let (pw, ph) = self.size(file, index)?;
+        let scale = f64::from(longer_side) / pw.max(ph);
+        let width = (pw * scale).round().max(1.0) as i32;
+        self.draw(file, index, width)
+    }
+
     fn draw(&mut self, file: &Path, index: i32, width: i32) -> Option<Drawn> {
         const MAX_DIM: i32 = 16384;
         const MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -322,6 +329,77 @@ impl Pdfium {
             Some(found)
         })
     }
+}
+
+/// Encodes 4-byte BGRX pixels (`Drawn`) to an 8-bit RGB PNG using GLib's zlib compressor (zero extra crates).
+fn encode_png_rgb(drawn: &Drawn) -> Option<Vec<u8>> {
+    use gio::prelude::InputStreamExtManual;
+    let w = u32::try_from(drawn.width).ok()?;
+    let h = u32::try_from(drawn.height).ok()?;
+    let row_bytes = (w as usize).checked_mul(3)?;
+    let mut raw = Vec::with_capacity((row_bytes + 1).checked_mul(h as usize)?);
+    for y in 0..h as usize {
+        raw.push(0); // PNG filter: None
+        let row = &drawn.data[y * drawn.stride..y * drawn.stride + (w as usize) * 4];
+        for px in row.as_chunks::<4>().0 {
+            raw.push(px[2]); // R
+            raw.push(px[1]); // G
+            raw.push(px[0]); // B
+        }
+    }
+    let mem = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(raw));
+    let comp = gio::ConverterInputStream::new(&mem, &gio::ZlibCompressor::new(gio::ZlibCompressorFormat::Zlib, 6));
+    let mut idat = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = comp.read(&mut buf, gio::Cancellable::NONE).ok()?;
+        if n == 0 {
+            break;
+        }
+        idat.extend_from_slice(&buf[..n]);
+    }
+    let mut out = Vec::with_capacity(64 + idat.len());
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(kind, data).to_be_bytes());
+    };
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &idat);
+    push_chunk(&mut out, b"IEND", &[]);
+    Some(out)
+}
+
+fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &b in kind.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+/// Whether `libpdfium.so` is available on disk for direct Rust PDF rendering.
+pub fn available() -> bool {
+    library().is_some()
+}
+
+/// Renders 1-based page `page_1based` of `file` to PNG bytes with `longer_side` pixels on the longer side.
+pub fn render_png(file: &Path, page_1based: i32, longer_side: i32) -> Option<Vec<u8>> {
+    if page_1based < 1 || !(160..=4096).contains(&longer_side) {
+        return None;
+    }
+    let drawn = with(|pdfium| pdfium.draw_longer_side(file, page_1based - 1, longer_side))?;
+    encode_png_rgb(&drawn)
 }
 
 /// The size of each page of the PDF at `file` in points, None for a page with no size to draw at; None if the file
@@ -633,5 +711,18 @@ mod tests {
         let (answer, rx) = crate::engine::chan::unbounded::<Option<Drawn>>();
         refuse(Job { file: PathBuf::from("a.pdf"), index: 0, width: 100, answer });
         assert!(matches!(rx.recv_blocking(), Ok(None)));   // the reader says the page could not be drawn
+    }
+
+    #[test]
+    fn render_png_produces_valid_png_with_expected_dimensions() {
+        let file = pdf("png", &[(LETTER, WATER)]);
+        let png = render_png(&file, 1, 792).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (612, 792));
+        assert!(render_png(&file, 2, 792).is_none());
+        std::fs::remove_file(&file).unwrap();
     }
 }

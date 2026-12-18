@@ -69,6 +69,8 @@ def _build_handler():
  class Handler(http.server.SimpleHTTPRequestHandler):
   # The system's MIME table can call .js text/plain: these types are told to the window as they are, whatever it says.
   extensions_map={**http.server.SimpleHTTPRequestHandler.extensions_map,'.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.svg':'image/svg+xml'}
+  @staticmethod
+  def _root_dir():return str(ROOT)
   def __init__(self,*args,**kwargs):super().__init__(*args,directory=str(ROOT),**kwargs)
   def log_message(self,*args):pass
   def file_ok(self,path,folders=False):

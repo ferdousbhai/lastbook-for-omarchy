@@ -81,7 +81,7 @@ Library packs are upstream's pre-built archives from `downloads.lastbook.org`. U
 
 ## Privacy and network use
 
-- **No open ports**: window (`native/`) and Python engine (`app/engine_pipe.py`) talk in JSON lines over stdin/stdout (`app/bridge.py`). Meaning search uses Recall's local Unix socket; nothing leaves the machine.
+- **No open ports**: window (`native/`) and Python engine (`app/engine_pipe.py`) talk in length-prefixed binary frames over stdin/stdout (`app/bridge.py`). Meaning search uses Recall's local Unix socket; nothing leaves the machine.
 - **Single outbound module**: only `engine/setup/download.py` opens connections, and only on explicit user action (start/resume download or *Check for newer libraries*). HTTPS on port 443 only, `ALLOWED_HOSTS` only (`downloads.lastbook.org`, `build-metadata.protomaps.dev`, `build.protomaps.com`, `download.geonames.org`), redirects restricted to `ALLOWED_HOSTS`, system proxies ignored.
 - **Pinned TLS roots**: trusts only the 6 Mozilla roots in `engine/setup/roots.pem`, never the system store. Verified before release by `python3 -I -B packaging/check_tls_roots.py`.
 - **Integrity and atomic switch**: packs verified against manifest SHA-256; zips checked for zip-slip, links, and size limits before extraction; unpacked beside the active library and swapped by single rename.

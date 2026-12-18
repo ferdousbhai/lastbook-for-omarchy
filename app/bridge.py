@@ -1,8 +1,9 @@
 """No-port transport between the app's window and the engine. Nothing in here opens a socket.
 
-A request from the window runs the engine's unchanged request Handler on a worker thread, over in-memory streams.
-engine_pipe.py (the native window's engine process) calls start(...), which feeds a Sink piece by piece. The Sink's write to the
-window's pipe blocks while the window is behind, and that is all that holds an answer back.
+A request from the window runs the engine's request Handler directly on a worker thread, over in-memory streams
+with no fake HTTP/1.1 serialization or parsing. engine_pipe.py (the native window's engine process) calls
+start(...), which feeds a Sink piece by piece. The Sink's write to the window's pipe blocks while the window is
+behind, and that is all that holds an answer back.
 
 What holds:
   - Lanes. The app's own small requests, page renders and large files each have their own workers, so a flood of one
@@ -45,6 +46,7 @@ PDF_NOTICE = b'This PDF could not be shown here.'
 BAD_TARGET = re.compile(r'[\x00-\x20\x7f]')
 TOO_LARGE = b'This file is too large to show here.'
 GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
 
 class Sink:
     """What the caller implements (engine_pipe.PipeSink). All three run on a worker thread, in order, for one request."""
@@ -89,21 +91,90 @@ class _Lane:
                     self.active -= 1
 
 
-class _Sock:
-    """All of a socket the Handler touches."""
+class _Headers:
+    """Minimal case-insensitive request header mapping without email/HTTP parsing overhead."""
+    __slots__ = ('_items', '_lower')
 
-    def __init__(self, raw, ex):
-        self.raw, self.ex = raw, ex
+    def __init__(self, items):
+        self._items = list(items)
+        self._lower = {k.lower(): v for k, v in self._items}
 
-    def makefile(self, mode, buffering=-1):
-        return io.BufferedReader(io.BytesIO(self.raw))
+    def get(self, name, default=None):
+        return self._lower.get(name.lower(), default)
 
-    def sendall(self, b):
-        self.ex.write(bytes(b))
+    def __getitem__(self, name):
+        return self._lower[name.lower()]
+
+    def __contains__(self, name):
+        return name.lower() in self._lower
+
+    def items(self):
+        return list(self._items)
+
+    def keys(self):
+        return [k for k, _ in self._items]
+
+    def values(self):
+        return [v for _, v in self._items]
+
+    def __iter__(self):
+        return iter(self.keys())
+
+
+class _Conn:
+    """Minimal connection handle carrying the active Exchange (used by server.py for cancel hooks)."""
+    __slots__ = ('ex',)
+
+    def __init__(self, ex):
+        self.ex = ex
+
+
+class _DirectWFile:
+    """Response body writer wired straight to Exchange._body with zero HTTP framing."""
+    __slots__ = ('ex',)
+
+    def __init__(self, ex):
+        self.ex = ex
+
+    def write(self, b):
+        if isinstance(b, memoryview):
+            b = b.tobytes()
+        elif isinstance(b, bytearray):
+            b = bytes(b)
+        self.ex._body(b)
+        return len(b)
+
+    def flush(self):
+        pass
 
 
 def _make_handler(base):
     class BridgeHandler(base):
+        def send_response(self, code, message=None):
+            ex = self.connection.ex
+            if message is None:
+                message = self.responses.get(code, ('',))[0]
+            ex.set_status(code, message)
+
+        def send_header(self, keyword, value):
+            self.connection.ex.add_header(keyword, str(value))
+
+        def end_headers(self):
+            self.connection.ex.commit_head()
+
+        def send_error(self, code, message=None, explain=None):
+            ex = self.connection.ex
+            if ex.head_done:
+                return
+            if message is None:
+                message = self.responses.get(code, ('',))[0]
+            body = f'{code} {message}\n'.encode('utf-8', 'replace')
+            ex.set_status(code, message)
+            ex.add_header('Content-Type', 'text/plain; charset=utf-8')
+            ex.add_header('Content-Length', str(len(body)))
+            ex.commit_head()
+            ex._body(body)
+
         def copyfile(self, source, outputfile):
             self.connection.ex.file_body(source)
 
@@ -117,13 +188,14 @@ def _make_handler(base):
 class Exchange:
     """One request. `stopped` is safe to read from any thread; cancel() may be called from any thread."""
 
-    def __init__(self, bridge, method, target, raw, sink, lane=None):
-        self.b, self.method, self.target, self.raw, self.sink, self.lane = bridge, method, target, raw, sink, lane
+    def __init__(self, bridge, method, target, req_headers, body, sink, lane=None):
+        self.b, self.method, self.target, self.req_headers, self.body, self.sink, self.lane = (
+            bridge, method, target, req_headers, body, sink, lane
+        )
         self.path = urllib.parse.unquote(target.split('?', 1)[0])
         self.stopped = False
         self._cancel_lock = threading.Lock()
         self._cancel_cbs = []
-        self.hbuf = bytearray()
         self.head_done = False
         self.status = None
         self.reason = ''
@@ -136,7 +208,23 @@ class Exchange:
 
     def run(self):
         try:
-            self.b.Handler(_Sock(self.raw, self), ('127.0.0.1', 0), None)  # the constructor runs the whole request
+            h = self.b.Handler.__new__(self.b.Handler)
+            root_fn = getattr(self.b.Handler, '_root_dir', None)
+            if root_fn is not None:
+                h.directory = root_fn()
+            h.connection = _Conn(self)
+            h.client_address = ('127.0.0.1', 0)
+            h.server = None
+            h.command = self.method
+            h.path = self.target
+            h.request_version = 'HTTP/1.1'
+            h.headers = _Headers(self.req_headers)
+            h.rfile = io.BytesIO(self.body)
+            h.wfile = _DirectWFile(self)
+            if self.method == 'GET':
+                h.do_GET()
+            elif self.method == 'POST':
+                h.do_POST()
         except GONE:
             pass
         except Exception:
@@ -183,30 +271,27 @@ class Exchange:
             except Exception:
                 pass
 
-    def write(self, b):
+    def set_status(self, code, reason):
+        if self.stopped:
+            raise BrokenPipeError
+        if not self.head_done:
+            self.status = int(code)
+            self.reason = reason or ''
+            self.headers = []
+
+    def add_header(self, name, value):
+        if self.stopped:
+            raise BrokenPipeError
+        if not self.head_done:
+            self.headers.append((name, value))
+
+    def commit_head(self):
         if self.stopped:
             raise BrokenPipeError
         if self.head_done:
-            return self._body(b)
-        self.hbuf += b
-        i = self.hbuf.find(b'\r\n\r\n')
-        if i < 0:
             return
-        head, rest = bytes(self.hbuf[:i]), bytes(self.hbuf[i + 4:])
-        self.hbuf = bytearray()
         self.head_done = True
-        self._parse_head(head)
         self._on_head()
-        if rest:
-            self._body(rest)
-
-    def _parse_head(self, head):
-        lines = head.decode('latin-1').split('\r\n')
-        parts = lines[0].split(None, 2)
-        self.status, self.reason = int(parts[1]), parts[2] if len(parts) > 2 else ''
-        for ln in lines[1:]:
-            k, _, v = ln.partition(':')
-            self.headers.append((k.strip(), v.strip()))
 
     def _header(self, name):
         return next((v for k, v in self.headers if k.lower() == name), None)
@@ -304,8 +389,8 @@ class Bridge:
             sink.data(text)
             sink.finish(True)
             return None
-        target, raw, lane = prepared
-        ex = Exchange(self, method, target, raw, sink, lane=lane)
+        target, req_headers, req_body, lane = prepared
+        ex = Exchange(self, method, target, req_headers, req_body, sink, lane=lane)
         lane.submit(ex)
         return ex
 
@@ -349,24 +434,25 @@ class Bridge:
 
     # ---- inside
     def _prepare(self, method, path, body):
-        """The request the Handler reads: the path as its target, and no header of the window's (the pipe carries none)."""
+        """Validates the request and builds minimal headers/body directly without HTTP/1.1 framing."""
         target = re.sub(r'[\x80-\U0010ffff]', lambda m: urllib.parse.quote(m.group()), str(path).split('#', 1)[0])
         if not target.startswith('/') or target.startswith('//') or BAD_TARGET.search(target):
             return _plain(400, 'Bad Request', b'refused'), None
         if method not in ('GET', 'POST'):
             return _plain(405, 'Method Not Allowed', b'refused'), None
-        path = target.split('?', 1)[0]
-        post_limit = BIG_BODY if path == '/api/chat' else MAX_POST
+        clean_path = target.split('?', 1)[0]
+        post_limit = BIG_BODY if clean_path == '/api/chat' else MAX_POST
         if method == 'POST' and body is not None and len(body) > post_limit:
             return _plain(413, 'Too Large', b'refused'), None
-        lines = [f'{method} {target} HTTP/1.1', 'Host: localhost', 'Connection: close']
-        real = urllib.parse.unquote(path).lower()
+        req_headers = [('Host', 'localhost'), ('Connection', 'close')]
+        real = urllib.parse.unquote(clean_path).lower()
         if method == 'GET' and real.endswith(VIDEO_SUFFIXES) and real.startswith(FILE_PREFIXES):
-            lines.append(f'Range: bytes=0-{VIDEO_PIECE - 1}')   # the pipe carries no Range, so the engine is asked for a video's first piece and no more
+            req_headers.append(('Range', f'bytes=0-{VIDEO_PIECE - 1}'))   # the pipe carries no Range, so the engine is asked for a video's first piece and no more
+        req_body = b''
         if method == 'POST':
-            lines.append(f'Content-Length: {len(body or b"")}')
-        raw = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1', 'replace') + (body or b'' if method == 'POST' else b'')
-        return None, (target, raw, self.lanes[_lane_for(method, path, target)])
+            req_body = body or b''
+            req_headers.append(('Content-Length', str(len(req_body))))
+        return None, (target, req_headers, req_body, self.lanes[_lane_for(method, clean_path, target)])
 
 
 def _plain(status, reason, text):
