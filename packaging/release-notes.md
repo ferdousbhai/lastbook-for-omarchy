@@ -1,9 +1,11 @@
-Lastbook for Omarchy v1.5.10 hardens coding-agent skill refreshes and fixes a narrow-to-wide sidebar toggle race.
+Lastbook for Omarchy v1.6.0 moves engine IPC to length-prefixed binary frames, adds direct Rust static asset serving, async Cairo map rendering, a Rust read-only CLI fast-path, pooled resumable downloads, and leaner panel and assistant handling.
 
-- Required an explicit `.opted-in-by-lastbook` consent marker written only by `lastbook skill install` (or `install.sh --with-skill`) before upgrades refresh `SKILL.md`, leaving pre-1.5.6 copies untouched until opted in.
-- Refused symlinks and non-regular files at `~/.agents/skills/lastbook`, `SKILL.md`, and marker files during skill install, refresh, and uninstall.
-- Fixed `toggle_sidebar` immediately after a narrow-to-wide resize so the sidebar does not collapse back on the next frame.
-- Updated pinned installer `RELEASE_TAG` to `v1.5.10`.
+- Binary engine pipe and direct static assets: the GTK window and Python engine now exchange length-prefixed binary frames with zero Base64 overhead, and Rust serves static reader assets directly.
+- Async `TileWorker` map rendering: moves Cairo map tile rasterization off the UI thread with a 64 MiB byte-budgeted LRU cache and worker-side decoded MVT cache.
+- Rust read-only CLI fast-path: common read-only `lastbook` commands (`search`, `read`, `page`, `place`, `status`, `guides`, `guide`, `open`) run natively in Rust without spawning Python, falling back to Python when ZIM, Recall, or setup flows are needed.
+- Pooled, resumable downloads: reuses keep-alive TLS/HTTP connections across requests, keeps up to `LEAVES_KEPT=256` PMTiles leaf directories in memory across `measure()` and `run()`, enables gzip on non-binary JSON/text payloads, and hardens `.part` resumes (including HTTP 416 recovery).
+- Leaner shell panel and chat: the Omarchy QML panel starts a single `lastbook search --serve` process (reading library counts from its ready line), idle chat runs zero redraw timers, cancelling an assistant turn aborts active sockets and reaps agent process-group descendants immediately, and local-AI holds use direct shared `flock` locks.
+- Removed arbitrary limits and silent truncations across the engine, CLI, UI, and shell plugin, and fixed direct WebView `Ctrl+A`/`Ctrl+C` copy dispatch.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
