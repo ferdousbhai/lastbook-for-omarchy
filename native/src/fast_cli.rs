@@ -424,16 +424,35 @@ fn recall_installed() -> bool {
         || Path::new("/usr/lib/systemd/user/recall-for-omarchy.service").exists()
 }
 
-fn map_offer_may_fire() -> bool {
+fn weather_place() -> Option<(f64, f64)> {
+    let path = home_dir().join(".local/state/omarchy/settings/weather.json");
+    let text = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let lat = val.get("latitude")?.as_f64()?;
+    let lon = val.get("longitude")?.as_f64()?;
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn map_offer_may_fire(geo: &Path) -> bool {
     match std::env::var("LASTBOOK_MAP_OFFER").ok().as_deref() {
         Some("0") => return false,
         Some("1") => return true,
+        _ if cfg!(test) => return false, // Tests stay hermetic to host routes/settings, matching cli.rs.
         _ => {}
     }
     let (cfg, _) = app_folders();
     if let Ok(text) = fs::read_to_string(cfg.join("setup.json"))
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text)
         && map.get("map_offer") == Some(&Value::Bool(false))
+    {
+        return false;
+    }
+    if let Some((lat, lon)) = weather_place()
+        && Regions::open(geo).covers(lat, lon)
     {
         return false;
     }
@@ -2377,15 +2396,15 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             if let Err(e) = parse_point(&q) {
                 return fail(e);
             }
-            if map_offer_may_fire() {
-                return FastResult::Fallback;
-            }
             let data = match resolve_library(data_arg.as_deref()) {
                 ResolvedLibrary::Ok(d) => d,
                 ResolvedLibrary::Failed(e) => return fail(&e),
                 ResolvedLibrary::Fallback => return FastResult::Fallback,
             };
             let geo = data.join("derived").join("geo");
+            if map_offer_may_fire(&geo) {
+                return FastResult::Fallback;
+            }
             let Some(places) = query_places(&geo, &q, limit.unwrap_or(20)) else {
                 return FastResult::Fallback;
             };
@@ -2453,7 +2472,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             FastResult::Exit(0)
         }
         "status" => {
-            if !rest.is_empty() || recall_socket().exists() || map_offer_may_fire() {
+            if !rest.is_empty() || recall_socket().exists() {
                 return FastResult::Fallback;
             }
             let data = match resolve_library(data_arg.as_deref()) {
@@ -2461,6 +2480,10 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 ResolvedLibrary::Failed(e) => return fail(&e),
                 ResolvedLibrary::Fallback => return FastResult::Fallback,
             };
+            let geo = data.join("derived").join("geo");
+            if map_offer_may_fire(&geo) {
+                return FastResult::Fallback;
+            }
             let lib = data.join("library-data");
             let sem_db = data.join("derived/index/semantic.sqlite");
             if sem_db.exists() {
