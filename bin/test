@@ -39,6 +39,7 @@ deps=$(bin/test-deps)
 cpus=$(nproc)
 
 run_window() {
+  bin/check-deps
   command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
   # Test and build with feature `qa` so omui and dependencies compile once; release builds (PKGBUILD) leave `qa` off.
   cargo test --locked --features qa --manifest-path native/Cargo.toml

@@ -52,6 +52,9 @@ fi
 step "what --changed runs (bin/test-check-changed)"
 bin/test-check-changed
 
+step "dependency budget (bin/check-deps)"
+bin/check-deps
+
 # bin/test's two groups. With none left out it is run as it always was, with no argument.
 run=() skipped=()
 if selected window; then run+=(window); else skipped+=(window); fi

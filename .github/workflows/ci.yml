@@ -174,3 +174,5 @@ jobs:
       - run: tests/release_test.sh
       # What `bin/check --changed` decides, held to its examples; and that in doubt it runs everything.
       - run: bin/test-check-changed
+      # Enforce native/Cargo.lock external crate ceiling and banned heavy crate trees on every push.
+      - run: bin/check-deps

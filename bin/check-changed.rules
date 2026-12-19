@@ -57,6 +57,7 @@ native/Cargo.toml                         everything
 native/Cargo.lock                         everything
 packaging/arch/PKGBUILD                   everything
 bin/check                                 everything
+bin/check-deps                            everything
 bin/check-changed*                        everything
 bin/test-check-changed                    everything
 bin/test                                  everything

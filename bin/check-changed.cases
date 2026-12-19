@@ -55,6 +55,7 @@ native/Cargo.lock                                       => everything
 VERSION native/Cargo.toml native/Cargo.lock             => everything
 packaging/arch/PKGBUILD                                 => everything
 bin/check                                               => everything
+bin/check-deps                                          => everything
 bin/check-changed                                       => everything
 bin/check-changed.rules                                 => everything
 bin/check-changed.cases                                 => everything
