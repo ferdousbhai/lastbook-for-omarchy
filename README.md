@@ -1,10 +1,10 @@
 # Lastbook for Omarchy
 
-Offline survival library for [Omarchy](https://omarchy.org) and Arch Linux: hybrid FTS5 + local semantic search, offline OpenStreetMap vector maps with nearest-hospital/POI lookup (541 street-level regions cut on-device), ZIM encyclopedias (MDWiki, Appropedia, Wikipedia), PDF/video/web readers, 14 curated urgent-need guides, and a JSON CLI + agent skill. No bundled LLM, no open network ports; after setup it runs fully offline.
+Offline survival library for [Omarchy](https://omarchy.org) and Arch Linux: medical and repair manuals, Wikipedia and ZIM encyclopedias, how-to videos, 14 urgent-need guides, and offline OpenStreetMap vector maps with nearest-hospital lookup across 541 street-level regions. One native GTK4 desktop app with keyword and local semantic search, a JSON CLI, and an agent skill; after setup it runs fully offline with no open ports.
 
 ![The Guides screen: the sidebar of screens, and the guides for urgent needs](docs/screenshot.png)
 
-Hard fork of [Lastbook](https://github.com/Immortal-Protocols/lastbook) (`https://lastbook.org`), rebuilt as one native GTK 4 app ([what changed](#how-it-differs-from-lastbook)). MIT licensed.
+Hard fork of [Lastbook](https://github.com/Immortal-Protocols/lastbook) (`https://lastbook.org`), rebuilt as one native GTK4 app ([what changed](#how-it-differs-from-lastbook)). MIT licensed.
 
 ## Install
 
@@ -168,3 +168,14 @@ Broadway QA fails on any GLib warning. `tests/plugin_test.sh` runs the real QML 
 ## Contributing and license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Original code and docs are [MIT licensed](LICENSE). Third-party software and library packs retain their own licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)); distributed packages include GPL-covered components (`python-libzim`, `libzim`).
+
+## More Linux & Omarchy apps
+
+All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.com):
+
+- [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native GTK4 apps and CLI for Apple Notes, Photos, Find My, Reminders, Mail, Calendar, Contacts, and iCloud Drive.
+- [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, and Signal in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
+- [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
+- [Ghost](https://github.com/ferdousbhai/ghost): personal desktop assistant over your local mail, chats, calendar, notes, and files.
