@@ -38,13 +38,77 @@ PAGE_WIDTH_MIN = 160
 PAGE_WIDTH_MAX = 4096   # aligned with server.PAGE_WIDTH_MAX and native/src/reader.rs
 
 
+UNKNOWN_COMMAND_HINTS = {
+    'find': 'Try: lastbook search "<question>" --read',
+    'query': 'Try: lastbook search "<question>" --read',
+    'lookup': 'Try: lastbook search "<question>" --read',
+    'grep': 'Try: lastbook search "<question>" --read',
+    'show': 'Try: lastbook read <DOC_ID> --pages 1-2',
+    'cat': 'Try: lastbook read <DOC_ID> --pages 1-2',
+    'get': 'Try: lastbook read <DOC_ID> --pages 1-2',
+    'view': 'Try: lastbook read <DOC_ID> --pages 1-2',
+    'article': 'Try: lastbook read "zim:FILE.zim/Article"',
+    'doc': 'Try: lastbook read <DOC_ID> --pages 1-2',
+    'list': 'Try: lastbook guides  (or: lastbook status)',
+    'ls': 'Try: lastbook guides  (or: lastbook status)',
+    'topics': 'Try: lastbook guides',
+    'catalog': 'Try: lastbook status',
+    'browse': 'Try: lastbook guides',
+    'map': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'nearby': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'hospital': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'location': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'places': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'render': 'Try: lastbook page <DOC_ID> 1',
+    'image': 'Try: lastbook page <DOC_ID> 1',
+    'png': 'Try: lastbook page <DOC_ID> 1',
+    'pdf': 'Try: lastbook page <DOC_ID> 1',
+    'video': 'Try: lastbook transcript <VIDEO_ID> --query "<words>"',
+    'captions': 'Try: lastbook transcript <VIDEO_ID> --query "<words>"',
+    'subtitles': 'Try: lastbook transcript <VIDEO_ID> --query "<words>"',
+    'doctor': 'Try: lastbook status',
+    'info': 'Try: lastbook status',
+    'health': 'Try: lastbook status',
+    'stats': 'Try: lastbook status',
+    'chat': 'Try: lastbook ask "<question>"',
+    'answer': 'Try: lastbook ask "<question>"',
+}
+
+COMMAND_HINTS = {
+    'search': 'Try: lastbook search "<question>" --read --limit 8',
+    'read': 'Try: lastbook read <DOC_ID> --pages 1-2  (or: lastbook read "zim:FILE.zim/Article" --section treatment)',
+    'page': 'Try: lastbook page <DOC_ID> 1 --width 1200',
+    'transcript': 'Try: lastbook transcript <VIDEO_ID> --query "<words>" --limit 30',
+    'place': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
+    'guides': 'Try: lastbook guides',
+    'guide': 'Try: lastbook guides  (then: lastbook guide hurt)',
+    'ask': 'Try: lastbook ask "<question>" --json',
+    'status': 'Try: lastbook status',
+    'index': 'Try: lastbook index',
+    'open': 'Try: lastbook open <DOC_ID> 1 --dry-run',
+}
+
+
 class Failed(Exception):
     """A runtime error: its text is the one line the person sees (exit 1)."""
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        print(f'lastbook: {message}', file=sys.stderr)
+        one_line = ' '.join(str(message).split())
+        if 'Try:' not in one_line:
+            cmd = self.prog.split()[-1] if ' ' in self.prog else None
+            if cmd in COMMAND_HINTS:
+                hint = COMMAND_HINTS[cmd]
+            else:
+                m = re.search(r"invalid choice: '([^']+)'", one_line)
+                bad = m.group(1) if m else ''
+                hint = UNKNOWN_COMMAND_HINTS.get(
+                    bad,
+                    'Try: lastbook --help  (commands: search, read, page, transcript, place, guides, guide, ask, status, open)',
+                )
+            one_line = f'{one_line}. {hint}'
+        print(f'lastbook: {one_line}', file=sys.stderr)
         sys.exit(1)
 
 
@@ -74,20 +138,22 @@ def page_list(v):
     return out
 
 
-def _expand_pages(specs, total):
+def _expand_pages(specs, total, doc_id=None):
     """Expand ints or (start, end) ranges after verifying bounds against `total` pages."""
     out = []
+    range_hint = f'1-{min(total, 2)}' if total > 1 else '1'
+    hint = f'. Try: lastbook read {doc_id} --pages {range_hint}' if doc_id else ''
     for spec in specs:
         if isinstance(spec, tuple):
             start, end = spec
             if end > total:
                 bad = start if start > total else total + 1
-                raise Failed(f'Page {bad} does not exist: the document has {total} pages')
+                raise Failed(f'Page {bad} does not exist: the document has {total} pages{hint}')
             out.extend(range(start, end + 1))
         else:
             p = int(spec)
             if p > total:
-                raise Failed(f'Page {p} does not exist: the document has {total} pages')
+                raise Failed(f'Page {p} does not exist: the document has {total} pages{hint}')
             out.append(p)
     return out
 
@@ -132,11 +198,11 @@ def library(given):
         found = first_library(app_main)
     if found is None:
         if why and named:
-            raise Failed(why)
+            raise Failed(f'{why} Try: lastbook --data /path/to/LastbookData status')
         remembered = app_main.remembered()
         if remembered is not None and not remembered.exists():      # a library was set up, and its folder is not there now
-            raise Failed(f'The library folder {remembered} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another.')
-        raise Failed('No library yet: run `lastbook` to set one up.')
+            raise Failed(f'The library folder {remembered} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another. Try: lastbook --data /path/to/LastbookData status')
+        raise Failed('No library yet: run `lastbook` to set one up. Try: lastbook --data /path/to/LastbookData status')
     if not named:   # the person's own library: its short, stable path, which the skill names (the window makes it too)
         app_main.link_library(found)
     return found
@@ -182,7 +248,7 @@ def head(S, r):
 def document(S, doc_id):
     r = S.record(doc_id)
     if not r or r['kind'] == 'metadata':
-        raise Failed(f'No document with id {doc_id!r} in the library. Find ids with: lastbook search')
+        raise Failed(f'No document with id {doc_id!r} in the library. Try: lastbook search "<topic>" --limit 8')
     return r
 
 
@@ -218,6 +284,15 @@ def search(S, a, served=False):
         out['meaning'] = bool(has_passages)
     if not has_passages:
         out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
+    if not scores:
+        hit_count = len(out['results'])
+        if hit_count == 0:
+            if a.kind != 'any':
+                out['hint'] = f'No matches (0) for kind={a.kind}. Retry with manual terminology, drop --kind, or check: lastbook guides'
+            else:
+                out['hint'] = 'No matches (0). Retry with manual terminology (e.g. "hemorrhage" for "bleeding"), split sub-questions, or check: lastbook guides'
+        elif hit_count >= a.limit:
+            out['hint'] = f'Showing {hit_count} results (limit reached); raise --limit N or filter with --kind manual|video|encyclopedia'
     if has_recall and not served:
         nudge(S, cov)
     return out
@@ -309,15 +384,19 @@ def read(S, a):
         if next_offset is not None:
             out['truncated'] = True
             out['next_offset'] = next_offset
+            sec_flag = f' --section {json.dumps(a.section)}' if a.section else ''
+            out['hint'] = f'Showing chars {offset}-{next_offset} of {total_chars}; continue with: lastbook read {a.doc_id}{sec_flag} --offset {next_offset} --limit {limit}'
+        elif limit is None and total_chars > 12000:
+            out['hint'] = f'Article is {total_chars} chars; narrow with --section HEADING or paginate with --offset 0 --limit 8000'
         return out
     if r['kind'] == 'video':
-        raise Failed(f'{a.doc_id} is a video: lastbook transcript {a.doc_id}')
+        raise Failed(f'{a.doc_id} is a video, not readable pages. Try: lastbook transcript {a.doc_id}')
     if r['kind'] == 'transcript':
         return {**head(S, r), 'texts': [{'text': (S.LIB / r['path']).read_text(encoding='utf-8', errors='replace')}]}
     texts = S.page_texts(r)
     if not texts:
-        raise Failed(f'{a.doc_id} has no text the engine can read' + (': lastbook page shows a PDF page as a picture' if r['kind'] == 'pdf' else ''))
-    pages = _expand_pages(a.pages or [1], len(texts))
+        raise Failed(f'{a.doc_id} has no text the engine can read' + (f'. Try: lastbook page {a.doc_id} 1' if r['kind'] == 'pdf' else ''))
+    pages = _expand_pages(a.pages or [1], len(texts), doc_id=a.doc_id)
     out = [{'page': p, 'text': re.sub(r'[ \t]{2,}', ' ', texts[p - 1]).strip()} for p in pages]
     if r['kind'] == 'pdf':
         for t in out:
@@ -326,15 +405,22 @@ def read(S, a):
         if all('note' in t for t in out):
             raise Failed(' '.join(t['note'] for t in out) if len(out) == 1 else
                          f"Pages {', '.join(str(p) for p in pages)} have no text the engine can read: lastbook page {a.doc_id} N shows a page as a picture.")
-    return {**head(S, r), 'pages': len(texts), 'texts': out}
+    res = {**head(S, r), 'pages': len(texts), 'texts': out}
+    if r['kind'] == 'pdf' and pages and max(pages) < len(texts):
+        next_p = max(pages) + 1
+        next_end = min(len(texts), next_p + 1)
+        next_rng = f'{next_p}-{next_end}' if next_end > next_p else str(next_p)
+        res['hint'] = f'Showing {len(pages)} of {len(texts)} pages; next: lastbook read {a.doc_id} --pages {next_rng}'
+    return res
 
 
 def page(S, a):
     r = document(S, a.doc_id)
     if r['kind'] != 'pdf':
-        raise Failed(f'{a.doc_id} is not a PDF: only PDF pages can be drawn')
-    if a.page > (r.get('pages') or 1):
-        raise Failed(f"Page {a.page} does not exist: the document has {r.get('pages') or 1} pages")
+        raise Failed(f'{a.doc_id} is not a PDF: only PDF pages can be drawn. Try: lastbook read {a.doc_id}')
+    max_pages = r.get('pages') or 1
+    if a.page > max_pages:
+        raise Failed(f'Page {a.page} does not exist: the document has {max_pages} pages. Try: lastbook page {a.doc_id} {max_pages}')
     try:
         png = S.render_page(r, a.page, a.width)
     except Exception as e:
@@ -355,12 +441,15 @@ def page(S, a):
 def transcript(S, a):
     r = S.catalog()['by_id'].get(a.video_id)
     if not r or r['kind'] != 'video':
-        raise Failed(f'No video with id {a.video_id!r} in the library. Find ids with: lastbook search --kind video')
+        raise Failed(f'No video with id {a.video_id!r} in the library. Try: lastbook search "<topic>" --kind video')
     got = S.transcript(a.video_id) or {}
-    cues = got.get('cues') or []
+    raw_cues = got.get('cues') or []
+    cues = raw_cues
     limit = getattr(a, 'limit', None)
     out = {**head(S, r), 'duration': S.public(r).get('duration'), 'source': got.get('source'), 'query': a.query or None}
-    if a.query and cues:
+    if not raw_cues:
+        out['hint'] = f'No transcript available for {a.video_id} (0 lines). State clearly that this video has no transcript.'
+    elif a.query and cues:
         # The passages nearest the question by meaning; without Recall, the lines that share a word with it.
         all_near = S.INDEX.semantic(a.query, None, doc=a.video_id)
         kept = []
@@ -384,9 +473,14 @@ def transcript(S, a):
                 out['omitted'] = len(cues) - limit
                 cues = cues[:limit]
             out['matched_by'] = 'words'
+        if not cues:
+            out['hint'] = f'No transcript lines matched {a.query!r} (0). Retry with broader words or: lastbook transcript {a.video_id} --limit 30'
     elif limit is not None and len(cues) > limit:
         out['omitted'] = len(cues) - limit
         cues = cues[:limit]
+    if out.get('omitted', 0) > 0:
+        total_lines = len(cues) + out['omitted']
+        out['hint'] = f"Showing {len(cues)} of {total_lines} lines ({out['omitted']} omitted); raise --limit N or narrow with --query TEXT"
     return {**out, 'lines': cues}
 
 
@@ -394,12 +488,12 @@ def place(S, a):
     kinds = [k.strip() for k in (a.nearby or '').split(',') if k.strip()]
     bad = [k for k in kinds if k not in S.HELP]
     if bad:
-        print(f"lastbook: --nearby takes {', '.join(sorted(S.HELP))} (not {bad[0]})", file=sys.stderr)
+        print(f'lastbook: --nearby takes {", ".join(sorted(S.HELP))} (not {bad[0]}). Try: lastbook place "{a.query}" --nearby hospital,clinic,doctors', file=sys.stderr)
         sys.exit(1)
     try:
         S.point(a.query)
     except ValueError as e:
-        print(f'lastbook: {e}', file=sys.stderr)
+        print(f'lastbook: {e}. Try: lastbook place "-8.5069,115.2625" --nearby hospital', file=sys.stderr)
         sys.exit(1)
     limit = getattr(a, 'limit', None)
     places = S.places(a.query) if limit is None else S.places(a.query, limit)
@@ -424,6 +518,8 @@ def place(S, a):
             out['nearby_of'], out['covered'] = first['name'], first['onMap']
             if first['onMap']:
                 out['nearby'] = S.near(first['lat'], first['lon'], kinds) if limit is None else S.near(first['lat'], first['lon'], kinds, limit)
+                if not out['nearby']:
+                    out['hint'] = f"No {', '.join(kinds)} found on the installed street map near {first['name']} (0). Try related kinds (e.g. hospital,clinic,doctors) or a nearby larger town."
             else:
                 from engine.setup import maps
                 installed = [r['name'] for r in maps.installed(S.GEO)['regions']]
@@ -431,6 +527,8 @@ def place(S, a):
                 out['nearby_note'] = (f"No street-level map covers {first['name']}, so help points cannot be looked up there. "
                                       + (f"Installed: {', '.join(installed)}. " if installed else 'None is installed. ')
                                       + "Add the region's map in Lastbook's setup.")
+    elif not places:
+        out['hint'] = 'No places found (0). Add a region, try a nearby larger town, or pass coordinates: lastbook place "LAT,LON"'
     out['note'] = 'Offline map data: may be outdated, shows no closures or damage; distances are straight lines.'
     if (offer := map_offer(S)):
         out['map_offer'] = offer['text']
@@ -456,7 +554,7 @@ def guides(S, a):
 def guide(S, a):
     t = next((t for t in S.topics_resolved() if t['id'] == a.id), None)
     if t is None:
-        raise Failed(f'No guide with id {a.id!r}. List them with: lastbook guides')
+        raise Failed(f'No guide with id {a.id!r}. Try: lastbook guides')
 
     def item(i):
         """A card as an agent uses it: what it says and the page it opens (doc_id + page, or an encyclopedia article)."""
@@ -774,7 +872,7 @@ def open_route(S, a):
     r = document(S, target)
     at = a.at or ''
     if at and not (at.isascii() and at.isdigit()):
-        print('lastbook: open DOC_ID takes a page number (a video: seconds)', file=sys.stderr)
+        print(f'lastbook: open DOC_ID takes a page number (a video: seconds). Try: lastbook open {target} 1 --dry-run', file=sys.stderr)
         sys.exit(1)
     if r['kind'] == 'article':
         return 'wiki:' + r['path'].removeprefix('zim/')
@@ -804,9 +902,9 @@ def main(argv=None):
     ap = parser()
     a = ap.parse_args(argv)
     if a.command == 'search' and a.serve and a.query is not None:
-        ap.error('search --serve takes its questions on standard input, one a line, not as an argument')
+        ap.error("search --serve takes its questions on standard input, one a line, not as an argument. Try: printf 'question\\n' | lastbook search --serve")
     if a.command == 'search' and not a.serve and a.query is None:
-        ap.error('the following arguments are required: query')
+        ap.error('the following arguments are required: query. Try: lastbook search "<question>" --read')
     out = sys.stdout
     sys.stdout = sys.stderr   # whatever the engine prints stays out of the JSON
     global DEFAULT_LIBRARY

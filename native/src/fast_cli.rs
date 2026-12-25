@@ -332,7 +332,7 @@ fn check_library(folder: &Path) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "“{}” is not a Lastbook library. Choose the folder called LastbookData, inside the library you unzipped.",
+        "“{}” is not a Lastbook library. Choose the folder called LastbookData, inside the library you unzipped. Try: lastbook --data /path/to/LastbookData status",
         folder_label(folder)
     ))
 }
@@ -389,11 +389,11 @@ fn resolve_library(given: Option<&str>) -> ResolvedLibrary {
         && !r.exists()
     {
         return ResolvedLibrary::Failed(format!(
-            "The library folder {} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another.",
+            "The library folder {} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another. Try: lastbook --data /path/to/LastbookData status",
             r.display()
         ));
     }
-    ResolvedLibrary::Failed("No library yet: run `lastbook` to set one up.".into())
+    ResolvedLibrary::Failed("No library yet: run `lastbook` to set one up. Try: lastbook --data /path/to/LastbookData status".into())
 }
 
 fn recall_socket() -> PathBuf {
@@ -1228,11 +1228,27 @@ fn search_keyword(
 
     let mut out = Map::new();
     out.insert("query".into(), Value::String(q.to_owned()));
+    let hit_count = cleaned.len();
     out.insert("results".into(), Value::Array(cleaned));
     if scores {
         out.insert("meaning".into(), Value::Bool(false));
     }
     out.insert("note".into(), Value::String("Matched by words only (search by meaning is not available): use the words a manual would use.".into()));
+    if !scores {
+        if hit_count == 0 {
+            let hint = if kind != "any" {
+                format!("No matches (0) for kind={kind}. Retry with manual terminology, drop --kind, or check: lastbook guides")
+            } else {
+                "No matches (0). Retry with manual terminology (e.g. \"hemorrhage\" for \"bleeding\"), split sub-questions, or check: lastbook guides".into()
+            };
+            out.insert("hint".into(), Value::String(hint));
+        } else if hit_count >= limit {
+            out.insert(
+                "hint".into(),
+                Value::String(format!("Showing {hit_count} results (limit reached); raise --limit N or filter with --kind manual|video|encyclopedia")),
+            );
+        }
+    }
     Ok(Value::Object(out))
 }
 
@@ -1581,7 +1597,7 @@ fn scan_decimal(s: &str) -> Option<(f64, &str)> {
 }
 
 fn parse_point(q: &str) -> Result<Option<(f64, f64)>, &'static str> {
-    const ERR: &str = "a point is LAT,LON in decimal degrees: latitude -90 to 90, longitude -180 to 180 (e.g. -8.5069,115.2625)";
+    const ERR: &str = "a point is LAT,LON in decimal degrees: latitude -90 to 90, longitude -180 to 180 (e.g. -8.5069,115.2625). Try: lastbook place \"-8.5069,115.2625\" --nearby hospital";
     let has_letter = q.chars().any(char::is_alphabetic);
     let has_digit = q.chars().any(|c| c.is_ascii_digit());
     if has_letter || !has_digit {
@@ -2391,7 +2407,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             let kinds: Vec<String> = nearby.unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
             if let Some(bad) = kinds.iter().find(|k| help_label(k).is_none()) {
                 let all: Vec<&str> = HELP_KINDS.iter().map(|(k, _)| *k).collect();
-                return fail(&format!("--nearby takes {} (not {bad})", all.join(", ")));
+                return fail(&format!("--nearby takes {} (not {bad}). Try: lastbook place \"{q}\" --nearby hospital,clinic,doctors", all.join(", ")));
             }
             if let Err(e) = parse_point(&q) {
                 return fail(e);
@@ -2447,6 +2463,15 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                         if on_map {
                             let regions = Regions::open(&geo);
                             let near = near_pois(&regions, first["lat"].as_f64().unwrap_or(0.0), first["lon"].as_f64().unwrap_or(0.0), &kinds, limit.unwrap_or(8));
+                            if near.is_empty() {
+                                out.insert(
+                                    "hint".into(),
+                                    Value::String(format!(
+                                        "No {} found on the installed street map near {name} (0). Try related kinds (e.g. hospital,clinic,doctors) or a nearby larger town.",
+                                        kinds.join(", ")
+                                    )),
+                                );
+                            }
                             out.insert("nearby".into(), Value::Array(near));
                         } else {
                             let inst = installed_maps(&geo);
@@ -2464,6 +2489,11 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                         }
                     }
                 }
+            } else if places.is_empty() {
+                out.insert(
+                    "hint".into(),
+                    Value::String("No places found (0). Add a region, try a nearby larger town, or pass coordinates: lastbook place \"LAT,LON\"".into()),
+                );
             }
             out.insert("note".into(), Value::String("Offline map data: may be outdated, shows no closures or damage; distances are straight lines.".into()));
             let val = Value::Object(out);
@@ -2594,7 +2624,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             };
             let zims: HashSet<String> = zim_names(&lib).into_iter().collect();
             let Some(topic) = load_topics().into_iter().find(|t| t["id"].as_str() == Some(gid)) else {
-                return fail(&format!("No guide with id '{gid}'. List them with: lastbook guides"));
+                return fail(&format!("No guide with id '{gid}'. Try: lastbook guides"));
             };
             let here_items = |arr: Option<&Vec<Value>>| -> Vec<Value> {
                 arr.into_iter()
@@ -2721,11 +2751,11 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 Err(e) => return fail(&e),
             };
             let Some(r) = cat.by_id.get(&doc_id).filter(|r| r["kind"].as_str() != Some("metadata")) else {
-                return fail(&format!("No document with id '{doc_id}' in the library. Find ids with: lastbook search"));
+                return fail(&format!("No document with id '{doc_id}' in the library. Try: lastbook search \"<topic>\" --limit 8"));
             };
             let kind = r["kind"].as_str().unwrap_or("");
             if kind == "video" {
-                return fail(&format!("{doc_id} is a video: lastbook transcript {doc_id}"));
+                return fail(&format!("{doc_id} is a video, not readable pages. Try: lastbook transcript {doc_id}"));
             }
             if kind == "transcript" {
                 let path = lib.join(r["path"].as_str().unwrap_or(""));
@@ -2748,7 +2778,9 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             for (s, e) in specs {
                 if e > total {
                     let bad = if s > total { s } else { total + 1 };
-                    return fail(&format!("Page {bad} does not exist: the document has {total} pages"));
+                    let end_hint = total.min(2);
+                    let range_hint = if end_hint > 1 { format!("1-{end_hint}") } else { "1".into() };
+                    return fail(&format!("Page {bad} does not exist: the document has {total} pages. Try: lastbook read {doc_id} --pages {range_hint}"));
                 }
                 pages.extend(s..=e);
             }
@@ -2775,6 +2807,18 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             let mut out = head_record(r, &cat, &lib);
             out.insert("pages".into(), json!(total));
             out.insert("texts".into(), Value::Array(out_pages.into_iter().map(Value::Object).collect()));
+            if kind == "pdf"
+                && let Some(&max_p) = pages.iter().max()
+                && max_p < total
+            {
+                let next_p = max_p + 1;
+                let next_end = (next_p + 1).min(total);
+                let next_rng = if next_end > next_p { format!("{next_p}-{next_end}") } else { next_p.to_string() };
+                out.insert(
+                    "hint".into(),
+                    Value::String(format!("Showing {} of {total} pages; next: lastbook read {doc_id} --pages {next_rng}", pages.len())),
+                );
+            }
             let val = Value::Object(out);
             let _ = print_json(&val);
             say_shown("read", &val);
@@ -2829,14 +2873,14 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 Err(e) => return fail(&e),
             };
             let Some(r) = cat.by_id.get(&doc_id).filter(|r| r["kind"].as_str() != Some("metadata")) else {
-                return fail(&format!("No document with id '{doc_id}' in the library. Find ids with: lastbook search"));
+                return fail(&format!("No document with id '{doc_id}' in the library. Try: lastbook search \"<topic>\" --limit 8"));
             };
             if r["kind"].as_str() != Some("pdf") {
-                return fail(&format!("{doc_id} is not a PDF: only PDF pages can be drawn"));
+                return fail(&format!("{doc_id} is not a PDF: only PDF pages can be drawn. Try: lastbook read {doc_id}"));
             }
             let max_pages = r["pages"].as_i64().unwrap_or(1).max(1) as i32;
             if page_num > max_pages {
-                return fail(&format!("Page {page_num} does not exist: the document has {max_pages} pages"));
+                return fail(&format!("Page {page_num} does not exist: the document has {max_pages} pages. Try: lastbook page {doc_id} {max_pages}"));
             }
             let cache_file = data.join("derived/cache").join(format!("{}-{page_num}-{width}.png", r["id"].as_str().unwrap_or(&doc_id)));
             let png = if let Ok(bytes) = fs::read(&cache_file) {
@@ -2925,12 +2969,12 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                     Err(e) => return fail(&e),
                 };
                 let Some(r) = cat.by_id.get(&target).filter(|r| r["kind"].as_str() != Some("metadata")) else {
-                    return fail(&format!("No document with id '{target}' in the library. Find ids with: lastbook search"));
+                    return fail(&format!("No document with id '{target}' in the library. Try: lastbook search \"<topic>\" --limit 8"));
                 };
                 if let Some(ref a) = at
                     && !(!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
                 {
-                    return fail("open DOC_ID takes a page number (a video: seconds)");
+                    return fail(&format!("open DOC_ID takes a page number (a video: seconds). Try: lastbook open {target} 1 --dry-run"));
                 }
                 let kind = r["kind"].as_str().unwrap_or("");
                 let id = r["id"].as_str().unwrap_or(&target);
@@ -3070,6 +3114,12 @@ mod tests {
         assert_eq!(search_out["results"][0]["doc_id"], "manual");
         assert_eq!(search_out["results"][0]["page"], 2);
         assert_eq!(search_out["results"][0]["text"], "Page two: boil water for one minute.");
+        // Empty search emits explicit `No matches (0)` hint; limit-reached search emits `Showing N` hint.
+        let empty_out = search_keyword(&con, &lib, &cat, "zzz_no_such_term", 5, "any", false, false).unwrap();
+        assert!(empty_out["results"].as_array().unwrap().is_empty());
+        assert!(empty_out["hint"].as_str().unwrap().contains("No matches (0)"));
+        let capped_out = search_keyword(&con, &lib, &cat, "boil", 1, "any", false, false).unwrap();
+        assert!(capped_out["hint"].as_str().unwrap().contains("Showing 1 results"));
 
         let place_hits = query_places(&dir.join("derived/geo"), "Mapton", 5).unwrap();
         assert_eq!(place_hits.len(), 1);

@@ -645,6 +645,86 @@ class Shipped(unittest.TestCase):
         self.assertIn('app/cli.py', pkgbuild)
 
 
+class Empathy(unittest.TestCase):
+    """Ghost E2B empathy: self-healing `Try:` errors, explicit empty states, pagination hints, and ANSI-free output."""
+
+    def test_wrong_commands_and_bad_args_always_emit_one_line_try_hints(self):
+        cases = (
+            (['find', 'burn'], 'Try: lastbook search'),
+            (['query', 'burn'], 'Try: lastbook search'),
+            (['show', 'manual'], 'Try: lastbook read'),
+            (['list'], 'Try: lastbook guides'),
+            (['map', 'Mapton'], 'Try: lastbook place'),
+            (['doctor'], 'Try: lastbook status'),
+            (['frobnicate'], 'Try: lastbook --help'),
+            (['search'], 'Try: lastbook search'),
+            (['search', 'x', '--kind', 'book'], 'Try: lastbook search'),
+            (['read'], 'Try: lastbook read'),
+            (['read', 'nope'], 'Try: lastbook search'),
+            (['read', 'video-a'], 'Try: lastbook transcript video-a'),
+            (['read', 'manual', '--pages', '3'], 'Try: lastbook read manual --pages 1-2'),
+            (['page', 'web', '1'], 'Try: lastbook read web'),
+            (['page', 'manual', '3'], 'Try: lastbook page manual 2'),
+            (['transcript', 'manual'], 'Try: lastbook search'),
+            (['guide', 'nope'], 'Try: lastbook guides'),
+            (['place', 'mapton', '--nearby', 'castle'], 'Try: lastbook place'),
+            (['place', '91,10'], 'Try: lastbook place'),
+            (['open', 'manual', 'two'], 'Try: lastbook open manual 1 --dry-run'),
+        )
+        for args, needle in cases:
+            code, out, err = run(*args, data=SMALL)
+            self.assertEqual((code, out), (1, None), (args, err))
+            self.assertEqual(len(err.strip().splitlines()), 1, (args, err))
+            self.assertNotIn('\x1b', err, (args, err))
+            self.assertIn(needle, err, (args, err))
+
+    def test_empty_states_and_pagination_emit_explicit_hints_without_ansi(self):
+        # Empty search and limit-reached search.
+        code, empty_s, err = run('search', 'zzzqqqxxx', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(empty_s['results'], [])
+        self.assertIn('No matches (0)', empty_s['hint'])
+
+        code, capped_s, err = run('search', 'boil', '--limit', '1', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('Showing 1 results', capped_s['hint'])
+
+        # Partial PDF read suggests next page.
+        code, p1, err = run('read', 'manual', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('Showing 1 of 2 pages', p1['hint'])
+        self.assertIn('lastbook read manual --pages 2', p1['hint'])
+
+        # Empty place and covered empty nearby.
+        code, no_place, err = run('place', 'zzzqqqxxx', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(no_place['places'], [])
+        self.assertIn('No places found (0)', no_place['hint'])
+
+        code, no_police, err = run('place', 'mapton', '--nearby', 'police', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(no_police['nearby'], [])
+        self.assertIn('No police found', no_police['hint'])
+
+        # Transcript empty query match and --limit omitted hint.
+        code, no_tx, err = run('transcript', 'video-a', '--query', 'zzzqqqxxx', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(no_tx['lines'], [])
+        self.assertIn('No transcript lines matched', no_tx['hint'])
+
+        code, lim_tx, err = run('transcript', 'video-a', '--limit', '1', data=SMALL)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(lim_tx['omitted'], 1)
+        self.assertIn('Showing 1 of 2 lines', lim_tx['hint'])
+
+        # Non-TTY stdout has zero ANSI escapes.
+        proc = subprocess.run([sys.executable, '-B', str(ROOT / 'app' / 'cli.py'), '--data', str(SMALL), 'status'],
+                              capture_output=True, text=True, env=ENV, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn('\x1b', proc.stdout)
+        self.assertTrue(json.loads(proc.stdout)['counts']['documents'] == 3)
+
+
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 

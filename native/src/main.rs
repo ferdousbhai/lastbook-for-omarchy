@@ -70,7 +70,7 @@ fn main() -> glib::ExitCode {
             std::process::exit(1);
         }
         cli::Start::Unknown(arg) => {
-            eprintln!("lastbook: unknown command {arg:?} (see: lastbook --help)");
+            eprintln!("{}", cli::unknown_command_error(&arg));
             std::process::exit(1);
         }
     };
