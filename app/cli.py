@@ -392,7 +392,10 @@ def read(S, a):
     if r['kind'] == 'video':
         raise Failed(f'{a.doc_id} is a video, not readable pages. Try: lastbook transcript {a.doc_id}')
     if r['kind'] == 'transcript':
-        return {**head(S, r), 'texts': [{'text': (S.LIB / r['path']).read_text(encoding='utf-8', errors='replace')}]}
+        safe = S.library.confined_file(S.LIB, r.get('path') or '')
+        if safe is None:
+            raise Failed(f'{a.doc_id} has no readable file inside the library. Try: lastbook status')
+        return {**head(S, r), 'texts': [{'text': safe.read_text(encoding='utf-8', errors='replace')}]}
     texts = S.page_texts(r)
     if not texts:
         raise Failed(f'{a.doc_id} has no text the engine can read' + (f'. Try: lastbook page {a.doc_id} 1' if r['kind'] == 'pdf' else ''))

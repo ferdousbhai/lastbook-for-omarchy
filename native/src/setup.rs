@@ -47,6 +47,8 @@ pub struct SetupPage {
     folder: RefCell<Option<String>>,
     /// The job as last read, whichever screen is on show: what closing the window is judged by.
     job: RefCell<Value>,
+    /// Monotonic counter bumped on direct job updates so an older in-flight `refresh()` never clobbers a newer job.
+    job_gen: Cell<u64>,
     /// The timer that reads a running job's progress, while there is one to read and someone to see it (`watch`).
     progress: RefCell<Option<glib::SourceId>>,
     /// Keeps the application running while a download finishes with the window put away (`ask_close`).
@@ -302,6 +304,7 @@ impl SetupPage {
             regions: RefCell::new(Vec::new()),
             folder: RefCell::new(None),
             job: RefCell::new(Value::Null),
+            job_gen: Cell::new(0),
             progress: RefCell::new(None),
             held: RefCell::new(None),
             picker: omui::PortalFilePicker::new(),
@@ -355,12 +358,17 @@ impl SetupPage {
 
     /// Reads the engine's setup state and draws the page.
     pub fn refresh(self: &Rc<Self>) {
-        let (engine, me) = (self.engine.clone(), Rc::downgrade(self));
+        let (engine, me, job_gen) = (self.engine.clone(), Rc::downgrade(self), self.job_gen.get());
         glib::spawn_future_local(async move {
             let st = engine.get("/api/setup/state").await;
             let Some(me) = me.upgrade() else { return };
             match st {
-                Ok(st) => me.draw(st),
+                Ok(mut st) => {
+                    if me.job_gen.get() != job_gen {
+                        st["job"] = me.job.borrow().clone();
+                    }
+                    me.draw(st);
+                }
                 Err(e) => {
                     clear(&me.body);
                     me.body.append(&crate::cards::problem(&tr("Lastbook could not read what there is to download."), &e.to_string(), &me, |me| me.refresh()));
@@ -819,14 +827,38 @@ impl SetupPage {
             dialog.set_default_response("download");
             dialog.set_close_response("later");
             let weak = Rc::downgrade(&me);
+            let show: Rc<dyn Fn()> = Rc::new(show);
             dialog.connect_response(move |_, id| {
                 let Some(me) = weak.upgrade() else { return };
                 match id {
                     "never" => me.set_offer(false),
                     "download" if !chosen.borrow().is_empty() => {
-                        // As the Map screen starts one: the streets alone, into the open library.
-                        me.post("/api/setup/start", json!({"pack": null, "world": false, "regions": [*chosen.borrow()]}));
-                        show();
+                        // Start the streets download before switching to Library and downloads so its refresh reads
+                        // the active job (and map_regions) without racing a stale `job: null` snapshot.
+                        let (engine, me, show, body) = (
+                            me.engine.clone(),
+                            Rc::downgrade(&me),
+                            show.clone(),
+                            json!({"pack": null, "world": false, "regions": [*chosen.borrow()]}),
+                        );
+                        glib::spawn_future_local(async move {
+                            let r = engine.post("/api/setup/start", &body).await;
+                            let Some(me) = me.upgrade() else { return };
+                            match r {
+                                Ok(v) if v["error"].is_string() => {
+                                    me.say(v["error"].as_str().unwrap_or(n_!("Setup could not start.")), true);
+                                }
+                                Ok(v) => {
+                                    me.say("", false);
+                                    if v.get("items").is_some() {
+                                        me.job_gen.set(me.job_gen.get().wrapping_add(1));
+                                        me.draw_job(&v);
+                                    }
+                                }
+                                Err(e) => me.say(&e.to_string(), true),
+                            }
+                            show();
+                        });
                     }
                     _ => {}
                 }
@@ -862,6 +894,7 @@ impl SetupPage {
                 Ok(v) => {
                     me.say("", false);
                     if v.get("items").is_some() {
+                        me.job_gen.set(me.job_gen.get().wrapping_add(1));
                         me.draw_job(&v);
                     } else {
                         me.read_job();
@@ -880,6 +913,7 @@ impl SetupPage {
             if let Ok(job) = engine.get("/api/setup/job").await
                 && let Some(me) = me.upgrade()
             {
+                me.job_gen.set(me.job_gen.get().wrapping_add(1));
                 me.draw_job(&job);
             }
         });

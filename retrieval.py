@@ -19,6 +19,7 @@ saved a few passages at a time, so an indexer that is stopped carries on where i
 import fcntl, functools, hashlib, html, json, os, re, select, shutil, socket, sqlite3, sys, threading, time
 from pathlib import Path
 
+import engine.library as library
 import engine.paths as lastbook_paths
 from engine.paths import ro_uri
 
@@ -281,13 +282,16 @@ PAGED = ('pdf', 'html', 'pptx')   # the kinds of document that are read as pages
 
 
 def text_file(r):
-    """The file of a document's text, one page after another."""
-    return LIB / (r.get('text_path') or f"text/{r['id']}.txt")  # catalog may be mid-rewrite and miss text_path
+    """The file of a document's text, confined inside LIB, or None when missing/refused."""
+    rel = r.get('text_path') or f"text/{r['id']}.txt"  # catalog may be mid-rewrite and miss text_path
+    return library.confined_file(LIB, rel, ('text',))
 
 
 def page_texts(r):
     """The document's text, one string per page. Cached per file version: the same few documents are read many times."""
     p = text_file(r)
+    if p is None:
+        return []
     try:
         st = p.stat()
     except OSError:
@@ -713,13 +717,19 @@ class Index:
             finally:
                 con.close()
             if not rows:  # not in the keyword index (yet); fall back to the extracted text file
-                if not text_file(r).is_file():
+                if text_file(r) is None:
                     raise FileNotFoundError('not in the keyword index and no text file')
                 rows = list(enumerate(page_texts(r), 1))
             return [(int(p), None, c) for p, b in rows for c in chunks_of(b)]
         if kind == 'vtt':
-            return [(None, t, txt) for t, txt in vtt_windows(LIB / how[2])]
-        return [(None, None, c) for c in chunks_of((LIB / how[2]['path']).read_text(encoding='utf-8', errors='replace'))]
+            safe = library.confined_file(LIB, how[2])
+            if safe is None:
+                raise FileNotFoundError('caption file outside library')
+            return [(None, t, txt) for t, txt in vtt_windows(safe)]
+        safe = library.confined_file(LIB, how[2].get('path') or '')
+        if safe is None:
+            raise FileNotFoundError('transcript file outside library')
+        return [(None, None, c) for c in chunks_of(safe.read_text(encoding='utf-8', errors='replace'))]
 
     def _coverage(self, db, srcs=None):
         """({'total', 'indexed', 'no_text', 'pending', 'failed', 'passages'}, [(source, parked)] still to embed)."""

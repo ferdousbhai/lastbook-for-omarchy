@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Ferdous Bhai",
   "license": "MIT",
-  "description": "Search your offline survival library from anywhere on the desktop: type a question, see the best eight passages from Lastbook's manuals, videos and encyclopedias as you type, and press Enter to open that page in Lastbook. Everything is searched on this computer, with no network. Needs the lastbook-for-omarchy package and a library set up in it.",
+  "description": "Search your offline survival library from anywhere on the desktop: see top passages from manuals, videos, and encyclopedias as you type, and press Enter to open them in Lastbook. Runs offline with no network; requires lastbook-for-omarchy and a local library.",
   "kinds": ["panel", "bar-widget"],
   "entryPoints": {"panel": "plugin/SearchPanel.qml", "barWidget": "plugin/Widget.qml"},
   "barWidget": {

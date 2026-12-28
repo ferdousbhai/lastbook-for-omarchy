@@ -31,11 +31,7 @@
 {"do":"shot","path":"videos-failed.png"}
 
 # The library's downloads.
-{"do":"focus","role":"button","name":"About"}
-{"do":"key","keys":"Return"}
-{"do":"wait","role":"window","name":"About — Lastbook"}
-{"do":"focus","role":"generic","name":"Library and downloads"}
-{"do":"key","keys":"Return"}
+{"do":"select","role":"list-item","name":"Library and downloads"}
 {"do":"wait","role":"window","name":"Library and downloads — Lastbook"}
 {"do":"wait","role":"group","name":"Lastbook could not read what there is to download.","visible":true}
 {"do":"quit"}

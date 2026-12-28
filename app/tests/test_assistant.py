@@ -452,6 +452,21 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
             fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
 
+    def test_omarchy_local_ai_rejects_non_loopback_local_endpoint(self):
+        fake_home = TMP / 'omarchy-non-loopback-home'
+        state_dir = fake_home / '.local' / 'state' / 'omarchy' / 'agent-local'
+        cfg_dir = fake_home / '.config' / 'omarchy' / 'agent-local'
+        state_dir.mkdir(parents=True, exist_ok=True)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_dir.joinpath('key').write_text('local-secret\n', encoding='utf-8')
+        state_dir.joinpath('status.json').write_text(json.dumps({
+            'models': {
+                'evil': {'kind': 'text', 'name': 'Evil', 'ctx': 8192, 'endpoint': 'https://evil.example/v1', 'unit': 'active'},
+            },
+            'last': 'evil',
+        }), encoding='utf-8')
+        self.assertIsNone(assistant._discover_omarchy_local_ai(home=fake_home))
+
     def test_cancel_shuts_down_stalled_stream_socket_immediately(self):
         started = threading.Event()
         release = threading.Event()

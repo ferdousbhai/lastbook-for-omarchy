@@ -73,8 +73,8 @@ const STOP: &[&str] = &[
 ];
 
 const HELP_KINDS: &[(&str, &str)] = &[
-    ("bicycle_shop", "Bicycle shop"),
     ("beach", "Beach"),
+    ("bicycle_shop", "Bicycle shop"),
     ("camp_site", "Campsite"),
     ("car_repair", "Car repair"),
     ("chemist", "Drugstore / toiletries shop (may not sell medicines)"),
@@ -326,7 +326,7 @@ fn check_library(folder: &Path) -> Result<PathBuf, String> {
                 return Ok(cand);
             }
             return Err(format!(
-                "Lastbook cannot save in “{}”. Move the LastbookData folder somewhere you can save to, then choose it there.",
+                "Lastbook cannot save in “{}”. Move the LastbookData folder somewhere you can save to, then choose it there. Try: lastbook --data /path/to/LastbookData status",
                 folder_label(&cand)
             ));
         }
@@ -788,9 +788,19 @@ fn library_counts(lib: &Path, cat: &Catalog, zims: &[String]) -> Value {
     })
 }
 
+fn safe_cache_stem(raw: &str) -> String {
+    let mut s: String = raw.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect();
+    while s.contains("..") {
+        s = s.replace("..", "__");
+    }
+    let trimmed = s.trim_start_matches('.');
+    if trimmed.is_empty() { "doc".into() } else { trimmed.to_owned() }
+}
+
 fn page_texts(lib: &Path, r: &Value) -> Vec<String> {
     let rel = r["text_path"].as_str().map(str::to_owned).unwrap_or_else(|| format!("text/{}.txt", r["id"].as_str().unwrap_or("")));
-    let Ok(bytes) = fs::read(lib.join(rel)) else { return Vec::new() };
+    let Some(path) = crate::reader::library_text_file(lib, &rel) else { return Vec::new() };
+    let Ok(bytes) = fs::read(path) else { return Vec::new() };
     let text = String::from_utf8_lossy(&bytes);
     if text.contains("\n\x0c\n") {
         text.split("\n\x0c\n").map(str::to_owned).collect()
@@ -2531,13 +2541,13 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 match r["kind"].as_str().unwrap_or("") {
                     "pdf" | "html" | "pptx" => total_sources += 1,
                     "video" => {
-                        let has_vtt = r["captions"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|c| lib.join(c).is_file())
+                        let has_vtt = r["captions"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|c| crate::reader::library_text_file(&lib, c).is_some())
                             || cat
                                 .video_tx
                                 .get(r["path"].as_str().unwrap_or(""))
                                 .and_then(|tid| cat.by_id.get(tid))
                                 .and_then(|tx| tx["path"].as_str())
-                                .is_some_and(|p| lib.join(p).is_file());
+                                .is_some_and(|p| crate::reader::library_text_file(&lib, p).is_some());
                         if has_vtt {
                             total_sources += 1;
                         }
@@ -2758,7 +2768,9 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 return fail(&format!("{doc_id} is a video, not readable pages. Try: lastbook transcript {doc_id}"));
             }
             if kind == "transcript" {
-                let path = lib.join(r["path"].as_str().unwrap_or(""));
+                let Some(path) = crate::reader::library_text_file(&lib, r["path"].as_str().unwrap_or("")) else {
+                    return fail(&format!("{doc_id} has no readable file inside the library. Try: lastbook status"));
+                };
                 let text = fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 let mut out = head_record(r, &cat, &lib);
                 out.insert("texts".into(), json!([{"text": text}]));
@@ -2769,7 +2781,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             }
             let texts = page_texts(&lib, r);
             if texts.is_empty() {
-                let extra = if kind == "pdf" { ": lastbook page shows a PDF page as a picture" } else { "" };
+                let extra = if kind == "pdf" { format!(". Try: lastbook page {doc_id} 1") } else { String::new() };
                 return fail(&format!("{doc_id} has no text the engine can read{extra}"));
             }
             let total = texts.len();
@@ -2827,35 +2839,42 @@ fn run_inner(raw_args: &[String]) -> FastResult {
         "page" => {
             let (mut doc_id, mut page_num, mut out_arg, mut width) = (None::<String>, None::<i32>, None::<String>, 1200i32);
             let mut j = 0;
+            let mut end_opts = false;
             while j < rest.len() {
                 let a = rest[j];
-                match a {
-                    "--out" => {
-                        let Some(v) = rest.get(j + 1) else { return FastResult::Fallback };
-                        out_arg = Some((*v).to_owned());
-                        j += 2;
-                    }
-                    "--width" => {
-                        let Some(v) = rest.get(j + 1).and_then(|s| s.parse::<i32>().ok()).filter(|&n| (PAGE_WIDTH_MIN..=PAGE_WIDTH_MAX).contains(&n)) else {
-                            return FastResult::Fallback;
-                        };
-                        width = v;
-                        j += 2;
-                    }
-                    _ if a.starts_with('-') => return FastResult::Fallback,
-                    _ => {
-                        if doc_id.is_none() {
-                            doc_id = Some(a.to_owned());
-                        } else if page_num.is_none() {
-                            let Some(n) = a.parse::<i32>().ok().filter(|&n| (1..=100_000).contains(&n)) else {
+                if !end_opts && a == "--" {
+                    end_opts = true;
+                    j += 1;
+                    continue;
+                }
+                if !end_opts && a.starts_with('-') {
+                    match a {
+                        "--out" => {
+                            let Some(v) = rest.get(j + 1) else { return FastResult::Fallback };
+                            out_arg = Some((*v).to_owned());
+                            j += 2;
+                        }
+                        "--width" => {
+                            let Some(v) = rest.get(j + 1).and_then(|s| s.parse::<i32>().ok()).filter(|&n| (PAGE_WIDTH_MIN..=PAGE_WIDTH_MAX).contains(&n)) else {
                                 return FastResult::Fallback;
                             };
-                            page_num = Some(n);
-                        } else {
-                            return FastResult::Fallback;
+                            width = v;
+                            j += 2;
                         }
-                        j += 1;
+                        _ => return FastResult::Fallback,
                     }
+                } else {
+                    if doc_id.is_none() {
+                        doc_id = Some(a.to_owned());
+                    } else if page_num.is_none() {
+                        let Some(n) = a.parse::<i32>().ok().filter(|&n| (1..=100_000).contains(&n)) else {
+                            return FastResult::Fallback;
+                        };
+                        page_num = Some(n);
+                    } else {
+                        return FastResult::Fallback;
+                    }
+                    j += 1;
                 }
             }
             let (Some(doc_id), Some(page_num)) = (doc_id, page_num) else { return FastResult::Fallback };
@@ -2882,14 +2901,17 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             if page_num > max_pages {
                 return fail(&format!("Page {page_num} does not exist: the document has {max_pages} pages. Try: lastbook page {doc_id} {max_pages}"));
             }
-            let cache_file = data.join("derived/cache").join(format!("{}-{page_num}-{width}.png", r["id"].as_str().unwrap_or(&doc_id)));
+            let safe_id = safe_cache_stem(r["id"].as_str().unwrap_or(&doc_id));
+            let cache_file = data.join("derived/cache").join(format!("{safe_id}-{page_num}-{width}.png"));
             let png = if let Ok(bytes) = fs::read(&cache_file) {
                 bytes
             } else {
                 if !pdf::available() {
                     return FastResult::Fallback;
                 }
-                let pdf_path = lib.join(r["path"].as_str().unwrap_or(""));
+                let Some(pdf_path) = crate::reader::library_file(&lib, r["path"].as_str().unwrap_or("")) else {
+                    return fail(&format!("Could not draw page {page_num} of {doc_id} (file not in library)"));
+                };
                 let Some(bytes) = pdf::render_png(&pdf_path, page_num, width) else {
                     return fail(&format!("Could not draw page {page_num} of {doc_id} (PdfiumError)"));
                 };
@@ -2906,11 +2928,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
                 if let Err(e) = fs::create_dir_all(&pages_cache) {
                     return fail(&format!("Could not write {} ({e})", pages_cache.display()));
                 }
-                let safe: String = format!("{}-{page_num}-{width}", r["id"].as_str().unwrap_or(&doc_id))
-                    .chars()
-                    .map(|c| if c.is_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
-                    .collect();
-                pages_cache.join(format!("{safe}.png"))
+                pages_cache.join(format!("{safe_id}-{page_num}-{width}.png"))
             };
             if let Err(e) = fs::write(&dest, &png) {
                 return fail(&format!("Could not write {} ({e})", dest.display()));
@@ -2931,11 +2949,14 @@ fn run_inner(raw_args: &[String]) -> FastResult {
         "open" => {
             let (mut target, mut at, mut dry_run) = (None::<String>, None::<String>, false);
             let mut j = 0;
+            let mut end_opts = false;
             while j < rest.len() {
                 let a = rest[j];
-                if a == "--dry-run" {
+                if !end_opts && a == "--" {
+                    end_opts = true;
+                } else if !end_opts && a == "--dry-run" {
                     dry_run = true;
-                } else if a.starts_with('-') {
+                } else if !end_opts && a.starts_with('-') {
                     return FastResult::Fallback;
                 } else if target.is_none() {
                     target = Some(a.to_owned());
@@ -3132,7 +3153,23 @@ mod tests {
         assert_eq!(try_run(&argv(&["--data", &s, "place", "Mapton"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "read", "manual", "--pages", "1-2"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "open", "manual", "2", "--dry-run"])), Some(0));
+        assert_eq!(try_run(&argv(&["--data", &s, "open", "--dry-run", "--", "manual", "2"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "read", "missing"])), Some(1));
+
+        // HELP_KINDS stays sorted alphabetically (matching Python's sorted(S.HELP)).
+        let keys: Vec<&str> = HELP_KINDS.iter().map(|(k, _)| *k).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+
+        // Confinement: page_texts refuses path traversal and escaping symlinks.
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "CANARY").unwrap();
+        let esc = lib.join("text/escape.txt");
+        symlink(&outside, &esc).unwrap();
+        assert!(page_texts(&lib, &json!({"id": "x", "text_path": "../outside.txt"})).is_empty());
+        assert!(page_texts(&lib, &json!({"id": "escape"})).is_empty());
+        assert_eq!(safe_cache_stem("../../evil"), "______evil");
 
         // Non-fast commands and malformed flags fall back to Python.
         assert_eq!(try_run(&argv(&["--data", &s, "ask", "water"])), None);

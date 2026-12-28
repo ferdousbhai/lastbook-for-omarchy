@@ -37,6 +37,29 @@ def parts_refused(parts,folders=False):
  """Run on what a path really resolves to: a link can end at "x.info.json:s", which the name check alone would pass."""
  return name_refused(parts) or (folders and folder_refused(parts))
 
+def confined_file(root,rel,extra_folders=()):
+ """Resolve a library-relative file path strictly inside `root` (SERVED_FOLDERS + extra_folders), refusing path
+ traversal, escaping symlinks, hard links, hidden names, and auth/cookie metadata. Returns a Path or None."""
+ if not rel or not isinstance(rel,str) or '\0' in rel or '\\' in rel:return None
+ p=Path(rel)
+ if p.is_absolute() or not p.parts or any(part in ('','.', '..') for part in p.parts):return None
+ asked=p.parts
+ if parts_refused(asked,True):return None
+ allowed=SERVED_FOLDERS+tuple(extra_folders)
+ asked_lower='/'.join(x.lower() for x in asked)
+ if not any(asked_lower.startswith(f+'/') for f in allowed):return None
+ full=Path(root)/p
+ try:
+  st=os.stat(full)
+  if not os.path.isfile(full) or st.st_nlink>1:return None
+  real=os.path.realpath(full)
+  for folder in allowed:
+   parts=parts_below(real,os.path.realpath(Path(root)/folder))
+   if parts is not None:
+    return None if parts_refused((*folder.split('/'),*parts),True) else Path(real)
+ except (OSError,ValueError):return None
+ return None
+
 def zim_file(name):
  """The file behind a /zim/<name>/ address, after the same checks as any other file; ValueError if refused."""
  if not name or '\0' in name or Path(name).name!=name:raise ValueError('Invalid collection')

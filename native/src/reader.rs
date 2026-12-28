@@ -17,6 +17,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     rc::{Rc, Weak},
     time::Duration,
@@ -89,10 +90,73 @@ fn scrolled(value: f64, upper: f64, page: f64, by: f64) -> Option<f64> {
     ((to - value).abs() >= 1.0).then_some(to)
 }
 
-/// The file a catalog record names, inside the library: a record is not trusted to name a file anywhere else.
-pub(crate) fn library_file(library: &Path, path: &str) -> Option<PathBuf> {
+/// Folders inside `library-data/` that direct disk readers may open (matching `engine/library.py::SERVED_FOLDERS`).
+const SERVED_FOLDERS: &[&str] = &["documents", "pages", "videos", "videos-external", "transcripts", "metadata/videos", "courses", "collections", "assets"];
+/// Additional text folders readable by CLI helpers (`fast_cli`).
+const TEXT_FOLDERS: &[&str] = &["text", "documents", "pages", "videos", "videos-external", "transcripts", "metadata/videos", "courses", "collections", "assets"];
+
+fn library_parts_refused(parts: &[String]) -> bool {
+    let Some(last) = parts.last() else { return true };
+    if parts.iter().any(|p| p.starts_with('.')) {
+        return true;
+    }
+    let name = last.to_ascii_lowercase();
+    name.starts_with("video-auth") || name.contains("cookie") || name.ends_with(".info.json")
+}
+
+fn confined_library_file(library: &Path, path: &str, allowed: &[&str]) -> Option<PathBuf> {
+    if library.as_os_str().is_empty() || path.is_empty() || path.contains('\0') || path.contains('\\') {
+        return None;
+    }
     let rel = Path::new(path);
-    (!path.is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_)))).then(|| library.join(rel))
+    let mut asked_parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => asked_parts.push(s.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    if asked_parts.is_empty() || library_parts_refused(&asked_parts) {
+        return None;
+    }
+    let asked_joined = asked_parts.iter().map(|p| p.to_ascii_lowercase()).collect::<Vec<_>>().join("/");
+    if !allowed.iter().any(|f| asked_joined.starts_with(&format!("{f}/"))) {
+        return None;
+    }
+    let asked = library.join(rel);
+    let meta = std::fs::metadata(&asked).ok()?;
+    if !meta.is_file() || meta.nlink() > 1 {
+        return None;
+    }
+    let real = std::fs::canonicalize(&asked).ok()?;
+    for folder in allowed {
+        let Ok(folder_real) = std::fs::canonicalize(library.join(folder)) else { continue };
+        if let Ok(sub) = real.strip_prefix(&folder_real) {
+            let mut real_parts: Vec<String> = folder.split('/').map(str::to_owned).collect();
+            for comp in sub.components() {
+                match comp {
+                    Component::Normal(s) => real_parts.push(s.to_string_lossy().into_owned()),
+                    _ => return None,
+                }
+            }
+            if !library_parts_refused(&real_parts) {
+                return Some(real);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// The file a catalog record names, strictly confined to served folders inside the library (refusing path traversal,
+/// escaping symlinks, hard links, hidden files, and auth/cookie metadata).
+pub(crate) fn library_file(library: &Path, path: &str) -> Option<PathBuf> {
+    confined_library_file(library, path, SERVED_FOLDERS)
+}
+
+/// Like `library_file`, also permitting `text/` for CLI full-text reads.
+pub(crate) fn library_text_file(library: &Path, path: &str) -> Option<PathBuf> {
+    confined_library_file(library, path, TEXT_FOLDERS)
 }
 
 /// Text as find compares it: in lower case, every run of white space one space, so a phrase broken across lines in
@@ -1186,12 +1250,44 @@ mod tests {
 
     #[test]
     fn a_record_names_a_file_inside_the_library_only() {
-        let lib = Path::new("/lib");
-        assert_eq!(library_file(lib, "documents/a b.pdf"), Some(PathBuf::from("/lib/documents/a b.pdf")));
-        assert_eq!(library_file(lib, "/etc/passwd"), None);
-        assert_eq!(library_file(lib, "../outside.pdf"), None);
-        assert_eq!(library_file(lib, "documents/../../outside.pdf"), None);
-        assert_eq!(library_file(lib, ""), None);
+        let base = std::env::temp_dir().join(format!("lastbook-reader-confine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("library-data");
+        let ext = base.join("external-videos");
+        let outside = base.join("outside.pdf");
+        std::fs::create_dir_all(lib.join("documents")).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(&outside, b"%PDF-outside").unwrap();
+        let good = lib.join("documents/a b.pdf");
+        std::fs::write(&good, b"%PDF-good").unwrap();
+        let hidden = lib.join("documents/.secret.pdf");
+        std::fs::write(&hidden, b"x").unwrap();
+        let info = lib.join("documents/vid.info.json");
+        std::fs::write(&info, b"{}").unwrap();
+        let hard = lib.join("documents/hard.pdf");
+        std::fs::hard_link(&outside, &hard).unwrap();
+        let esc = lib.join("documents/escape.pdf");
+        std::os::unix::fs::symlink(&outside, &esc).unwrap();
+        std::os::unix::fs::symlink(&ext, lib.join("videos-external")).unwrap();
+        let ext_vid = ext.join("clip.mp4");
+        std::fs::write(&ext_vid, b"mp4").unwrap();
+        let ext_esc = ext.join("escape.mp4");
+        std::os::unix::fs::symlink(&outside, &ext_esc).unwrap();
+
+        assert_eq!(library_file(&lib, "documents/a b.pdf"), Some(std::fs::canonicalize(&good).unwrap()));
+        assert_eq!(library_file(&lib, "videos-external/clip.mp4"), Some(std::fs::canonicalize(&ext_vid).unwrap()));
+        assert_eq!(library_file(&lib, "/etc/passwd"), None);
+        assert_eq!(library_file(&lib, "../outside.pdf"), None);
+        assert_eq!(library_file(&lib, "documents/../../outside.pdf"), None);
+        assert_eq!(library_file(&lib, ""), None);
+        assert_eq!(library_file(&lib, "documents/escape.pdf"), None);
+        assert_eq!(library_file(&lib, "documents/hard.pdf"), None);
+        assert_eq!(library_file(&lib, "documents/.secret.pdf"), None);
+        assert_eq!(library_file(&lib, "documents/vid.info.json"), None);
+        assert_eq!(library_file(&lib, "videos-external/escape.mp4"), None);
+        assert_eq!(library_file(&lib, "catalog.json"), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

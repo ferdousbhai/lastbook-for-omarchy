@@ -68,6 +68,7 @@ bin/test-deps                                           => everything
 
 # What always runs covers these, or nothing does.
 README.md                                               => nothing
+AGENTS.md                                               => nothing
 CONTRIBUTING.md                                         => nothing
 CODE_OF_CONDUCT.md                                      => nothing
 THIRD_PARTY_NOTICES.md                                  => nothing

@@ -321,9 +321,6 @@ impl Browse {
                 &glib::markup_escape_text(&tr("Based on Lastbook (lastbook.org), MIT. The look follows Strata (github.com/lgse/strata), MIT; the icons are Lucide's, ISC. Encyclopedias by Kiwix and their contributors. Map data © OpenStreetMap contributors (ODbL), tiles from Protomaps; place names from GeoNames (CC BY 4.0). Each document keeps its own licence: see Sources and permissions in the library.")),
                 &tr!("Lastbook for Omarchy {}", app_version(&me.app)),
             ));
-            let m = card(&tr("Library and downloads"), "", "", None);
-            activate(&m, me.app.clone(), Some(Route::Section("manage")));
-            me.about.append(&m);
             if let Some(src) = lib["sources"].as_str() {
                 let c = card(&tr("Sources and permissions"), "", &tr("Where every document came from, and its licence"), None);
                 activate(&c, me.app.clone(), Some(Route::Read { doc: src.to_owned(), page: 1 }));

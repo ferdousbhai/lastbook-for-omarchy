@@ -71,6 +71,7 @@ bin/test-deps                             everything
 # link, which tests/plugin_test.sh checks), which nothing builds, ships or tests: the
 # skill the command installs is skills/, above.
 README.md                                 nothing
+AGENTS.md                                 nothing
 CONTRIBUTING.md                           nothing
 CODE_OF_CONDUCT.md                        nothing
 THIRD_PARTY_NOTICES.md                    nothing

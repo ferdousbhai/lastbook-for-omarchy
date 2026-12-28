@@ -4,6 +4,7 @@
 set -euo pipefail
 root=${1:?artifact root required} commit=${2:?source commit required} output=${3:?output required} version=${4:?pkgver-pkgrel required}
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source commit' >&2; exit 1; }
+# shellcheck source=packaging/arch/PKGBUILD
 source "$(dirname "$0")/../packaging/arch/PKGBUILD"
 files=()
 shopt -s nullglob

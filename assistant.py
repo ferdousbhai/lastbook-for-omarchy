@@ -226,6 +226,14 @@ def _read_key_file(path):
     return val
 
 
+def _is_loopback_url(url):
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ('http', 'https') and (parsed.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
+
+
 def _discover_omarchy_local_ai(home=None):
     """Discover a configured `omarchy-local-ai` local or paired text model (matching Ghost & Algorave)."""
     home_dir = Path(home) if home is not None else Path.home()
@@ -274,9 +282,12 @@ def _discover_omarchy_local_ai(home=None):
         endpoint = str(entry.get('endpoint') or '').strip()
         if not isinstance(ctx, int) or ctx < 1024 or not endpoint:
             return None
+        url = _normalize_base_url(endpoint)
+        if not _is_loopback_url(url):
+            return None
         return {
             'available': True,
-            'url': _normalize_base_url(endpoint),
+            'url': url,
             'model': str(entry.get('name') or recipe),
             'vision': bool(entry.get('vision')),
             '_model_id': recipe,

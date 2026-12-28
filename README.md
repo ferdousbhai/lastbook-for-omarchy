@@ -26,7 +26,7 @@ Build from checkout (needs Rust): `cd packaging/arch && makepkg -si`. Uninstall:
 
 ## CLI and agent skill
 
-Lastbook has no built-in AI; your existing agent (Claude Code, Codex, local models via `omarchy-local-ai`) queries the same library via JSON stdout with no window:
+Query the same offline library from the terminal or any coding agent (Claude Code, Codex, local models via `omarchy-local-ai`) via JSON stdout with no window:
 
 ```bash
 lastbook search "treat a burn" --read             # ranked passages; --read adds full page text for top 4 PDF hits
@@ -36,15 +36,16 @@ lastbook page med-443ae5cfaa6ecc68 38             # render 1 PDF page to PNG (~/
 lastbook transcript VIDEO_ID --query "tinder"     # timed transcript cues
 lastbook place "Denpasar" --nearby hospital       # town or "LAT,LON" + nearest help from installed street maps
 lastbook guides; lastbook guide hurt              # list situation guides; inspect one guide's cited pages
+lastbook ask "how long to boil water"             # grounded answer via local model (or --json)
 lastbook status                                   # library counts, meaning-search state, installed maps
 lastbook open med-443ae5cfaa6ecc68 38             # open window at doc/page or route (guide:hurt, search:burns)
 ```
 
 `lastbook --help` lists all flags. Exit codes: `0` on success (including no matches), `1` on any error (one line on stderr). `--data FOLDER` selects another library. Commands run safely beside an open window, never modify `library-data/`, and never touch the network. `~/.local/share/Lastbook/library` stays symlinked to the active `library-data/` for `grep`/`jq`. See [docs/ENGINE.md](docs/ENGINE.md#cli-and-agent-skill) for the `search --serve` protocol.
 
-**Agent skill**: `skills/lastbook/SKILL.md` is embedded in the binary and opt-in (`lastbook skill install`, or pass `--with-skill` to `install.sh`). Once installed into `~/.agents/skills/lastbook` (symlinked from `~/.claude/skills` and `~/.codex/skills`), it stays updated on subsequent runs while leaving third-party skills untouched. Manage with `lastbook skill` (print), `lastbook skill install`, and `lastbook skill uninstall`.
+The embedded agent skill (`skills/lastbook/SKILL.md`) is opt-in via `lastbook skill install` or `install.sh --with-skill`. Once installed into `~/.agents/skills/lastbook` (symlinked from `~/.claude/skills` and `~/.codex/skills`), it stays updated on subsequent runs while leaving third-party skills untouched. Manage it with `lastbook skill` (print), `lastbook skill install`, and `lastbook skill uninstall`.
 
-**Meaning-search index**: built in the background by the `lastbook-index` systemd user service via Recall (1+ hours for a new library; foreground: `lastbook index`). Disable: `systemctl --user mask lastbook-index.service lastbook-index.path`.
+The `lastbook-index` systemd user service builds the meaning-search index in the background via Recall (1+ hours for a new library; foreground: `lastbook index`). Disable it with `systemctl --user mask lastbook-index.service lastbook-index.path`.
 
 ## Omarchy shell plugin
 
@@ -132,13 +133,13 @@ Matches the in-app overlay (`?`, `F1`, defined in `native/src/ui.rs`). Single-le
 | `manifest.json`, `plugin/` | Omarchy shell search panel (`SearchPanel.qml`, `PanelCard.qml`, `Backend.qml`, `Widget.qml`, `i18n/`). Installed directly from git, not via pacman. |
 | `docs/` | Pipe/API/search spec ([ENGINE.md](docs/ENGINE.md)), setup contract ([SETUP-API.md](docs/SETUP-API.md)), offline map design ([MAPS.md](docs/MAPS.md)). |
 
-**Language**: the window tracks Omarchy's region language live (including RTL) from `native/src/i18n/en.json`; library sources and curated guides remain in their source language; CLI output is English.
+The window tracks Omarchy's region language live (including RTL) from `native/src/i18n/en.json`; library sources and curated guides stay in their source language, and CLI output is English.
 
-**Excluded from git**: `library-data/` (large third-party packs), generated maps and `derived/`, signing/release artifacts, and personal data (`scan_package.py` rejects home-folder paths).
+Git excludes `library-data/` (large third-party packs), generated maps and `derived/`, signing and release artifacts, and personal data (`scan_package.py` rejects home-folder paths).
 
 ## Development, build, and tests
 
-**Run from source** (needs Arch Python >= 3.14, `python-numpy`, Rust, and PKGBUILD `depends`):
+Run from source with Arch Python >= 3.14, `python-numpy`, Rust, and the PKGBUILD `depends`:
 
 ```bash
 cargo build --manifest-path native/Cargo.toml
@@ -147,7 +148,7 @@ LASTBOOK_DEV=1 PYTHONPATH=$(bin/test-deps) native/target/debug/lastbook --data /
 
 `bin/test-deps` unpacks the PKGBUILD's pinned `libzim` and `pypdfium2` wheels and prints their path. `LASTBOOK_DEV=1` lets both Python and `native/src/pdf.rs` (`libpdfium.so`) load from `PYTHONPATH`. Without `--data`, lookup checks `LASTBOOK_DATA`, `settings.json`, then `~/.local/share/Lastbook/LastbookData`, opening setup if none exists (`app/main.py`).
 
-**Tests** (run fully offline without a real library):
+All test suites run fully offline without a real library:
 
 ```bash
 bin/test                         # window (cargo test + Broadway QA in native/dev/qa) + engine (unittest)
@@ -158,7 +159,9 @@ bin/check --changed [BASE]       # scoped by bin/check-changed.rules (--list pri
 
 Broadway QA fails on any GLib warning. `tests/plugin_test.sh` runs the real QML panel offscreen in Quickshell against a fake `lastbook`; `QT_SCALE_FACTOR=2 tests/plugin_test.sh --look DIR` regenerates `preview.png` (`list.png`). Search quality benchmarks run against a real data folder via `tools/eval/run.py` ([docs/ENGINE.md](docs/ENGINE.md#search)).
 
-**Packaging and releases**: `packaging/arch/PKGBUILD` builds from `git archive HEAD` (`cargo build --release --locked` + pinned `libzim`/`pypdfium2` wheels). Inspect a built package with `python3 packaging/arch/scan_package.py <pkg.tar.zst>`. Release order:
+### Packaging and releases
+
+`packaging/arch/PKGBUILD` builds from `git archive HEAD` (`cargo build --release --locked` + pinned `libzim`/`pypdfium2` wheels). Inspect a built package with `python3 packaging/arch/scan_package.py <pkg.tar.zst>`. Release order:
 
 1. Write `packaging/release-notes.md` for `v<version>`.
 2. If `install.sh` changed, update the version and SHA-256 in `README.md` (and release notes); `tests/install_test.sh` and `bin/release` enforce this.

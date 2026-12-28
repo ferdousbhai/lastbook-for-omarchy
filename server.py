@@ -927,15 +927,27 @@ def png_bytes(rgb):
 PAGE_WIDTH_MIN, PAGE_WIDTH_MAX = 160, 4096  # aligned with native/src/reader.rs (4,096 px max rendered page side)
 
 
+def _safe_cache_stem(raw):
+    stem = re.sub(r'[^A-Za-z0-9_.-]', '_', str(raw))
+    while '..' in stem:
+        stem = stem.replace('..', '__')
+    stem = stem.lstrip('.')
+    return stem or 'doc'
+
+
 def render_page(r, n, width):
     if not isinstance(width, int) or isinstance(width, bool) or not PAGE_WIDTH_MIN <= width <= PAGE_WIDTH_MAX:
         raise ValueError(f'width must be an integer from {PAGE_WIDTH_MIN} to {PAGE_WIDTH_MAX}')
+    pdf_path = library.confined_file(LIB, r.get('path') or '')
+    if pdf_path is None:
+        raise FileNotFoundError(f"PDF file outside library: {r.get('id')}")
     CACHE.mkdir(parents=True, exist_ok=True)
-    out = CACHE / f"{r['id']}-{n}-{width}.png"
+    stem = _safe_cache_stem(r['id'])
+    out = CACHE / f"{stem}-{n}-{width}.png"
     if not out.exists():
         import pypdfium2
         with _pdf_lock:
-            pdf = pypdfium2.PdfDocument(str(LIB / r['path']))
+            pdf = pypdfium2.PdfDocument(str(pdf_path))
             try:
                 page = pdf[n - 1]
                 # width is the longer side, as pdftoppm -scale-to did
@@ -943,7 +955,7 @@ def render_page(r, n, width):
                 data = png_bytes(bitmap.to_numpy())
             finally:
                 pdf.close()
-        tmp = CACHE / f".{r['id']}-{n}-{width}-{threading.get_ident()}.tmp"
+        tmp = CACHE / f".{stem}-{n}-{width}-{threading.get_ident()}.tmp"
         tmp.write_bytes(data)
         os.replace(tmp, out)
         return data
@@ -952,8 +964,11 @@ def render_page(r, n, width):
 
 def vtt_cues(path):
     """A caption file's cues without their repeats, merged into ~sentence chunks."""
+    safe = library.confined_file(LIB, path)
+    if safe is None:
+        return []
     out = []
-    for at, t in retrieval.said(LIB / path):
+    for at, t in retrieval.said(safe):
         if out and at - out[-1]['t'] < 12 and len(out[-1]['text']) < 220:
             out[-1]['text'] += ' ' + t
         else:

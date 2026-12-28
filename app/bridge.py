@@ -396,9 +396,10 @@ class Bridge:
 
     # ---- PDFs, as pictures
     def pdf_page(self, path, real, n):
-        rec = self.server.catalog()['by_path'].get(path.lstrip('/'))
+        rel = urllib.parse.unquote(path).lstrip('/')
+        rec = self.server.catalog()['by_path'].get(rel)
         if not rec or rec.get('kind') != 'pdf':     # a file a course page links to, with no entry of its own
-            rec = {'id': 'file-' + hashlib.sha256(path.encode()).hexdigest()[:32], 'path': real}
+            rec = {'id': 'file-' + hashlib.sha256(path.encode()).hexdigest()[:32], 'path': rel}
         return self.server.render_page(rec, n, PDF_WIDTH)
 
     def _pdf_page_sizes(self, real):

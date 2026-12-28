@@ -41,7 +41,9 @@ The window serves non-HTML static library assets (`native/src/web.rs`, enforcing
 | `/zim/<file>/<article>` | ZIM article with scripts and external links stripped (`engine/saved_pages.py`) |
 | `/documents/...`, `/pages/...`, `/videos/...`, etc. | Library files; saved HTML sanitized, PDFs replaced with script-free HTML + lazy `?pdf-page=N` PNGs (`bridge._answer_pdf`), videos capped at first 8 MiB (`VIDEO_PIECE`) |
 
-**File confinement and web sandbox**: `engine/library.py::file_ok` resolves symlinks via `realpath` and restricts reads to `SERVED_FOLDERS` (`documents`, `pages`, `videos`, `videos-external`, `transcripts`, `metadata/videos`, `courses`, `collections`, `assets`) plus root `reader.css`. Refuses hard links (`st_nlink > 1`), hidden paths, `*cookie*`, `video-auth*`, `*.info.json`, and `tools`/`logs`/`work`/`runtime`. `native/src/web.rs` renders HTML in an ephemeral WebKitGTK 6 view with JS disabled and all non-`lastbook:` URLs blocked.
+### File confinement and web sandbox
+
+`engine/library.py::file_ok` resolves symlinks via `realpath` and restricts reads to `SERVED_FOLDERS` (`documents`, `pages`, `videos`, `videos-external`, `transcripts`, `metadata/videos`, `courses`, `collections`, `assets`) plus root `reader.css`. It refuses hard links (`st_nlink > 1`), hidden paths, `*cookie*`, `video-auth*`, `*.info.json`, and `tools`/`logs`/`work`/`runtime`. `native/src/web.rs` renders HTML in an ephemeral WebKitGTK 6 view with JS disabled and all non-`lastbook:` URLs blocked.
 
 ## Search
 

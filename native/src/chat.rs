@@ -903,7 +903,7 @@ fn step_text(ev: &Value) -> String {
             tr!("Searched “{}” — {}", s(&a["query"]), omui::trn!("{n} passages", n))
         }
         "read" | "read_pages" | "read_article" | "get_timed_transcript" | "get_guide" if r["error"].is_null() => {
-            let kind = r["kind"].as_str().unwrap_or_else(|| match name {
+            let kind = r["kind"].as_str().unwrap_or(match name {
                 "read_article" => "article",
                 "get_timed_transcript" => "video",
                 "get_guide" => "guide",

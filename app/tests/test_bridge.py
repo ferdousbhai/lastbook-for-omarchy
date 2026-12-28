@@ -277,6 +277,17 @@ class Both:
         self.assertEqual(self.get('/pages/hl2.txt').status, 404)
         self.assertEqual(self.get('/documents/plain.txt').status, 200)
 
+    def test_confined_file_and_render_page_refuse_escapes(self):
+        self.assertIsNone(server.library.confined_file(fixture.LIB, '../outside-canary.txt'))
+        self.assertIsNone(server.library.confined_file(fixture.LIB, 'documents/out.txt'))
+        self.assertIsNone(server.library.confined_file(fixture.LIB, 'documents/hl.txt'))
+        self.assertIsNone(server.library.confined_file(fixture.LIB, 'documents/.hidden'))
+        self.assertIsNotNone(server.library.confined_file(fixture.LIB, 'documents/plain.txt'))
+        self.assertEqual(server._safe_cache_stem('../../evil'), '______evil')
+        with self.assertRaises(FileNotFoundError):
+            server.render_page({'id': '../evil', 'path': 'documents/out.txt'}, 1, 320)
+        self.assertEqual(server.page_texts({'id': 'escape', 'text_path': '../outside-canary.txt'}), [])
+
     def test_the_engine_sees_the_path_and_no_header_of_the_caller(self):
         got = json.loads(self.get('/api/t/echo?a=1').body)
         self.assertEqual(got['path'], '/api/t/echo?a=1')

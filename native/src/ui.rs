@@ -695,7 +695,7 @@ impl App {
         let first_id = navs[0].id.clone();
         drop(navs);
         let heading = gtk::Label::builder()
-            .label(&tr("Encyclopedias"))
+            .label(tr("Encyclopedias"))
             .xalign(0.0)
             .wrap(true)
             .css_classes(["sidebar-heading"])
