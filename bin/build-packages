@@ -11,7 +11,7 @@ if (( EUID == 0 )); then
   [[ ${LASTBOOK_ARCH_ROOT:-} == 1 ]] || { echo 'Run as a regular Arch user.' >&2; exit 1; }
   # Install only build/link/scan dependencies; makepkg runs with --nodeps and runtime-only
   # depends (GStreamer/ffmpeg plugins, numpy) are never executed during packaging or scanning.
-  pacman -S --noconfirm --needed base-devel "${makedepends[@]}" python glib2 gtk4 webkitgtk-6.0 sqlite gcc-libs
+  pacman -S --noconfirm --needed base-devel "${makedepends[@]}" python glib2 gtk4 webkitgtk-6.0 sqlite libgcc libstdc++
   pacman -Scc --noconfirm
   # Arch installs rustc under /usr, so sccache hashes all of /usr/lib/*.so and invalidates
   # the Rust cache on any unrelated library update. Isolate rustc's sysroot to rust/LLVM libs.
