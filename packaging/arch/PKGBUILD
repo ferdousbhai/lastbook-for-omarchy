@@ -19,13 +19,13 @@ options=('!debug' '!lto' '!strip')
 # Not in the Arch repositories: the ZIM reader and PDFium's bindings, as published on PyPI (pinned files, checked here).
 # pypdfium2's bitmap.to_numpy() is why the engine needs numpy (server.py draws PDF pages through it).
 source_x86_64=("https://files.pythonhosted.org/packages/52/bd/a87402490110377c1411ef83b802f64ac1cc76ab7654ce1802a8b42ac9a7/libzim-4.1.0-cp311-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-  "https://files.pythonhosted.org/packages/c8/e5/2e668bc1bc6fe22f9006694b5571a2dd2c9b874d6a21d16ee839c8f7f6ea/pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
+  "https://files.pythonhosted.org/packages/b9/53/cd274fdf1992f05bfd748f9b59748857367bb7782f4105ad18d867464b0d/pypdfium2-5.16.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl")
 sha256sums_x86_64=('cd26c60e90a2d7f619a6db98e89892d1f429cdbb80d47a4318a659b1d985db1f'
-  'dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37')
+  'd0267f03985910f8e43e7b59047a8e89a26c64d842c7f30e3328f560edcb2f98')
 source_aarch64=("https://files.pythonhosted.org/packages/cb/2b/4a36963684f181b023cfd9be3db930ae817a437a9bac788d8b2e89bc1c31/libzim-4.1.0-cp311-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
-  "https://files.pythonhosted.org/packages/03/1f/7a18e64c50049dce8512239bcdb9f8469d0a0c352dd42ae85b6b01d143f8/pypdfium2-5.15.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl")
+  "https://files.pythonhosted.org/packages/fa/93/101c80a8f2b543078d65321a0ccc3f4ce97f7d1f9d19cdf3f1de02085221/pypdfium2-5.16.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl")
 sha256sums_aarch64=('791fccae1b3364c310320326dfea0277bc4677cb72719472ab9591750dd4a5e8'
-  'dd46e93c0c3a73f6cea8489baff6d77a5d0759dd53fbbce0aeb49c91830176fc')
+  '79cdfe0c2eb9c51748742f644530493199f7e3714a4eff906e895ac2b7c447cc')
 noextract=("${source_x86_64[@]##*/}" "${source_aarch64[@]##*/}")
 
 prepare() {
