@@ -1100,7 +1100,7 @@ def _cli_system_prompt(cli_hint):
         '1. Prefetched library passages with bracketed keys like [S1] are attached to the latest user message — '
         'answer straight away if they cover the question, citing those exact keys so links open inside Lastbook. '
         f'If you need additional pages, guides, or offline map lookups, run `{cli_hint} search ... --read`, '
-        f'`{cli_hint} read DOC_ID --pages ...`, `{cli_hint} guide ID`, or `{cli_hint} place "TOWN" --nearby hospital,clinic`. '
+        f'`{cli_hint} read DOC_ID --pages ...`, `{cli_hint} guide [ID]`, or `{cli_hint} place "TOWN" --nearby hospital,clinic`. '
         'Never open a window (`lastbook open`).'
     )
     return SYSTEM.replace(_SYSTEM_RULE_1_PLACES, cli_rule_1)

@@ -35,7 +35,7 @@ lastbook read med-443ae5cfaa6ecc68 --pages 37,38  # text of PDF pages, ZIM artic
 lastbook page med-443ae5cfaa6ecc68 38             # render 1 PDF page to PNG (~/.cache/Lastbook/pages or --out)
 lastbook transcript VIDEO_ID --query "tinder"     # timed transcript cues
 lastbook place "Denpasar" --nearby hospital       # town or "LAT,LON" + nearest help from installed street maps
-lastbook guides; lastbook guide hurt              # list situation guides; inspect one guide's cited pages
+lastbook guide [hurt]                             # list situation guides, or inspect one guide's cited pages
 lastbook ask "how long to boil water"             # grounded answer via local model (or --json)
 lastbook status                                   # library counts, meaning-search state, installed maps
 lastbook open med-443ae5cfaa6ecc68 38             # open window at doc/page or route (guide:hurt, search:burns)

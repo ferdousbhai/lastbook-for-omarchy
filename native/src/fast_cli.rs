@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Rust read-only CLI fast-path: answers `search` (and `search --serve`), `place` (including `--nearby`), `status`,
-//! `guides`, `guide`, `read`, `page`, and `open` directly over `search.sqlite`, `world-places.sqlite`, `regions-*.mbtiles`,
+//! `guide`, `read`, `page`, and `open` directly over `search.sqlite`, `world-places.sqlite`, `regions-*.mbtiles`,
 //! `catalog.json`, and PDFium — lazily booting Python (`app/cli.py`) only for ZIM encyclopedias, Recall semantic search,
 //! Setup staged switches, map offers, `transcript`, `ask`, and `index`.
 
@@ -1247,9 +1247,9 @@ fn search_keyword(
     if !scores {
         if hit_count == 0 {
             let hint = if kind != "any" {
-                format!("No matches (0) for kind={kind}. Retry with manual terminology, drop --kind, or check: lastbook guides")
+                format!("No matches (0) for kind={kind}. Retry with manual terminology, drop --kind, or check: lastbook guide")
             } else {
-                "No matches (0). Retry with manual terminology (e.g. \"hemorrhage\" for \"bleeding\"), split sub-questions, or check: lastbook guides".into()
+                "No matches (0). Retry with manual terminology (e.g. \"hemorrhage\" for \"bleeding\"), split sub-questions, or check: lastbook guide".into()
             };
             out.insert("hint".into(), Value::String(hint));
         } else if hit_count >= limit {
@@ -1992,18 +1992,17 @@ fn say_shown(command: &str, out: &Value) {
                 }
             }
         }
-        "guides" => {
+        "guide" => {
             if let Some(arr) = out["guides"].as_array() {
                 for g in arr {
                     let id = format!("guide:{}", g["id"].as_str().unwrap_or(""));
                     items.push(source_item("listed", &id, g["title"].as_str().unwrap_or(""), Some("Guides"), g["short"].as_str()));
                 }
+            } else {
+                let id = format!("guide:{}", out["id"].as_str().unwrap_or(""));
+                let text = out["short"].as_str().filter(|s| !s.is_empty()).or_else(|| out["intro"].as_str());
+                items.push(source_item("read", &id, out["title"].as_str().unwrap_or(""), Some("Guides"), text));
             }
-        }
-        "guide" => {
-            let id = format!("guide:{}", out["id"].as_str().unwrap_or(""));
-            let text = out["short"].as_str().filter(|s| !s.is_empty()).or_else(|| out["intro"].as_str());
-            items.push(source_item("read", &id, out["title"].as_str().unwrap_or(""), Some("Guides"), text));
         }
         _ => {}
     }
@@ -2590,42 +2589,35 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             let _ = print_json(&val);
             FastResult::Exit(0)
         }
-        "guides" => {
-            if !rest.is_empty() {
-                return FastResult::Fallback;
-            }
-            match resolve_library(data_arg.as_deref()) {
-                ResolvedLibrary::Ok(_) => {}
-                ResolvedLibrary::Failed(e) => return fail(&e),
-                ResolvedLibrary::Fallback => return FastResult::Fallback,
-            }
-            let guides: Vec<Value> = load_topics()
-                .into_iter()
-                .filter(|t| t.get("error").is_none())
-                .map(|t| {
-                    json!({
-                        "id": t["id"],
-                        "title": t.get("title").cloned().unwrap_or(Value::Null),
-                        "short": t.get("short").cloned().unwrap_or(Value::Null),
-                        "mode": t.get("mode").cloned().unwrap_or(Value::Null),
-                        "keywords": t.get("keywords").cloned().unwrap_or_else(|| json!([])),
-                    })
-                })
-                .collect();
-            let val = json!({"guides": guides});
-            let _ = print_json(&val);
-            say_shown("guides", &val);
-            FastResult::Exit(0)
-        }
         "guide" => {
-            if rest.len() != 1 || rest[0].starts_with('-') {
-                return FastResult::Fallback;
-            }
-            let gid = rest[0];
+            let gid = match rest.as_slice() {
+                [] => None,
+                [id] if !id.starts_with('-') => Some(*id),
+                _ => return FastResult::Fallback,
+            };
             let data = match resolve_library(data_arg.as_deref()) {
                 ResolvedLibrary::Ok(d) => d,
                 ResolvedLibrary::Failed(e) => return fail(&e),
                 ResolvedLibrary::Fallback => return FastResult::Fallback,
+            };
+            let Some(gid) = gid else {
+                let guides: Vec<Value> = load_topics()
+                    .into_iter()
+                    .filter(|t| t.get("error").is_none())
+                    .map(|t| {
+                        json!({
+                            "id": t["id"],
+                            "title": t.get("title").cloned().unwrap_or(Value::Null),
+                            "short": t.get("short").cloned().unwrap_or(Value::Null),
+                            "mode": t.get("mode").cloned().unwrap_or(Value::Null),
+                            "keywords": t.get("keywords").cloned().unwrap_or_else(|| json!([])),
+                        })
+                    })
+                    .collect();
+                let val = json!({"guides": guides});
+                let _ = print_json(&val);
+                say_shown("guide", &val);
+                return FastResult::Exit(0);
             };
             let lib = data.join("library-data");
             let cat = match Catalog::load(&lib) {
@@ -2634,7 +2626,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
             };
             let zims: HashSet<String> = zim_names(&lib).into_iter().collect();
             let Some(topic) = load_topics().into_iter().find(|t| t["id"].as_str() == Some(gid)) else {
-                return fail(&format!("No guide with id '{gid}'. Try: lastbook guides"));
+                return fail(&format!("No guide with id '{gid}'. Try: lastbook guide"));
             };
             let here_items = |arr: Option<&Vec<Value>>| -> Vec<Value> {
                 arr.into_iter()
@@ -3151,6 +3143,10 @@ mod tests {
         let argv = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert_eq!(try_run(&argv(&["--data", &s, "search", "boil", "--keyword-only"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "place", "Mapton"])), Some(0));
+        assert_eq!(try_run(&argv(&["--data", &s, "guide"])), Some(0));
+        assert_eq!(try_run(&argv(&["--data", &s, "guide", "hurt"])), Some(0));
+        assert_eq!(try_run(&argv(&["--data", &s, "guide", "nope"])), Some(1));
+        assert_eq!(try_run(&argv(&["--data", &s, "guides"])), None);
         assert_eq!(try_run(&argv(&["--data", &s, "read", "manual", "--pages", "1-2"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "open", "manual", "2", "--dry-run"])), Some(0));
         assert_eq!(try_run(&argv(&["--data", &s, "open", "--dry-run", "--", "manual", "2"])), Some(0));

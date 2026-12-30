@@ -49,11 +49,12 @@ UNKNOWN_COMMAND_HINTS = {
     'view': 'Try: lastbook read <DOC_ID> --pages 1-2',
     'article': 'Try: lastbook read "zim:FILE.zim/Article"',
     'doc': 'Try: lastbook read <DOC_ID> --pages 1-2',
-    'list': 'Try: lastbook guides  (or: lastbook status)',
-    'ls': 'Try: lastbook guides  (or: lastbook status)',
-    'topics': 'Try: lastbook guides',
+    'guides': 'Try: lastbook guide',
+    'list': 'Try: lastbook guide  (or: lastbook status)',
+    'ls': 'Try: lastbook guide  (or: lastbook status)',
+    'topics': 'Try: lastbook guide',
     'catalog': 'Try: lastbook status',
-    'browse': 'Try: lastbook guides',
+    'browse': 'Try: lastbook guide',
     'map': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
     'nearby': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
     'hospital': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
@@ -80,8 +81,7 @@ COMMAND_HINTS = {
     'page': 'Try: lastbook page <DOC_ID> 1 --width 1200',
     'transcript': 'Try: lastbook transcript <VIDEO_ID> --query "<words>" --limit 30',
     'place': 'Try: lastbook place "TOWN, REGION" --nearby hospital,clinic,doctors',
-    'guides': 'Try: lastbook guides',
-    'guide': 'Try: lastbook guides  (then: lastbook guide hurt)',
+    'guide': 'Try: lastbook guide  (or: lastbook guide hurt)',
     'ask': 'Try: lastbook ask "<question>" --json',
     'status': 'Try: lastbook status',
     'index': 'Try: lastbook index',
@@ -94,10 +94,27 @@ class Failed(Exception):
 
 
 class Parser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        self._argv = list(sys.argv[1:] if args is None else args)
+        return super().parse_args(args, namespace)
+
+    def _invoked_command(self):
+        argv = getattr(self, '_argv', None) or []
+        i = 0
+        while i < len(argv):
+            if argv[i] == '--data':
+                i += 2
+                continue
+            if argv[i].startswith('--data='):
+                i += 1
+                continue
+            return argv[i] if argv[i] in COMMAND_HINTS else None
+        return None
+
     def error(self, message):
         one_line = ' '.join(str(message).split())
         if 'Try:' not in one_line:
-            cmd = self.prog.split()[-1] if ' ' in self.prog else None
+            cmd = self.prog.split()[-1] if ' ' in self.prog else self._invoked_command()
             if cmd in COMMAND_HINTS:
                 hint = COMMAND_HINTS[cmd]
             else:
@@ -105,7 +122,7 @@ class Parser(argparse.ArgumentParser):
                 bad = m.group(1) if m else ''
                 hint = UNKNOWN_COMMAND_HINTS.get(
                     bad,
-                    'Try: lastbook --help  (commands: search, read, page, transcript, place, guides, guide, ask, status, open)',
+                    'Try: lastbook --help  (commands: search, read, page, transcript, place, guide, ask, status, open)',
                 )
             one_line = f'{one_line}. {hint}'
         print(f'lastbook: {one_line}', file=sys.stderr)
@@ -177,8 +194,7 @@ def parser():
     cmd('page', (['doc_id'], {}), (['page'], {'type': bounded(1, 100000)}), (['--out'], {}), (['--width'], {'type': bounded(PAGE_WIDTH_MIN, PAGE_WIDTH_MAX), 'default': 1200}))
     cmd('transcript', (['video_id'], {}), (['--query'], {}), (['--limit'], {'type': bounded(1), 'default': None}))
     cmd('place', (['query'], {}), (['--nearby'], {}), (['--limit'], {'type': bounded(1), 'default': None}))
-    cmd('guides')
-    cmd('guide', (['id'], {}))
+    cmd('guide', (['id'], {'nargs': '?'}))
     cmd('ask', (['question'], {}), (['--json'], {'action': 'store_true', 'dest': 'as_json'}), (['--model'], {}), (['--url'], {}),
         (['--backend'], {'choices': ('auto', 'local', 'cloud')}))
     cmd('status')
@@ -288,9 +304,9 @@ def search(S, a, served=False):
         hit_count = len(out['results'])
         if hit_count == 0:
             if a.kind != 'any':
-                out['hint'] = f'No matches (0) for kind={a.kind}. Retry with manual terminology, drop --kind, or check: lastbook guides'
+                out['hint'] = f'No matches (0) for kind={a.kind}. Retry with manual terminology, drop --kind, or check: lastbook guide'
             else:
-                out['hint'] = 'No matches (0). Retry with manual terminology (e.g. "hemorrhage" for "bleeding"), split sub-questions, or check: lastbook guides'
+                out['hint'] = 'No matches (0). Retry with manual terminology (e.g. "hemorrhage" for "bleeding"), split sub-questions, or check: lastbook guide'
         elif hit_count >= a.limit:
             out['hint'] = f'Showing {hit_count} results (limit reached); raise --limit N or filter with --kind manual|video|encyclopedia'
     if has_recall and not served:
@@ -549,15 +565,13 @@ def map_offer(S):
         return None
 
 
-def guides(S, a):
-    return {'guides': [{'id': t['id'], 'title': t.get('title'), 'short': t.get('short'), 'mode': t.get('mode'), 'keywords': t.get('keywords', [])}
-                       for t in S.topics() if not t.get('error')]}
-
-
 def guide(S, a):
+    if a.id is None:
+        return {'guides': [{'id': t['id'], 'title': t.get('title'), 'short': t.get('short'), 'mode': t.get('mode'), 'keywords': t.get('keywords', [])}
+                           for t in S.topics() if not t.get('error')]}
     t = next((t for t in S.topics_resolved() if t['id'] == a.id), None)
     if t is None:
-        raise Failed(f'No guide with id {a.id!r}. Try: lastbook guides')
+        raise Failed(f'No guide with id {a.id!r}. Try: lastbook guide')
 
     def item(i):
         """A card as an agent uses it: what it says and the page it opens (doc_id + page, or an encyclopedia article)."""
@@ -725,10 +739,11 @@ def shown(command, out):
             name = p.get('name') or p.get('label') or p['cls']
             items.append(source('listed', f"map:{p['lat']},{p['lon']},{name}", name, 'Map',
                                 f"{p.get('label') or p['cls']} · {p['km']} km {p['dir']} of {out.get('nearby_of')}"))
-    elif command == 'guides':
-        items = [source('listed', f"guide:{g['id']}", g.get('title'), 'Guides', g.get('short')) for g in out['guides']]
     elif command == 'guide':
-        items.append(source('read', f"guide:{out['id']}", out.get('title'), 'Guides', out.get('short') or out.get('intro')))
+        if 'guides' in out:
+            items = [source('listed', f"guide:{g['id']}", g.get('title'), 'Guides', g.get('short')) for g in out['guides']]
+        else:
+            items.append(source('read', f"guide:{out['id']}", out.get('title'), 'Guides', out.get('short') or out.get('intro')))
     elif command == 'ask':
         for s in out.get('sources') or []:
             kind = s.get('kind')
@@ -897,7 +912,7 @@ def open_window(S, a):
     return {'route': route, 'opened': not a.dry_run, 'command': argv}
 
 
-COMMANDS = {'search': search, 'read': read, 'page': page, 'transcript': transcript, 'place': place, 'guides': guides, 'guide': guide,
+COMMANDS = {'search': search, 'read': read, 'page': page, 'transcript': transcript, 'place': place, 'guide': guide,
             'ask': ask, 'status': status, 'index': index, 'open': open_window}
 
 

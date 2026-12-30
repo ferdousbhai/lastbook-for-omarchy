@@ -223,7 +223,7 @@ class Shapes(unittest.TestCase):
         self.assertEqual(self.ok('place', 'mapton', '--nearby', 'police', data=SMALL)['nearby'], [])   # none on the map near it
 
     def test_guides(self):
-        listed = self.ok('guides')['guides']
+        listed = self.ok('guide')['guides']
         self.assertEqual(sorted(g['id'] for g in listed), sorted(p.stem for p in (ROOT / 'content' / 'topics').glob('*.json')))
         self.assertTrue(all(g['title'] and g['short'] for g in listed))
         g = self.ok('guide', 'hurt')
@@ -385,7 +385,7 @@ class ExitCodes(unittest.TestCase):
                      ['transcript'], ['transcript', 'video-a', '--limit', '0'],
                      ['place', 'testville', '--limit', '0'],
                      ['place', 'testville', '--nearby', 'castle'], ['place', 'mapton', '--nearby', 'dam'], ['place', 'mapton', '--nearby', 'embassy'],
-                     ['place', '91,10'], ['place', '-8.5,181', '--nearby', 'hospital'], ['place', '-8.5,115.25,3'], ['place', '12'], ['guide'], ['frobnicate'], [], ['status', 'extra'], ['open', 'manual', 'two'], ['open', 'manual', '²']):
+                     ['place', '91,10'], ['place', '-8.5,181', '--nearby', 'hospital'], ['place', '-8.5,115.25,3'], ['place', '12'], ['guides'], ['guide', 'hurt', 'extra'], ['frobnicate'], [], ['status', 'extra'], ['open', 'manual', 'two'], ['open', 'manual', '²']):
             self.fails(1, *args, data=SMALL)
 
     def test_runtime_errors_are_1(self):
@@ -424,9 +424,9 @@ class ExitCodes(unittest.TestCase):
         (home / 'config' / 'Lastbook').mkdir(parents=True)
         (home / 'config' / 'Lastbook' / 'settings.json').write_text(json.dumps({'library': str(SMALL)}))
         link = home / 'data' / 'Lastbook' / 'library'
-        self.assertEqual(run('guides', data=SMALL, env=env)[0], 0)
+        self.assertEqual(run('guide', data=SMALL, env=env)[0], 0)
         self.assertFalse(os.path.lexists(link))
-        self.assertEqual(run('guides', data=None, env=env)[0], 0)
+        self.assertEqual(run('guide', data=None, env=env)[0], 0)
         self.assertEqual(os.readlink(link), str(SMALL / 'library-data'))
 
 
@@ -609,7 +609,7 @@ class Sources(unittest.TestCase):
         file = TMP / 'asked.jsonl'
         env = {**ENV, 'GHOST_SOURCES': str(file)}
         asked = [('search', 'boil'), ('read', 'manual', '--pages', '1-2'), ('read', 'web'), ('transcript', 'video-a'),
-                 ('place', 'mapton', '--nearby', 'hospital'), ('guides',), ('guide', 'hurt'), ('status',), ('open', 'manual', '--dry-run')]
+                 ('place', 'mapton', '--nearby', 'hospital'), ('guide',), ('guide', 'hurt'), ('status',), ('open', 'manual', '--dry-run')]
         for args in asked:
             code, out, err = run(*args, data=SMALL, env=env)
             self.assertEqual(code, 0, err)
@@ -653,7 +653,8 @@ class Empathy(unittest.TestCase):
             (['find', 'burn'], 'Try: lastbook search'),
             (['query', 'burn'], 'Try: lastbook search'),
             (['show', 'manual'], 'Try: lastbook read'),
-            (['list'], 'Try: lastbook guides'),
+            (['guides'], 'Try: lastbook guide'),
+            (['list'], 'Try: lastbook guide'),
             (['map', 'Mapton'], 'Try: lastbook place'),
             (['doctor'], 'Try: lastbook status'),
             (['frobnicate'], 'Try: lastbook --help'),
@@ -666,7 +667,8 @@ class Empathy(unittest.TestCase):
             (['page', 'web', '1'], 'Try: lastbook read web'),
             (['page', 'manual', '3'], 'Try: lastbook page manual 2'),
             (['transcript', 'manual'], 'Try: lastbook search'),
-            (['guide', 'nope'], 'Try: lastbook guides'),
+            (['guide', 'nope'], 'Try: lastbook guide'),
+            (['guide', 'hurt', 'extra'], 'Try: lastbook guide'),
             (['place', 'mapton', '--nearby', 'castle'], 'Try: lastbook place'),
             (['place', '91,10'], 'Try: lastbook place'),
             (['open', 'manual', 'two'], 'Try: lastbook open manual 1 --dry-run'),

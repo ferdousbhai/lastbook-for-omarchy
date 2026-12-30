@@ -22,7 +22,7 @@ Commands:
   page DOC_ID PAGE [--out FILE.png] [--width 160..4096]   render one PDF page to PNG
   transcript VIDEO_ID [--query TEXT] [--limit N]  timed lines of a video: all, or those nearest --query
   place QUERY|LAT,LON [--nearby hospital,pharmacy,…] [--limit N]   offline gazetteer (default 20) and nearby help points (default 8/kind)
-  guides | guide ID                   list situation guides; read one guide's branches and cited pages
+  guide [ID]                          list situation guides, or read one guide's branches and cited pages
   ask QUESTION [--json] [--backend auto|local|cloud] [--model ID] [--url URL]   answer from the library via a local model or default Omarchy agent
   status                              library folder, counts, meaning search, and installed maps
   index [--wait SECONDS] [--pause SECONDS]   build the meaning-search index until nothing is pending (the lastbook-index user service runs this)
@@ -35,7 +35,7 @@ Exit codes: 0 success (including no matches), 1 any failure (invalid arguments t
 Only `open` starts a window. Errors are one line on standard error with a `Try:` recovery hint.";
 
 /// The commands app/cli.py answers.
-const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guides", "guide", "ask", "status", "open", "index"];
+const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guide", "ask", "status", "open", "index"];
 const SKILL: &str = include_str!("../../skills/lastbook/SKILL.md");
 /// Beside the skill, saying whose it is, as other tools' skills do: what syncs a person's own skills between their
 /// computers leaves a marked folder to the Lastbook installed on each.
@@ -78,13 +78,14 @@ pub fn unknown_command_error(arg: &str) -> String {
     let hint = match arg {
         "find" | "query" | "lookup" | "grep" => "Try: lastbook search \"<question>\" --read",
         "show" | "cat" | "get" | "view" | "article" | "doc" => "Try: lastbook read <DOC_ID> --pages 1-2",
-        "list" | "ls" | "topics" | "catalog" | "browse" => "Try: lastbook guides  (or: lastbook status)",
+        "guides" => "Try: lastbook guide",
+        "list" | "ls" | "topics" | "catalog" | "browse" => "Try: lastbook guide  (or: lastbook status)",
         "map" | "nearby" | "hospital" | "location" | "places" => "Try: lastbook place \"TOWN, REGION\" --nearby hospital,clinic,doctors",
         "render" | "image" | "png" | "pdf" => "Try: lastbook page <DOC_ID> 1",
         "video" | "captions" | "subtitles" => "Try: lastbook transcript <VIDEO_ID> --query \"<words>\"",
         "doctor" | "info" | "health" | "stats" => "Try: lastbook status",
         "chat" | "answer" => "Try: lastbook ask \"<question>\"",
-        _ => "Try: lastbook --help  (commands: search, read, page, transcript, place, guides, guide, ask, status, open)",
+        _ => "Try: lastbook --help  (commands: search, read, page, transcript, place, guide, ask, status, open)",
     };
     format!("lastbook: unknown command {arg:?}. {hint}")
 }
@@ -344,9 +345,12 @@ mod tests {
         assert_eq!(start(&args(&["read", "-h"])), Start::Help);
         assert_eq!(start(&args(&["skill", "--help"])), Start::Help);
         assert_eq!(start(&args(&["search", "--", "--help"])), Start::Engine(args(&["search", "--", "--help"])));
+        assert_eq!(start(&args(&["guides"])), Start::Unknown("guides".into()));
+        assert_eq!(start(&args(&["guide"])), Start::Engine(args(&["guide"])));
         assert!(unknown_command_error("find").contains("Try: lastbook search"));
         assert!(unknown_command_error("show").contains("Try: lastbook read"));
-        assert!(unknown_command_error("list").contains("Try: lastbook guides"));
+        assert!(unknown_command_error("guides").contains("Try: lastbook guide"));
+        assert!(unknown_command_error("list").contains("Try: lastbook guide"));
         assert!(unknown_command_error("map").contains("Try: lastbook place"));
         assert!(unknown_command_error("bogus").contains("Try: lastbook --help"));
     }
