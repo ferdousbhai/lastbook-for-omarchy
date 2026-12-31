@@ -1,11 +1,8 @@
-Lastbook for Omarchy v1.6.0 moves engine IPC to length-prefixed binary frames, adds direct Rust static asset serving, async Cairo map rendering, a Rust read-only CLI fast-path, pooled resumable downloads, and leaner panel and assistant handling.
+Lastbook for Omarchy v1.7.0 simplifies the CLI, hardens file and loopback confinement, fixes a setup offer race, and updates dependencies and packaging.
 
-- Binary engine pipe and direct static assets: the GTK window and Python engine now exchange length-prefixed binary frames with zero Base64 overhead, and Rust serves static reader assets directly.
-- Async `TileWorker` map rendering: moves Cairo map tile rasterization off the UI thread with a 64 MiB byte-budgeted LRU cache and worker-side decoded MVT cache.
-- Rust read-only CLI fast-path: common read-only `lastbook` commands (`search`, `read`, `page`, `place`, `status`, `guides`, `guide`, `open`) run natively in Rust without spawning Python, falling back to Python when ZIM, Recall, or setup flows are needed.
-- Pooled, resumable downloads: reuses keep-alive TLS/HTTP connections across requests, keeps up to `LEAVES_KEPT=256` PMTiles leaf directories in memory across `measure()` and `run()`, enables gzip on non-binary JSON/text payloads, and hardens `.part` resumes (including HTTP 416 recovery).
-- Leaner shell panel and chat: the Omarchy QML panel starts a single `lastbook search --serve` process (reading library counts from its ready line), idle chat runs zero redraw timers, cancelling an assistant turn aborts active sockets and reaps agent process-group descendants immediately, and local-AI holds use direct shared `flock` locks.
-- Removed arbitrary limits and silent truncations across the engine, CLI, UI, and shell plugin, and fixed direct WebView `Ctrl+A`/`Ctrl+C` copy dispatch.
+- CLI cleanup and agent ergonomics: folded `guides` into `lastbook guide [ID]` (with a `Try: lastbook guide` hint in both Rust and Python CLIs), improved CLI errors and pagination/empty hints, and tightened the bundled `SKILL.md`.
+- Security and setup reliability: hardened file and loopback confinement, fixed a setup offer race, and tightened UI and plugin copy.
+- Dependencies and packaging: enforced a `native/Cargo.lock` external-crate budget, upgraded `omui` (0.8.0), `gtk4` (0.11.5), `rusqlite` (0.44.0), and `pypdfium2` (5.16.1), and switched Arch dependencies from `gcc-libs` to `libgcc` and `libstdc++`.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
