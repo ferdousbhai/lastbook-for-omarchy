@@ -1,8 +1,9 @@
-Lastbook for Omarchy v1.7.0 simplifies the CLI, hardens file and loopback confinement, fixes a setup offer race, and updates dependencies and packaging.
+Lastbook for Omarchy v1.8.0 says what it could not open, read or ask, instead of working around it.
 
-- CLI cleanup and agent ergonomics: folded `guides` into `lastbook guide [ID]` (with a `Try: lastbook guide` hint in both Rust and Python CLIs), improved CLI errors and pagination/empty hints, and tightened the bundled `SKILL.md`.
-- Security and setup reliability: hardened file and loopback confinement, fixed a setup offer race, and tightened UI and plugin copy.
-- Dependencies and packaging: enforced a `native/Cargo.lock` external-crate budget, upgraded `omui` (0.8.0), `gtk4` (0.11.5), `rusqlite` (0.44.0), and `pypdfium2` (5.16.1), and switched Arch dependencies from `gcc-libs` to `libgcc` and `libstdc++`.
+- A chosen library whose disk is away is no longer replaced by the app's own copy: commands fail with the reason, and the window says so over setup.
+- An encyclopedia article that failed to read is no longer remembered as empty. Damaged encyclopedia files are named in search results and stay in the window's list.
+- The assistant drops reasoning effort, images or tools only when the model server's error names them. Any other refusal is shown.
+- **Removed:** `lastbook ask`. Use `lastbook search --read`, which cites its sources.
 
 Install or update (x86_64 and aarch64, including Apple silicon through Asahi):
 
