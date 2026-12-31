@@ -5,17 +5,17 @@ name: CI
 # A push to main runs only the groups of tests it can affect, as `bin/check --changed` decides against the commit main
 # was at before it (bin/check-changed.rules); the run's summary names them with those it skipped. Everything runs when
 # that commit is not to be had or its own run did not pass, for a pull request, another branch, a run started by hand,
-# and main every night. bin/release runs all of bin/check itself before it tags.
+# and main every Sunday. bin/release runs all of bin/check itself before it tags.
 on:
   push:
     branches: ['**']
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: '23 4 * * *'
+    - cron: '23 4 * * 0'
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read # whether the run for the commit before a push passed
