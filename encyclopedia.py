@@ -244,7 +244,8 @@ class Encyclopedias:
         return self._disk
 
     def _leads_batch(self, pairs, dirty):
-        """Resolve a batch of (name, path) leads from memory, one SQLite query, or ZIM parsing (batch-inserted)."""
+        """Resolve a batch of (name, path) leads from memory, one SQLite query, or ZIM parsing (batch-inserted). None is
+        an article without text; one that could not be read is missing."""
         resolved = {}
         db_miss = []
         with self._lock:
@@ -271,7 +272,10 @@ class Encyclopedias:
         if parse_miss:
             rows_to_insert = []
             for name, path in parse_miss:
-                a = self.article(name, path, lead_only=True)
+                try:
+                    a = self._read_article(name, path, lead_only=True)
+                except Exception:   # could not be read this time: left out of the answer, and of the cache
+                    continue
                 row = (a['path'], a['title'], a['passages'][0][1][:LEAD]) if a and a['passages'] else (path, '', '')
                 val = row if row[2] else None
                 resolved[(name, path)] = val
@@ -326,12 +330,24 @@ class Encyclopedias:
         for name in zim_names(self.lib):
             try:
                 arc = self.archive(name)
-            except Exception:  # one damaged file must not hide the others
+            except Exception:  # one damaged file must not hide the others, nor be hidden: its page says it can't be opened
+                out.append({'file': name, 'title': name.removesuffix('.zim'), 'description': 'This file is damaged and cannot be opened.',
+                            'articles': 0, 'main': name + '/'})
                 continue
             meta = lambda k: arc.get_metadata(k).decode('utf-8', 'replace') if k in arc.metadata_keys else ''
             main = self.wiki_path(name, follow(arc.main_entry).path) if arc.has_main_entry else None
             out.append({'file': name, 'title': meta('Title') or name.removesuffix('.zim'), 'description': meta('Description'),
                         'articles': arc.article_count, 'main': main})
+        return out
+
+    def unreadable(self):
+        """The encyclopedia files that cannot be opened, which no search looks in."""
+        out = []
+        for name in self.files():
+            try:
+                self.archive(name)
+            except Exception:
+                out.append(name)
         return out
 
     def random(self, name=None, tries=10):
@@ -394,24 +410,27 @@ class Encyclopedias:
     def article(self, name, path, lead_only=False):
         """{'title', 'path', 'sections': [(heading, text)], 'passages': [(heading, text)]} for an article (redirects followed), or None.
         lead_only: just the opening, unless the whole article is cached already."""
+        try:
+            return self._read_article(name, path, lead_only)
+        except Exception:  # a missing or damaged entry costs this article only
+            return None
+
+    def _read_article(self, name, path, lead_only=False):
+        """article(), raising when the entry cannot be read."""
         key = (name, path)
         with self._lock:
             for k in ((key, (key, 'lead')) if lead_only else (key,)):
                 if k in self._articles:
                     self._articles.move_to_end(k)
                     return self._articles[k]
-        try:
-            arc = self.archive(name)
-            entry = follow(arc.get_entry_by_path(path))
-            item = entry.get_item()
-            if 'html' not in item.mimetype:
-                return None
-            parser = _Text(lead_only)
-            parser.feed(bytes(item.content).decode('utf-8', 'replace'))
-            parser.close()
-            sections = parser.result()
-        except Exception:  # a missing or damaged entry costs this article only
+        entry = follow(self.archive(name).get_entry_by_path(path))
+        item = entry.get_item()
+        if 'html' not in item.mimetype:
             return None
+        parser = _Text(lead_only)
+        parser.feed(bytes(item.content).decode('utf-8', 'replace'))
+        parser.close()
+        sections = parser.result()
         passages = [(h, c) for h, text in sections for c in retrieval.chunks_of(text)]
         art = {'title': entry.title, 'path': entry.path, 'sections': sections, 'trails': parser.trails, 'passages': passages}
         with self._lock:
@@ -508,7 +527,7 @@ class Encyclopedias:
             if cached is not None:
                 self._qleads.move_to_end(qkey)
                 return list(cached)
-        leads, seen, dirty = [], set(), [False]
+        leads, seen, dirty, whole = [], set(), [False], True
         it = iter(self._iter_candidates(words, groups))
         try:
             while len(leads) < CANDIDATES:
@@ -516,6 +535,7 @@ class Encyclopedias:
                 if not batch:
                     break
                 resolved = self._leads_batch(batch, dirty)
+                whole = whole and all(pair in resolved for pair in batch)
                 for name, path in batch:
                     lead = resolved.get((name, path))
                     if lead and (name, lead[0]) not in seen:   # two candidates can redirect to one article
@@ -527,6 +547,8 @@ class Encyclopedias:
             if dirty[0]:
                 with self._lock:
                     self._cache().commit()
+        if not whole:
+            return leads
         with self._lock:
             self._qleads[qkey] = tuple(leads)
             if len(self._qleads) > 64:

@@ -5,6 +5,7 @@ few made-up articles written here. Skipped where there is no libzim to write one
   PYTHONPATH=<deps> python3 -B -m unittest app.tests.test_search_encyclopedia
 """
 import shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -113,6 +114,29 @@ class Articles(unittest.TestCase):
             db.close()
         finally:
             retrieval.IDX = old_idx
+
+    def test_an_article_that_could_not_be_read_is_not_remembered_as_empty(self):
+        import retrieval
+        old_idx, retrieval.IDX = retrieval.IDX, self.tmp / 'failed-read-idx'
+        retrieval.IDX.mkdir()
+        try:
+            enc = encyclopedia.Encyclopedias(self.tmp, self.enc.catalog_fn, self.enc.archive, None)
+            words, groups = ['burn'], [['burn']]
+            with mock.patch.object(encyclopedia, '_Text', side_effect=OSError('read error')):
+                self.assertEqual(enc.prepare_leads(words, groups), [])
+            self.assertEqual(enc._cache().execute(f'SELECT count(*) FROM lead{encyclopedia.CACHE}').fetchone()[0], 0)
+            self.assertIn('Burn', [lead[1] for _, lead in enc.prepare_leads(words, groups)])
+            enc._cache().close()
+        finally:
+            retrieval.IDX = old_idx
+
+    def test_a_damaged_encyclopedia_is_named(self):
+        def damaged(name):
+            raise RuntimeError('zim file(s) is of bad size or corrupted')
+        enc = encyclopedia.Encyclopedias(self.tmp, self.enc.catalog_fn, damaged, None)
+        self.assertEqual(enc.unreadable(), [ZIM])
+        self.assertEqual([(e['file'], e['main']) for e in enc.installed()], [(ZIM, ZIM + '/')])
+        self.assertEqual(self.enc.unreadable(), [])
 
     def test_deep_floor_skips_off_topic_and_reuses_matching_lead_score(self):
         """Off-topic leads below DEEP_FLOOR skip full article parsing/embedding; short opening passages reuse lead_scores."""

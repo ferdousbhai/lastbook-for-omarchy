@@ -1,8 +1,8 @@
 """Lastbook desktop app: where the library is, and setup's hooks. The native window (native/) runs the engine through
 app/engine_pipe.py, which uses these.
 
-The data folder comes from --data, then LASTBOOK_DATA, then the person's remembered selection, then the app's own data
-folder. Existing libraries elsewhere are opened only when the person chooses them. If no library is available, the engine
+The data folder comes from --data, then LASTBOOK_DATA, then the person's remembered selection, or the app's own data
+folder when none was ever selected. A selected library that is away is never replaced by another. Existing libraries elsewhere are opened only when the person chooses them. If no library is available, the engine
 starts in setup (engine/setup/) to download one or choose an existing library.
 Output goes to <data>/derived/logs/lastbook.log, rotated by size, because a packaged app has no console.
 """
@@ -111,12 +111,20 @@ def check(folder):
 
 
 def data_folder(arg):
-    """The folder named by --data or LASTBOOK_DATA as given, else the first library found, else None."""
+    """The folder named by --data or LASTBOOK_DATA as given, else the remembered one, there or not, else the app's own
+    library, else None."""
     if arg:
         return Path(arg)
     if os.environ.get('LASTBOOK_DATA'):
         return Path(os.environ['LASTBOOK_DATA'])
-    return (libraries_here() or [None])[0]
+    return remembered() or check(app_folders()[1] / DATA_NAME)[0]
+
+
+def away(folder):
+    """Why the remembered library cannot be opened, in a sentence."""
+    if folder.exists():
+        return check(folder)[1]
+    return f'The library folder {folder} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another.'
 
 
 # ---------------------------------------------------------------------------------------------------------------- setup --

@@ -50,7 +50,11 @@ class Lookup(unittest.TestCase):
         chosen = library(self.home / 'Documents' / 'Mine')
         main.remember(chosen)
         self.assertEqual(main.data_folder(None), chosen)
-        shutil.rmtree(chosen)
+        shutil.rmtree(chosen)      # its disk is away: never another library in its place
+        self.assertEqual(main.data_folder(None), chosen)
+        self.assertIn('is not there', main.away(chosen))
+        self.assertEqual(main.libraries_here(), [app_data])      # setup offers it, to be chosen
+        self.settings().unlink()
         self.assertEqual(main.data_folder(None), app_data)
         shutil.rmtree(app_data)
         self.assertIsNone(main.data_folder(None))
@@ -106,15 +110,15 @@ class Lookup(unittest.TestCase):
         self.assertEqual(main.remembered(), first)
         self.assertEqual([p.name for p in self.settings().parent.iterdir()], ['settings.json'])
 
-    def test_not_writable_skipped(self):
+    def test_not_writable_is_said_not_skipped(self):
         locked = library(self.tmp / 'locked' / 'LastbookData')
         main.remember(locked)
         locked.chmod(stat.S_IRUSR | stat.S_IXUSR)
         if os.access(locked, os.W_OK):
             self.skipTest('running as a user who can write anywhere')
-        found = library(main.app_folders()[1] / 'LastbookData')
-        self.assertEqual(main.data_folder(None), found)
-        self.assertIn('cannot save', main.check(locked)[1])
+        library(main.app_folders()[1] / 'LastbookData')
+        self.assertEqual(main.data_folder(None), locked)
+        self.assertIn('cannot save', main.away(locked))
 
     def test_check_takes_the_folder_or_its_parent(self):
         data = library(self.tmp / 'Lastbook-Small' / 'LastbookData')

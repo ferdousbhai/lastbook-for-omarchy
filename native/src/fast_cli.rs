@@ -363,6 +363,11 @@ enum ResolvedLibrary {
     Fallback,
 }
 
+/// The library chosen, or the app's own when none was: one that is away is never replaced by another.
+fn own_library(chosen: Option<&Path>, app_data: &Path) -> Result<PathBuf, String> {
+    check_library(&chosen.map_or_else(|| app_data.join(DATA_NAME), Path::to_path_buf))
+}
+
 fn resolve_library(given: Option<&str>) -> ResolvedLibrary {
     let (cfg, app_data) = app_folders();
     let env_data = std::env::var("LASTBOOK_DATA").ok().filter(|s| !s.is_empty());
@@ -374,20 +379,20 @@ fn resolve_library(given: Option<&str>) -> ResolvedLibrary {
         };
     }
     let rem = remembered_library(&cfg);
-    for cand in rem.iter().cloned().chain(std::iter::once(app_data.join(DATA_NAME))) {
-        if let Ok(found) = check_library(&cand) {
-            let resolved = fs::canonicalize(&found).unwrap_or(found);
-            link_library(&resolved, &resolved.join("library-data"));
-            return ResolvedLibrary::Ok(resolved);
-        }
+    let checked = own_library(rem.as_deref(), &app_data);
+    if let Ok(found) = &checked {
+        let resolved = fs::canonicalize(found).unwrap_or_else(|_| found.clone());
+        link_library(&resolved, &resolved.join("library-data"));
+        return ResolvedLibrary::Ok(resolved);
     }
     // Staged setup switch waiting: let Python `first_library` apply it.
     if cfg.join("pending.json").exists() {
         return ResolvedLibrary::Fallback;
     }
-    if let Some(r) = rem
-        && !r.exists()
-    {
+    if let (Some(r), Err(why)) = (rem, checked) {
+        if r.exists() {
+            return ResolvedLibrary::Failed(why);
+        }
         return ResolvedLibrary::Failed(format!(
             "The library folder {} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another. Try: lastbook --data /path/to/LastbookData status",
             r.display()
@@ -3034,6 +3039,17 @@ fn run_inner(raw_args: &[String]) -> FastResult {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn a_chosen_library_that_is_away_is_not_replaced_by_the_apps_own() {
+        let dir = std::env::temp_dir().join(format!("lastbook-own-library-{}", std::process::id()));
+        let own = dir.join(DATA_NAME);
+        fs::create_dir_all(own.join("library-data")).unwrap();
+        fs::write(own.join("library-data/catalog.json"), "{}").unwrap();
+        assert_eq!(own_library(None, &dir), Ok(own));
+        assert!(own_library(Some(&dir.join("unplugged")), &dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn query_groups_matches_python_synonyms_and_phrases() {

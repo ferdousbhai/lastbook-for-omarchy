@@ -203,7 +203,8 @@ def parser():
 
 # ------------------------------------------------------------------------------------------------------------ the engine --
 def library(given):
-    """The library folder (--data, LASTBOOK_DATA, the one the window opened last, the app's own), or Failed."""
+    """The library folder (--data, LASTBOOK_DATA, the one the window opened last, or the app's own when it opened none), or
+    Failed."""
     import main as app_main
     named = given or os.environ.get('LASTBOOK_DATA')
     data = app_main.data_folder(given)
@@ -214,8 +215,8 @@ def library(given):
         if why and named:
             raise Failed(f'{why} Try: lastbook --data /path/to/LastbookData status')
         remembered = app_main.remembered()
-        if remembered is not None and not remembered.exists():      # a library was set up, and its folder is not there now
-            raise Failed(f'The library folder {remembered} is not there (is its disk disconnected?). Connect it, or run `lastbook` to choose another. Try: lastbook --data /path/to/LastbookData status')
+        if remembered is not None:      # a library was chosen, and it cannot be opened now
+            raise Failed(f'{app_main.away(remembered)} Try: lastbook --data /path/to/LastbookData status')
         raise Failed('No library yet: run `lastbook` to set one up. Try: lastbook --data /path/to/LastbookData status')
     if not named:   # the person's own library: its short, stable path, which the skill names (the window makes it too)
         app_main.link_library(found)
@@ -298,6 +299,8 @@ def search(S, a, served=False):
         out['meaning'] = bool(has_passages)
     if not has_passages:
         out['note'] = 'Matched by words only (search by meaning is not available): use the words a manual would use.'
+    if a.kind in ('any', 'encyclopedia') and (damaged := S.ENC.unreadable()):
+        out['unreadable_encyclopedias'] = damaged   # not searched: these files are damaged
     if not scores:
         hit_count = len(out['results'])
         if hit_count == 0:

@@ -222,7 +222,7 @@ def options(app_main):
 def main():
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument('--data', help='the data folder holding library-data/ (else LASTBOOK_DATA, else the first library found)')
+    ap.add_argument('--data', help='the data folder holding library-data/ (else LASTBOOK_DATA, else the library opened last)')
     a = ap.parse_args()
     import main as app_main
     import bridge as B
@@ -241,7 +241,10 @@ def main():
         app_main.open_log(work)
         setup_api.configure(mode='first-run', **options(app_main))
         bridge = B.Bridge(setup_api.SetupServer)
-        send({'ready': {'setup': True, 'data': None, 'library': '', 'version': app_main.version()}})
+        ready = {'setup': True, 'data': None, 'library': '', 'version': app_main.version()}
+        if not given and (chosen := app_main.remembered()):
+            ready['notice'] = app_main.away(chosen)
+        send({'ready': ready})
     else:
         data = found
         os.environ['LASTBOOK_DATA'] = str(data)

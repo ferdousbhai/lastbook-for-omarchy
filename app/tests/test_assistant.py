@@ -310,6 +310,20 @@ class ReasoningAndPrefetchTests(unittest.TestCase):
         self.assertEqual(done['sources'][0]['doc_id'], 'manual')
         self.assertEqual(done['sources'][0]['page'], 2)
 
+    def test_a_400_about_something_else_is_shown_not_retried_with_less(self):
+        calls = []
+
+        def reply(body, _headers):
+            calls.append(body)
+            return {'status': 400, 'error': 'the request exceeds the available context size'}
+
+        srv = MockOpenAI({'data': [{'id': 'Inkling-2-Mini-Q4_0'}]}, reply)
+        self.addCleanup(srv.close)
+        events = []
+        assistant.chat([{'role': 'user', 'content': 'How long should I boil water?'}], emit=events.append, url=srv.url)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('context size', next(e for e in events if e['type'] == 'error')['text'])
+
     def test_non_inkling_model_omits_reasoning_effort(self):
         seen = []
 

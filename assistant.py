@@ -1501,7 +1501,8 @@ def _strip_images(messages):
 
 
 def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrote, on_cancel=None):
-    """Run one completion round with Inkling reasoning_effort calibration and HTTP 400 fallbacks."""
+    """Run one completion round. A server that names reasoning_effort, images or tools as what it refuses (HTTP 400) is
+    asked again without that; any other refusal is the answer."""
     while True:
         payload = {
             'model': model,
@@ -1517,16 +1518,17 @@ def _round_request(base_url, api_key, model, msgs, tools, state, cancelled, wrot
 
         res = _stream_completion(base_url, api_key, payload, cancelled, wrote, on_cancel=on_cancel)
         if res[0] == 'http_error' and res[1] == 400:
-            if state['use_reasoning_effort']:
+            why = res[2].lower()
+            if state['use_reasoning_effort'] and ('reasoning_effort' in why or 'chat_template_kwargs' in why):
                 state['use_reasoning_effort'] = False
                 continue
-            if state.get('use_vision'):
+            if state.get('use_vision') and any(w in why for w in ('image', 'vision', 'multimodal')):
                 stripped, changed = _strip_images(msgs)
                 if changed:
                     state['use_vision'] = False
                     msgs[:] = stripped
                     continue
-            if tools and state['use_tools']:
+            if tools and state['use_tools'] and 'tool' in why:
                 state['use_tools'] = False
                 continue
         return res

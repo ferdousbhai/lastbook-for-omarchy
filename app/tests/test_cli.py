@@ -399,6 +399,17 @@ class ExitCodes(unittest.TestCase):
         self.assertIn('not a Lastbook library', self.fails(1, 'search', 'x', data=TMP / 'home'))
         self.assertFalse((TMP / 'home' / 'data').exists())         # nothing was made on the way
 
+    def test_a_chosen_library_that_is_away_is_said_not_replaced(self):
+        home = TMP / 'away'
+        env = {**ENV, 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / 'config'), 'XDG_DATA_HOME': str(home / 'data')}
+        shutil.copytree(SMALL, home / 'data' / 'Lastbook' / 'LastbookData')      # the app's own library is there
+        settings = home / 'config' / 'Lastbook' / 'settings.json'
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'library': str(home / 'disk' / 'LastbookData')}), encoding='utf-8')
+        self.assertIn('disk disconnected', self.fails(1, 'status', data=None, env=env))
+        settings.unlink()
+        self.assertEqual(run('status', data=None, env=env)[0], 0)
+
     def test_a_place_with_no_street_map_is_said_to_the_agent(self):
         # Omarchy's weather location is Testville, which no installed street map covers, and the computer is taken to
         # be online: `place` and `status` carry the offer for the agent to pass on. Switched off, they do not.
