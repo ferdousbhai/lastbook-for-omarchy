@@ -652,6 +652,7 @@ class Empathy(unittest.TestCase):
         cases = (
             (['find', 'burn'], 'Try: lastbook search'),
             (['query', 'burn'], 'Try: lastbook search'),
+            (['ask', 'boil water'], 'Try: lastbook search "<question>" --read'),
             (['show', 'manual'], 'Try: lastbook read'),
             (['guides'], 'Try: lastbook guide'),
             (['list'], 'Try: lastbook guide'),

@@ -23,7 +23,6 @@ Commands:
   transcript VIDEO_ID [--query TEXT] [--limit N]  timed lines of a video: all, or those nearest --query
   place QUERY|LAT,LON [--nearby hospital,pharmacy,…] [--limit N]   offline gazetteer (default 20) and nearby help points (default 8/kind)
   guide [ID]                          list situation guides, or read one guide's branches and cited pages
-  ask QUESTION [--json] [--backend auto|local|cloud] [--model ID] [--url URL]   answer from the library via a local model or default Omarchy agent
   status                              library folder, counts, meaning search, and installed maps
   index [--wait SECONDS] [--pause SECONDS]   build the meaning-search index until nothing is pending (the lastbook-index user service runs this)
   open                                open the desktop window (same as lastbook with no args)
@@ -35,7 +34,7 @@ Exit codes: 0 success (including no matches), 1 any failure (invalid arguments t
 Only `open` starts a window. Errors are one line on standard error with a `Try:` recovery hint.";
 
 /// The commands app/cli.py answers.
-const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guide", "ask", "status", "open", "index"];
+const ENGINE: &[&str] = &["search", "read", "page", "transcript", "place", "guide", "status", "open", "index"];
 const SKILL: &str = include_str!("../../skills/lastbook/SKILL.md");
 /// Beside the skill, saying whose it is, as other tools' skills do: what syncs a person's own skills between their
 /// computers leaves a marked folder to the Lastbook installed on each.
@@ -84,8 +83,8 @@ pub fn unknown_command_error(arg: &str) -> String {
         "render" | "image" | "png" | "pdf" => "Try: lastbook page <DOC_ID> 1",
         "video" | "captions" | "subtitles" => "Try: lastbook transcript <VIDEO_ID> --query \"<words>\"",
         "doctor" | "info" | "health" | "stats" => "Try: lastbook status",
-        "chat" | "answer" => "Try: lastbook ask \"<question>\"",
-        _ => "Try: lastbook --help  (commands: search, read, page, transcript, place, guide, ask, status, open)",
+        "ask" | "chat" | "answer" => "Try: lastbook search \"<question>\" --read",
+        _ => "Try: lastbook --help  (commands: search, read, page, transcript, place, guide, status, open)",
     };
     format!("lastbook: unknown command {arg:?}. {hint}")
 }
@@ -352,6 +351,8 @@ mod tests {
         assert!(unknown_command_error("guides").contains("Try: lastbook guide"));
         assert!(unknown_command_error("list").contains("Try: lastbook guide"));
         assert!(unknown_command_error("map").contains("Try: lastbook place"));
+        assert_eq!(start(&args(&["ask", "water"])), Start::Unknown("ask".into()));
+        assert!(unknown_command_error("ask").contains("Try: lastbook search \"<question>\" --read"));
         assert!(unknown_command_error("bogus").contains("Try: lastbook --help"));
     }
 

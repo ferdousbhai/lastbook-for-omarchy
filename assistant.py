@@ -1,6 +1,6 @@
 """Source-grounded assistant over a shared local OpenAI-compatible server, with fallback to Omarchy's default agent.
 
-Used by server.py (GET /api/assistant/status, POST /api/chat) and app/cli.py (`lastbook ask`).
+Used by server.py (GET /api/assistant/status, POST /api/chat) for the built-in desktop assistant.
 Runs no bundled model and starts no daemon of its own: connects first to a local OpenAI-compatible HTTP server
 discovered in order:
   1. explicit --url / request url

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline local assistant tests (assistant.py, /api/assistant/status, POST /api/chat, `lastbook ask`).
+"""Offline local assistant tests (assistant.py, /api/assistant/status, POST /api/chat).
 
 All tests run against an in-process mock OpenAI-compatible HTTP server on 127.0.0.1:0 — zero real model calls,
 zero external network, isolated from any live llama-server on 9931 or 8080.
@@ -813,43 +813,6 @@ class CliAskTests(unittest.TestCase):
             [sys.executable, '-B', str(ROOT / 'app' / 'cli.py'), '--data', str(DATA), *args],
             capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
         )
-
-    def test_cli_ask_streams_text_and_sources_and_json_mode(self):
-        srv = MockOpenAI(
-            {'data': [{'id': 'inkling-2-mini'}]},
-            lambda _b, _h: sse_text(['Bring water to a ', 'rolling boil for 1 minute [S1].']),
-        )
-        self.addCleanup(srv.close)
-
-        # Default streaming text mode with resolved Sources footer.
-        r = self._run('ask', 'How long do I boil water?', '--url', srv.url)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('Bring water to a rolling boil for 1 minute [S1].', r.stdout)
-        self.assertIn('Sources:', r.stdout)
-        self.assertIn('[S1] Water Manual 2019', r.stdout)
-        self.assertIn('p. 2', r.stdout)
-
-        # JSON mode + GHOST_SOURCES reporting.
-        ghost_file = TMP / 'ask-sources.jsonl'
-        r_json = self._run('ask', 'How long do I boil water?', '--json', '--url', srv.url, '--model', 'inkling-2-mini',
-                           env_extra={'GHOST_SOURCES': str(ghost_file)})
-        self.assertEqual(r_json.returncode, 0, r_json.stderr)
-        data = json.loads(r_json.stdout)
-        self.assertEqual(data['model'], 'inkling-2-mini')
-        self.assertEqual(data['url'], srv.url)
-        self.assertIn('rolling boil', data['answer'])
-        self.assertEqual(data['sources'][0]['doc_id'], 'manual')
-        self.assertEqual(data['sources'][0]['page'], 2)
-        ghost_rows = [json.loads(ln) for ln in ghost_file.read_text(encoding='utf-8').splitlines()]
-        self.assertEqual(ghost_rows[0]['id'], 'read:manual:2')
-
-    def test_cli_ask_fails_cleanly_when_no_server_available(self):
-        r = self._run('ask', 'How long do I boil water?')
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stdout, '')
-        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
-        self.assertTrue(r.stderr.startswith('lastbook: '), r.stderr)
-
 
 class OmarchyDefaultAgentFallbackTests(unittest.TestCase):
     def _write_script(self, name, body):

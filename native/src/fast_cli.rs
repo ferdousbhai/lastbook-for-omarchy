@@ -2,7 +2,7 @@
 //! Rust read-only CLI fast-path: answers `search` (and `search --serve`), `place` (including `--nearby`), `status`,
 //! `guide`, `read`, `page`, and `open` directly over `search.sqlite`, `world-places.sqlite`, `regions-*.mbtiles`,
 //! `catalog.json`, and PDFium — lazily booting Python (`app/cli.py`) only for ZIM encyclopedias, Recall semantic search,
-//! Setup staged switches, map offers, `transcript`, `ask`, and `index`.
+//! Setup staged switches, map offers, `transcript`, and `index`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -253,7 +253,7 @@ enum FastResult {
 }
 
 /// Attempts to answer a CLI invocation directly in Rust. Returns `Some(exit_code)` when handled, or `None` to fall back
-/// to Python `app/cli.py` (ZIM, Recall semantic search, Setup staged switch, map offers, `ask`, `index`, `transcript`,
+/// to Python `app/cli.py` (ZIM, Recall semantic search, Setup staged switch, map offers, `index`, `transcript`,
 /// or argument parse errors).
 pub fn try_run(args: &[String]) -> Option<i32> {
     if std::env::var_os("LASTBOOK_NO_FAST_CLI").is_some() {
@@ -2261,7 +2261,7 @@ fn run_inner(raw_args: &[String]) -> FastResult {
     let Some(cmd) = cmd else { return FastResult::Fallback };
 
     // Commands that always belong to Python (or need Python runtime).
-    if matches!(cmd, "ask" | "index" | "transcript") {
+    if matches!(cmd, "index" | "transcript") {
         return FastResult::Fallback;
     }
 
@@ -3168,7 +3168,7 @@ mod tests {
         assert_eq!(safe_cache_stem("../../evil"), "______evil");
 
         // Non-fast commands and malformed flags fall back to Python.
-        assert_eq!(try_run(&argv(&["--data", &s, "ask", "water"])), None);
+        assert_eq!(try_run(&argv(&["--data", &s, "index"])), None);
         assert_eq!(try_run(&argv(&["--data", &s, "transcript", "video-a"])), None);
         assert_eq!(try_run(&argv(&["--data", &s, "search", "--bogus"])), None);
 
