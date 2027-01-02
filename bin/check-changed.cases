@@ -82,6 +82,7 @@ content/SCHEMA.md                                       => nothing
 .gitignore                                              => nothing
 .github/ISSUE_TEMPLATE/bug_report.md                    => nothing
 .github/pull_request_template.md                        => nothing
+.github/FUNDING.yml                                     => nothing
 manifest.json                                           => nothing
 preview.png                                             => nothing
 plugin/PanelCard.qml                                    => nothing
