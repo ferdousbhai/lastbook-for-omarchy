@@ -411,22 +411,28 @@ fn recall_socket() -> PathBuf {
     PathBuf::from(run).join("recall-for-omarchy.sock")
 }
 
-fn recall_installed() -> bool {
-    if recall_socket().exists() {
+fn recall_installed_in(path: Option<&std::ffi::OsStr>, home: &Path, cfg: &Path, socket: &Path) -> bool {
+    if socket.exists() {
         return true;
     }
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
+    if let Some(path) = path {
+        for dir in std::env::split_paths(path) {
             if dir.join("recall").is_file() {
                 return true;
             }
         }
     }
+    home.join(".local/bin/recall").is_file()
+        || cfg.join("systemd/user/recall-for-omarchy.service").exists()
+        || Path::new("/usr/lib/recall-for-omarchy").exists()
+        || Path::new("/usr/lib/systemd/user/recall-for-omarchy.service").exists()
+}
+
+fn recall_installed() -> bool {
     let home = home_dir();
     let cfg = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    Path::new("/usr/lib/recall-for-omarchy").exists()
-        || cfg.join("systemd/user/recall-for-omarchy.service").exists()
-        || Path::new("/usr/lib/systemd/user/recall-for-omarchy.service").exists()
+    let path = std::env::var_os("PATH");
+    recall_installed_in(path.as_deref(), &home, &cfg, &recall_socket())
 }
 
 fn weather_place() -> Option<(f64, f64)> {
@@ -3196,5 +3202,20 @@ mod tests {
         assert_eq!(try_run(&argv(&["--data", &s, "search", "boil", "--kind", "manual", "--keyword-only"])), Some(0));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recall_installed_checks_user_local_bin_without_path_or_socket() {
+        let dir = std::env::temp_dir().join(format!("lastbook-recall-installed-{}", std::process::id()));
+        let home = dir.join("home");
+        let cfg = home.join(".config");
+        let sock = dir.join("missing.sock");
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let empty_path = dir.join("empty-bin");
+        fs::create_dir_all(&empty_path).unwrap();
+
+        fs::write(home.join(".local/bin/recall"), b"#!/bin/sh\n").unwrap();
+        assert!(recall_installed_in(Some(empty_path.as_os_str()), &home, &cfg, &sock));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

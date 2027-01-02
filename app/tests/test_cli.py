@@ -243,6 +243,21 @@ class Shapes(unittest.TestCase):
         size = (SMALL / 'derived/geo/regions-testland.mbtiles').stat().st_size
         self.assertEqual(out['maps'], {'world': False, 'places': True, 'regions': [{'id': 'testland', 'name': 'testland', 'bytes': size}]})
 
+    def test_recall_installed_detects_user_local_bin_off_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / 'home'
+            (home / '.local/bin').mkdir(parents=True)
+            (home / '.local/bin/recall').write_text('#!/bin/sh\n')
+            check = ('import sys; sys.path.insert(0, sys.argv[1]); import retrieval; '
+                     'print(retrieval.recall_installed())')
+            out = subprocess.check_output(
+                [sys.executable, '-B', '-c', check, str(ROOT)],
+                env={'PATH': '/usr/bin:/bin', 'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'),
+                     'LASTBOOK_RECALL_SOCKET': str(Path(directory) / 'missing.sock')},
+                text=True,
+            ).strip()
+            self.assertEqual(out, 'True')
+
     def test_open_only_says_where_with_dry_run(self):
         for args, route in ((['manual', '2'], 'read:manual:2'), (['manual'], 'read:manual:1'), (['video-a', '70'], 'watch:video-a:70'),
                             (['web'], 'read:web:1'), (['guide:hurt'], 'guide:hurt'), (['search:boil water'], 'search:boil water'),

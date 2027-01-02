@@ -38,6 +38,21 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # go stale here, so every page, the window and install.sh point at that project's own install instructions, and
   # install.sh neither downloads nor runs another project's installer.
   tree_sum=$(sha256sum install.sh | cut -d' ' -f1)
+  pkg_version=$(cat VERSION)
+  has_git=0 shallow=0
+  if command -v git >/dev/null 2>&1 && [[ "$(git rev-parse --show-toplevel 2>/dev/null || true)" == "$PWD" ]]; then
+    has_git=1
+    [[ "$(git rev-parse --is-shallow-repository)" != true ]] || shallow=1
+  fi
+  semver_gt() {
+    local IFS=. a=($1) b=($2) i
+    for ((i = 0; i < 3; i++)); do
+      (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 0
+      (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
+    done
+    return 1
+  }
+  valid_sums="$tree_sum"
   pinned=0
   while read -r page; do
     if grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' "$page"; then
@@ -49,14 +64,32 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
       exit 1
     fi
     while read -r version; do
-      # Root downloads to a file only root can write, checks its SHA-256, and runs that same file.
-      before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="  echo \"$tree_sum  \$f\" | sha256sum -c && bash \"\$f\"" \
-        awk '
-          wanted { if (index($0, ENVIRON["check"]) != 1 || $0 !~ /\x27$/) bad = 1; wanted = 0 }
-          /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/lastbook-for-omarchy\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
-          { last = $0 }
-          END { exit bad || wanted }' "$page" \
-        || { echo "$page downloads v$version's install.sh without root checking it against this tree's SHA-256 ($tree_sum)" >&2; exit 1; }
+      expected_sum='' expected_src=''
+      if (( has_git )) && git rev-parse -q --verify "refs/tags/v$version" >/dev/null 2>&1; then
+        expected_sum=$(git show "v$version:install.sh" | sha256sum | cut -d' ' -f1)
+        expected_src="v$version's"
+      elif (( has_git && ! shallow )) || { [[ -n $pkg_version ]] && semver_gt "$version" "$pkg_version"; }; then
+        expected_sum=$tree_sum
+        expected_src="this tree's"
+      fi
+      if [[ -n $expected_sum ]]; then
+        valid_sums+=$'\n'"$expected_sum"
+        before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" check="  echo \"$expected_sum  \$f\" | sha256sum -c && bash \"\$f\"" \
+          awk '
+            wanted { if (index($0, ENVIRON["check"]) != 1 || $0 !~ /\x27$/) bad = 1; wanted = 0 }
+            /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/lastbook-for-omarchy\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
+            { last = $0 }
+            END { exit bad || wanted }' "$page" \
+          || { echo "$page downloads v$version's install.sh without root checking it against $expected_src SHA-256 ($expected_sum)" >&2; exit 1; }
+      else
+        before="sudo bash -c 'f=\$(mktemp) && trap \"rm -f \$f\" EXIT &&" \
+          awk '
+            wanted { if ($0 !~ /^  echo "[0-9a-f]{64}  \$f" \| sha256sum -c && bash "\$f"/) bad = 1; wanted = 0 }
+            /^  curl -fsSLo "\$f" https:\/\/github\.com\/ferdousbhai\/lastbook-for-omarchy\/releases\/download\/v[0-9.]+\/install\.sh &&$/ { wanted = 1; if (last != ENVIRON["before"]) bad = 1 }
+            { last = $0 }
+            END { exit bad || wanted }' "$page" \
+          || { echo "$page downloads v$version's install.sh without root checking its SHA-256" >&2; exit 1; }
+      fi
       [[ $page != README.md ]] || pinned=$((pinned + 1))
     done < <(sed -n 's|^  curl -fsSLo "\$f" https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v\([0-9.]*\)/install.sh &&$|\1|p' "$page")
   done < <(git ls-files README.md CONTRIBUTING.md 'docs/*.md' packaging/release-notes.md 'skills/*.md' 'native/src/*.rs')
@@ -68,7 +101,12 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # No page, script or text of the window carries a command for Recall's installer (a release of it, or a copy on the
   # website), and the one SHA-256 written beside an install.sh anywhere is this tree's.
   check "nothing names an installer of Recall" not git grep -qE 'recall(-for-omarchy)?/(releases/[^ ]*/)?install\.sh' -- . ':!tests/install_test.sh'
-  check "the only installer SHA-256 written anywhere is this tree's" [ "$(git grep -ohE '[0-9a-f]{64}  (install\.sh|\$f)' -- . | cut -d' ' -f1 | sort -u)" = "$(sha256sum install.sh | cut -d' ' -f1)" ]
+  check "every installer SHA-256 matches its tagged release or this tree" bash -c '
+    valid=$(cat)
+    while read -r h; do
+      grep -qxF "$h" <<<"$valid" || exit 1
+    done < <(git grep -ohE "[0-9a-f]{64}  (install\.sh|\\\$f)" -- . | cut -d" " -f1 | sort -u)
+  ' <<<"$valid_sums"
   check "install.sh shows no download piped into a shell" not grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' install.sh
   # The one download install.sh makes is the package-signing key, checked against the pinned fingerprint.
   check "install.sh downloads the signing key and nothing else" [ "$(grep -c 'curl ' install.sh)" = 1 ]
@@ -210,6 +248,16 @@ SUDO_USER=tester bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exi
 check "without --with-skill, desktop user's skill is not installed" [ ! -e "$SKILL_LOG" ]
 check "without --with-skill, opt-in hint is printed" grep -qx 'Optional coding-agent skill: lastbook skill install' "$work/out"
 check "the Omarchy hook is the desktop user's" [ -x /root/tester/.config/omarchy/hooks/pre-refresh-pacman.d/lastbook-for-omarchy ]
+# Already-installed recall (~/.local/bin/recall), skill, and bar plugin skip redundant prompts.
+setup
+mkdir -p /root/tester/.config/omarchy/plugins/ferdousbhai.lastbook /root/tester/.agents/skills/lastbook /root/tester/.local/bin
+printf '#!/bin/sh\nexit 0\n' >/root/tester/.local/bin/recall
+chmod +x /root/tester/.local/bin/recall
+printf '# lastbook skill\n' >/root/tester/.agents/skills/lastbook/SKILL.md
+env -u LASTBOOK_RECALL_COMMAND SUDO_USER=tester bash install.sh >"$work/out" 2>&1 || { cat "$work/out" >&2; exit 1; }
+check "existing ~/.local/bin/recall skips Recall prompt" not grep -q 'add Recall for Omarchy' "$work/out"
+check "existing skill omits opt-in skill hint" not grep -qx 'Optional coding-agent skill: lastbook skill install' "$work/out"
+check "existing bar plugin omits omarchy plugin add hint" not grep -q 'omarchy plugin add' "$work/out"
 # With --with-skill: installed as them, in their home, and said.
 setup
 mkdir -p /root/tester/.config/omarchy

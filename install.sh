@@ -229,27 +229,32 @@ fi
 # A refusal (a skill of that name that is not Lastbook's, a home that cannot be
 # written) is a note, not a failure.
 skill=opt_out skill_user=''
-install_skill() {
-  local user uid home as_user=()
-  skill=none
-  user="${SUDO_USER:-}"
+desktop_user='' desktop_uid='' desktop_home='' desktop_as_user=()
+resolve_desktop_user() {
+  desktop_user="${SUDO_USER:-}"
   # pkexec names the caller by number only.
-  [[ -z $user && -n ${PKEXEC_UID:-} ]] && user="$(id -un "$PKEXEC_UID" 2>/dev/null)" || true
-  user="${user:-${USER:-$(id -un)}}"
-  uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
-  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
-  if [[ -z $uid || $uid == 0 || -z $home ]]; then
+  [[ -z $desktop_user && -n ${PKEXEC_UID:-} ]] && desktop_user="$(id -un "$PKEXEC_UID" 2>/dev/null)" || true
+  desktop_user="${desktop_user:-${USER:-$(id -un)}}"
+  desktop_uid="$(id -u -- "$desktop_user" 2>/dev/null)" || desktop_uid=''
+  desktop_home="$(getent passwd -- "$desktop_user" | cut -d: -f6)" || desktop_home=''
+  if [[ -n $desktop_uid && $desktop_uid != 0 && -n $desktop_home ]]; then
+    (( EUID == 0 )) && desktop_as_user=(runuser -u "$desktop_user" --)
     return 0
   fi
-  skill_user=$user
-  (( EUID == 0 )) && as_user=(runuser -u "$user" --)
+  return 1
+}
+install_skill() {
+  skill=none
+  resolve_desktop_user || return 0
+  skill_user=$desktop_user
   # The variable is for the tests.
-  if "${as_user[@]}" env "HOME=$home" "${LASTBOOK_COMMAND:-/usr/bin/lastbook}" skill install </dev/null >/dev/null 2>&1; then
+  if "${desktop_as_user[@]}" env "HOME=$desktop_home" "${LASTBOOK_COMMAND:-/usr/bin/lastbook}" skill install </dev/null >/dev/null 2>&1; then
     skill=installed
   else
     skill=refused
   fi
 }
+resolve_desktop_user || true
 if (( with_skill )); then
   install_skill
 fi
@@ -260,16 +265,30 @@ echo "library and the map."
 # Recall for Omarchy is optional: with it, Lastbook also searches by meaning.
 # It is another project, with its own installer: this one neither downloads nor
 # runs it, and says where its install instructions are.
-if ! PATH="$PATH:/usr/bin" command -v "${LASTBOOK_RECALL_COMMAND:-recall}" >/dev/null; then   # the variable is for the tests
+recall_cmd="${LASTBOOK_RECALL_COMMAND:-recall}"   # the variable is for the tests
+has_recall=0
+if PATH="$PATH:/usr/bin" command -v "$recall_cmd" >/dev/null; then
+  has_recall=1
+elif [[ -n $desktop_home ]] && "${desktop_as_user[@]}" test -x "$desktop_home/.local/bin/${recall_cmd##*/}" 2>/dev/null; then
+  has_recall=1
+elif [[ -z ${LASTBOOK_RECALL_COMMAND:-} && -d /usr/lib/recall-for-omarchy ]]; then
+  has_recall=1
+fi
+if (( ! has_recall )); then
   echo "For search by meaning, add Recall for Omarchy (optional). How to install it:"
   echo "  $RECALL_INSTALL_PAGE"
 fi
 echo "From a terminal or an AI agent: lastbook --help, lastbook skill"
 case $skill in
-  opt_out) echo 'Optional coding-agent skill: lastbook skill install' ;;
+  opt_out)
+    if [[ -z $desktop_uid || $desktop_uid == 0 || -z $desktop_home ]] || ! "${desktop_as_user[@]}" test -f "$desktop_home/.agents/skills/lastbook/SKILL.md" 2>/dev/null; then
+      echo 'Optional coding-agent skill: lastbook skill install'
+    fi ;;
   installed) echo "Coding agents have the lastbook skill (take it out with: lastbook skill uninstall)" ;;
   refused) echo "The agent skill was not installed. To see why, as $skill_user: lastbook skill install" ;;
   none) echo 'For AI agents, as your desktop user: lastbook skill install' ;;
 esac
-echo "Search in the bar: omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable"
+if [[ -z $desktop_uid || $desktop_uid == 0 || -z $desktop_home ]] || ! "${desktop_as_user[@]}" test -d "$desktop_home/.config/omarchy/plugins/ferdousbhai.lastbook" 2>/dev/null; then
+  echo "Search in the bar: omarchy plugin add https://github.com/ferdousbhai/lastbook-for-omarchy.git --enable"
+fi
 echo "Updates arrive with the rest of the system through: omarchy update"

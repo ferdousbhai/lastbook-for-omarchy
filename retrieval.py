@@ -79,7 +79,7 @@ def recall_socket():
 
 def recall_installed():
     """Whether Recall for Omarchy is on this computer at all (running or not): its socket, its program or its service."""
-    if recall_socket().exists() or shutil.which('recall'):
+    if recall_socket().exists() or shutil.which('recall') or (Path.home() / '.local/bin/recall').is_file():
         return True
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
     return any(p.exists() for p in (Path('/usr/lib/recall-for-omarchy'), config / 'systemd/user/recall-for-omarchy.service',
