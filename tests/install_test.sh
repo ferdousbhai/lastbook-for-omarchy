@@ -45,7 +45,10 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
     [[ "$(git rev-parse --is-shallow-repository)" != true ]] || shallow=1
   fi
   semver_gt() {
-    local IFS=. a=($1) b=($2) i
+    local -a a b
+    local IFS=. i
+    read -ra a <<< "$1"
+    read -ra b <<< "$2"
     for ((i = 0; i < 3; i++)); do
       (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 0
       (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
@@ -101,12 +104,14 @@ if [[ ${LASTBOOK_INSTALL_TEST_INNER:-} != 1 ]]; then
   # No page, script or text of the window carries a command for Recall's installer (a release of it, or a copy on the
   # website), and the one SHA-256 written beside an install.sh anywhere is this tree's.
   check "nothing names an installer of Recall" not git grep -qE 'recall(-for-omarchy)?/(releases/[^ ]*/)?install\.sh' -- . ':!tests/install_test.sh'
-  check "every installer SHA-256 matches its tagged release or this tree" bash -c '
-    valid=$(cat)
-    while read -r h; do
-      grep -qxF "$h" <<<"$valid" || exit 1
-    done < <(git grep -ohE "[0-9a-f]{64}  (install\.sh|\\\$f)" -- . | cut -d" " -f1 | sort -u)
-  ' <<<"$valid_sums"
+  if (( has_git && ! shallow )); then
+    check "every installer SHA-256 matches its tagged release or this tree" bash -c '
+      valid=$(cat)
+      while read -r h; do
+        grep -qxF "$h" <<<"$valid" || exit 1
+      done < <(git grep -ohE "[0-9a-f]{64}  (install\.sh|\\\$f)" -- . | cut -d" " -f1 | sort -u)
+    ' <<<"$valid_sums"
+  fi
   check "install.sh shows no download piped into a shell" not grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|$|")' install.sh
   # The one download install.sh makes is the package-signing key, checked against the pinned fingerprint.
   check "install.sh downloads the signing key and nothing else" [ "$(grep -c 'curl ' install.sh)" = 1 ]
